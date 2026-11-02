@@ -6,6 +6,9 @@ use crate::known_hosts::HostKeyChanged;
 pub type Result<T> = core::result::Result<T, SshError>;
 
 fn names(kinds: &[AuthKind]) -> String {
+    if kinds.is_empty() {
+        return "nothing".to_owned();
+    }
     let names: Vec<String> = kinds.iter().map(AuthKind::to_string).collect();
     names.join(", ")
 }
