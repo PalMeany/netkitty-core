@@ -131,7 +131,9 @@ itself, and the server hashes it before storing it. Clients follow
 - `403 registration_closed` for a closed instance, or an invalid invite code.
 
 With verification on, the mail links to `{NETKITTY_WEB_URL}/verify-email#token=…`, and
-accounts still unverified after 24 hours are deleted.
+accounts still unverified after 24 hours are deleted. A `202` says nothing about whose address
+it is, so a client stores nothing from it: no pin, no secret key, and no vault on a device that
+had none. The first sign-in after verifying does that, and takes the secret key as typed.
 
 An email must be a plain `local@domain`. The server refuses quoted local parts, domain
 literals and anything else a mail library could read as more than one address.
@@ -315,6 +317,12 @@ The same goes for a first pull and for a refetch after `410`, except that those 
 cursor, once they finish. A failed pull of any kind does not hold back pending writes, unless
 the session ended or the server rate limited the client.
 
+The daily pull has limits. The window is up to 24 hours on a device that is running, and an item
+can stay hidden that long. And it helps only against an honest restore: a hostile server can
+answer `since=0` differently from everything else. A `rev` reused after a restore is not found
+this way at all, so an edit can be lost with no trace. That is accepted, and N4 in
+[SECURITY-BACKLOG.md](SECURITY-BACKLOG.md) says why.
+
 Tombstones are kept for 90 days. A `since` older than that horizon returns
 `410 resync_required`, and the client refetches from `0` and reconciles. `410` fires only
 for `0 < since < gc_seq`, so `since=0` never returns it.
@@ -425,7 +433,9 @@ The server replies `{ "type": "ready" }`, or closes with a code below. Afterward
 
 Events are hints and carry no vault data. The client responds by pulling `changes`. If
 the socket is down, clients poll at most once a minute and always sync on launch and on
-unlock.
+unlock. With the socket up and quiet, a client checks once an hour whether a daily pull has come
+round, and tries a failed sync again after 5 seconds, doubling up to 5 minutes. It treats a
+`Retry-After` below 1 second as 1 second.
 
 | Close code | Meaning | Client response |
 | --- | --- | --- |

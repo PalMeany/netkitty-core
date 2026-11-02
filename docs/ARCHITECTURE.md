@@ -98,9 +98,18 @@ These calls are easy to miss, because each exists for a situation a client has t
 | Secrets for one item are needed | Always in the record | `getItem(id, true)` |
 | Ending a session with writes neither pushed nor stored (`unsynced_writes`, from `lock`, `logout`, and `login` or a completed flow over an open session) | Not applicable: SQLite keeps them | Sync, or `exportState`, store it and `confirmStateSaved`, or `lock(true)` |
 
-While live sync runs, local writes go up on their own, two seconds after they stop. A sync the
-server rate limited is a report with `rate_limited`, not a failure. A failed live sync carries
-a stable `code` next to its message.
+While live sync runs, local writes go up on their own, two seconds after they stop, and a failed
+sync is tried again with backoff. A sync the server rate limited is a report with `rate_limited`,
+not a failure. A failed live sync carries a stable `code` next to its message.
+
+An SFTP transfer writes a temporary file next to the target and renames it into place, so a
+failure leaves the target as it was. A new file takes the source's mode, masked by the receiving
+side's umask, and an existing one keeps its mode. Replacing a file makes a new one: other hard
+links keep the old content, the owner becomes the signed-in user, and ACLs and extended
+attributes are not carried over. A folder that allows no new files fails with a message saying so,
+even if the file itself is writable, because writing in place could leave half a file behind. A
+name with a control or Unicode format character is listed with `unsafe_name` and cannot be
+downloaded, which also covers legitimate names using a zero-width joiner.
 
 An account usually has one vault, and has two when a second device signed in before the first
 had uploaded. Reads cover every vault. New items go to the lowest ID among the vaults the

@@ -83,7 +83,8 @@ Switching mode is a password change: re-derive `master_key` and re-wrap `account
 
 **`kdf.secret_key` from the server is only a hint.** A malicious server could report
 `false` to obtain a password-only `auth_key`, so a client that holds a secret key for
-this account must always use it, whatever the flag says. On a new device where the user
+this account must always use it, whatever the flag says, with the one exception under
+[KDF pinning](#kdf-pinning). On a new device where the user
 has not entered the key yet, the server could at worst try to guess the password from
 `auth_key`. The vault stays safe, because `wrap_key` still depends on the secret key.
 
@@ -110,7 +111,8 @@ because a server could otherwise make a phone or browser tab run out of memory.
 
 Bounds leave a server free to change the salt, or to raise and lower parameters inside them,
 so a device remembers the `kdf` object per account. The pin is not secret, and it stays
-through a sign-out. A client compares the whole object after `prelogin`, including
+through a sign-out, except in the web client, which deletes its local data at sign-out, so its
+next sign-in there has no pin. A client compares the whole object after `prelogin`, including
 `secret_key`, before it derives anything. On a mismatch it stops, and nothing is sent.
 
 A difference is legitimate after a password change or recovery on another device, and a
@@ -121,6 +123,12 @@ deletion.
 A device's own password change or recovery adds the new `kdf` to the pin before it is sent.
 If the answer gets lost and the change turns out to be live, the device allows it. A
 successful sign-in or commit reduces the pin to the parameters in force.
+
+The pin is also what lets a device leave secret key mode. It still holds the key while the
+answer is unknown, so when the server offers the newest `kdf` in the pin and it has
+`secret_key: false`, the device leaves the key out, and drops it once a sign-in succeeds. A
+server cannot reach this by clearing the flag, since the whole object has to match what this
+device sent. A device with no pin has nothing to go on, and `clear_secret_key` stays its way out.
 
 The pin protects devices that have signed in before. A new device has nothing to compare
 with, and the web client only has one if it is given its saved state.
@@ -135,8 +143,10 @@ stores nothing else derived from the password.
 
 `prelogin` for an unknown email returns default parameters derived from
 `h = HMAC-SHA-256(server_secret, normalized_email)`: `salt = h[0..16]`, and
-`secret_key = h[16] < 64`. The response is stable and indistinguishable from a real
-account, and a `true` flag does not prove that an account exists.
+`secret_key = h[16] < 64`. One response looks like a real account's, and a `true` flag does not
+prove that an account exists. Over time it can be told apart: a real account's salt changes with
+every password change or recovery, and a decoy's never does. See F22 in
+[SECURITY-BACKLOG.md](SECURITY-BACKLOG.md).
 
 ## Envelope
 
