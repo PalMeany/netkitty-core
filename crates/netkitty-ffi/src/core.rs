@@ -61,9 +61,19 @@ struct Inner {
     lock_generation: AtomicU64,
 }
 
+/// The kinds of flow that can leave credentials undecided.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Registration,
+    Recovery,
+    PasswordChange,
+}
+
 /// Something that holds credentials for a while, and drops them on lock.
 trait Wipe: Send + Sync {
     fn wipe(&self);
+    /// This flow's kind, if a commit may have reached the server and nothing settled it.
+    fn undecided(&self) -> Option<Flow>;
 }
 
 /// The core of one app install: local vault, sync client and SSH.
@@ -99,6 +109,13 @@ impl Wipe for PendingRegistration {
         *locked(&self.new_account_key) = None;
         *locked(&self.prepared) = None;
     }
+
+    fn undecided(&self) -> Option<Flow> {
+        locked(&self.prepared)
+            .as_ref()
+            .is_some_and(PreparedRegistration::outcome_unknown)
+            .then_some(Flow::Registration)
+    }
 }
 
 struct RecoveryState {
@@ -117,6 +134,14 @@ pub struct PendingRecovery {
 impl Wipe for PendingRecovery {
     fn wipe(&self) {
         *locked(&self.state) = None;
+    }
+
+    fn undecided(&self) -> Option<Flow> {
+        locked(&self.state)
+            .as_ref()
+            .and_then(|state| state.prepared.as_ref())
+            .is_some_and(PreparedRecovery::outcome_unknown)
+            .then_some(Flow::Recovery)
     }
 }
 
@@ -144,6 +169,13 @@ impl PendingPasswordChange {
 impl Wipe for PendingPasswordChange {
     fn wipe(&self) {
         *locked(&self.prepared) = None;
+    }
+
+    fn undecided(&self) -> Option<Flow> {
+        locked(&self.prepared)
+            .as_ref()
+            .is_some_and(PreparedPasswordChange::outcome_unknown)
+            .then_some(Flow::PasswordChange)
     }
 }
 
@@ -346,6 +378,19 @@ impl Inner {
         let weak = Arc::downgrade(&flow);
         pending.push(weak);
         Ok(flow)
+    }
+
+    /// A new flow would make new secrets, while what the user saved for the last one may be
+    /// in force. Retrying that one, or a lock, is the way on.
+    fn refuse_if_undecided(&self, flow: Flow) -> Result<(), CoreError> {
+        let undecided = locked(&self.pending)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|pending| pending.undecided() == Some(flow));
+        if undecided {
+            return Err(CoreError::CredentialChangeUnknown { may_retry: true });
+        }
+        Ok(())
     }
 
     fn note_write(&self) {
@@ -868,6 +913,11 @@ impl NetKittyCore {
     /// nothing is re-encrypted, and `sync_now` uploads it. A device with none gets one when
     /// `complete_registration` goes through, so dropping the object undoes everything.
     ///
+    /// While a commit of a registration may have reached the server and its object is still
+    /// here, this fails with [`CoreError::CredentialChangeUnknown`], because what the user
+    /// saved may be in force. `prepare_password_change` and `begin_recovery` do the same for
+    /// their own kind. Retry that object, drop it, or `lock`.
+    ///
     /// A vault that already belongs to an account fails with
     /// [`CoreError::LocalVaultExists`], signed in or not. That is the same error as signing
     /// in to another account, with the same way out:
@@ -882,6 +932,7 @@ impl NetKittyCore {
         let inner = self.inner.clone();
         let generation = inner.lock_generation();
         on_runtime(async move {
+            inner.refuse_if_undecided(Flow::Registration)?;
             let password = Zeroizing::new(password);
             let (account_id, account_key, new_account) = {
                 let store = inner.store();
@@ -1104,6 +1155,7 @@ impl NetKittyCore {
         let inner = self.inner.clone();
         let generation = inner.lock_generation();
         on_runtime(async move {
+            inner.refuse_if_undecided(Flow::PasswordChange)?;
             let current_password = Zeroizing::new(current_password);
             let new_password = Zeroizing::new(new_password);
             let email = inner.account_email()?;
@@ -1201,6 +1253,7 @@ impl NetKittyCore {
         let inner = self.inner.clone();
         let generation = inner.lock_generation();
         on_runtime(async move {
+            inner.refuse_if_undecided(Flow::Recovery)?;
             let code = RecoveryCode::parse(&Zeroizing::new(recovery_code))?;
             let ticket = begin_recovery(&inner.remote().api, &email, &code).await?;
             inner.store().check_can_adopt(ticket.account_id)?;

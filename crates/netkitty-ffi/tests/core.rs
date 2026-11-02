@@ -1125,6 +1125,59 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+/// New secrets over a commit that may have gone through would leave the user holding the
+/// wrong ones. The web client has always refused this.
+#[tokio::test]
+async fn a_new_flow_waits_for_an_undecided_one_of_its_kind() {
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    let pending = app
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    fake.lose_response_to(CHANGE_PASSWORD);
+    let error = app
+        .core
+        .complete_password_change(pending.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, CoreError::CredentialChangeUnknown { .. }));
+
+    let again = app
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await;
+    assert!(matches!(
+        again.err().unwrap(),
+        CoreError::CredentialChangeUnknown { may_retry: true }
+    ));
+
+    drop(pending);
+    let dropped = app
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .err();
+    assert!(
+        !matches!(dropped, Some(CoreError::CredentialChangeUnknown { .. })),
+        "dropping it is the way out"
+    );
+}
+
 /// Both ways a conflict can go on one device, so a client can say which version it kept.
 #[tokio::test]
 async fn a_conflict_says_which_side_lost() {

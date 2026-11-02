@@ -48,8 +48,12 @@ struct Session {
     device: DeviceInfo,
     store: Arc<Mutex<MemoryStore>>,
     engine: Arc<SyncEngine<MemoryStore>>,
-    /// A local write has happened since the last `exportState`.
-    unexported_writes: Cell<bool>,
+    /// Local writes so far.
+    writes: Cell<u64>,
+    /// How many of them the last `exportState` holds.
+    exported_writes: Cell<u64>,
+    /// How many of them are in a snapshot the client confirmed it stored.
+    saved_writes: Cell<u64>,
 }
 
 impl Session {
@@ -321,7 +325,9 @@ impl NetKittyClient {
             device,
             store,
             engine,
-            unexported_writes: Cell::new(false),
+            writes: Cell::new(0),
+            exported_writes: Cell::new(0),
+            saved_writes: Cell::new(0),
         }));
         Ok(())
     }
@@ -340,11 +346,29 @@ impl NetKittyClient {
 
     fn note_write(&self) {
         if let Some(session) = &*self.shared.session.borrow() {
-            session.unexported_writes.set(true);
+            session.writes.set(session.writes.get() + 1);
         }
         if let Some(writes) = &*self.shared.live_writes.borrow() {
             writes.noted();
         }
+    }
+
+    /// Local writes live in this session until they are pushed or a snapshot of them is
+    /// stored, so nothing that ends a session may lose them without saying so.
+    fn check_writes_are_safe(&self) -> Result<(), JsValue> {
+        let Ok(session) = self.session() else {
+            return Ok(());
+        };
+        if session.saved_writes.get() == session.writes.get() {
+            return Ok(());
+        }
+        let pending = self.pending_count()?;
+        if pending == 0 {
+            return Ok(());
+        }
+        let error = coded("unsynced_writes", "local writes would be lost");
+        Reflect::set(&error, &"pendingCount".into(), &(pending as f64).into())?;
+        Err(error)
     }
 
     fn locked_since(&self, generation: u64) -> bool {
@@ -474,6 +498,7 @@ impl NetKittyClient {
     /// never makes new secrets.
     #[wasm_bindgen(js_name = completeRegistration)]
     pub async fn complete_registration(&self) -> Result<JsValue, JsValue> {
+        self.check_writes_are_safe()?;
         let generation = self.shared.generation.get();
         let mut in_progress = self
             .shared
@@ -539,8 +564,9 @@ impl NetKittyClient {
             .map_err(from_sync)
     }
 
-    /// Signs in. In secret key mode the web client asks for the key at every sign-in, so
-    /// a missing one throws with code `secret_key_required`. `saved_state` is a string
+    /// Signs in. Over an open session with writes that would be lost, this throws
+    /// `unsynced_writes` like `lock`, and sends nothing. In secret key mode the web client asks
+    /// for the key at every sign-in, so a missing one throws with code `secret_key_required`. `saved_state` is a string
     /// from `exportState`; passing it keeps the cursor and replay protection across
     /// sessions, and supplies the device ID. It also holds the account's KDF settings as
     /// this device last saw them: different ones throw with code `kdf_changed` and nothing
@@ -554,6 +580,7 @@ impl NetKittyClient {
         saved_state: Option<String>,
         accept_kdf_change: Option<bool>,
     ) -> Result<(), JsValue> {
+        self.check_writes_are_safe()?;
         let generation = self.shared.generation.get();
         let password = Zeroizing::new(password);
         let held = parse_secret_key(secret_key)?;
@@ -584,8 +611,11 @@ impl NetKittyClient {
         self.start_session(&email, device, outcome, state)
     }
 
-    /// Ends the session on the server and locks.
+    /// Ends the session on the server and locks. With writes that would be lost this throws
+    /// `unsynced_writes` like `lock`, and nothing happens. To sign out without them, after
+    /// the user chose that, `lock(true)` drops them and leaves the session to expire.
     pub async fn logout(&self) -> Result<(), JsValue> {
+        self.check_writes_are_safe()?;
         let result = self.shared.api.logout().await;
         self.discard_session();
         result.map_err(from_sync)
@@ -593,22 +623,14 @@ impl NetKittyClient {
 
     /// Discards keys, tokens and decrypted items. Call it on idle and on tab close.
     ///
-    /// Local writes live in this session until they are pushed or exported, so this refuses
-    /// to lose them: with writes pending and none of it exported, it throws with code
-    /// `unsynced_writes` and `pendingCount`, and nothing is locked. Sync, or call
-    /// `exportState` and save the result, and call this again. Passing `true` for
-    /// `discard_unsynced` locks anyway, for when the user chose that.
+    /// Local writes live in this session until they are pushed or stored, so this refuses to
+    /// lose them: with writes pending and no stored snapshot of them, it throws with code
+    /// `unsynced_writes` and `pendingCount`, and nothing is locked. Sync, or save the result
+    /// of `exportState` and call `confirmStateSaved`, and call this again. Passing `true`
+    /// for `discard_unsynced` locks anyway, for when the user chose that.
     pub fn lock(&self, discard_unsynced: Option<bool>) -> Result<(), JsValue> {
-        if !discard_unsynced.unwrap_or(false)
-            && let Ok(session) = self.session()
-            && session.unexported_writes.get()
-        {
-            let pending = self.pending_count()?;
-            if pending > 0 {
-                let error = coded("unsynced_writes", "local writes would be lost");
-                Reflect::set(&error, &"pendingCount".into(), &(pending as f64).into())?;
-                return Err(error);
-            }
+        if !discard_unsynced.unwrap_or(false) {
+            self.check_writes_are_safe()?;
         }
         self.discard_session();
         Ok(())
@@ -635,15 +657,26 @@ impl NetKittyClient {
         self.shared.session.borrow().is_some()
     }
 
-    /// Envelopes and cursors as a string, safe for IndexedDB: no keys, no plaintext.
+    /// Envelopes and cursors as a string, safe for IndexedDB: no keys, no plaintext. This
+    /// says nothing about whether it got stored, so call `confirmStateSaved` once it has.
     #[wasm_bindgen(js_name = exportState)]
     pub fn export_state(&self) -> Result<String, JsValue> {
         let session = self.session()?;
         let state = session.store().export();
         let text =
             serde_json::to_string(&state).map_err(|_| invalid("could not encode the state"))?;
-        session.unexported_writes.set(false);
+        session.exported_writes.set(session.writes.get());
         Ok(text)
+    }
+
+    /// Says that the result of the latest `exportState` is stored, so the writes it holds
+    /// count as saved. Writes made since that call do not, and a failed save simply leaves
+    /// this uncalled, so `lock` keeps protecting them.
+    #[wasm_bindgen(js_name = confirmStateSaved)]
+    pub fn confirm_state_saved(&self) -> Result<(), JsValue> {
+        let session = self.session()?;
+        session.saved_writes.set(session.exported_writes.get());
+        Ok(())
     }
 
     /// First step of changing the password, and the security mode when `mode` differs.
@@ -749,6 +782,17 @@ impl NetKittyClient {
         email: String,
         recovery_code: String,
     ) -> Result<(), JsValue> {
+        // A new recovery would make new secrets, and what the user saved may be in force.
+        if self
+            .shared
+            .recovery
+            .borrow()
+            .as_ref()
+            .and_then(|recovery| recovery.prepared.as_ref())
+            .is_some_and(PreparedRecovery::outcome_unknown)
+        {
+            return Err(change_unknown(true));
+        }
         let generation = self.shared.generation.get();
         let recovery_code = Zeroizing::new(recovery_code);
         let code = RecoveryCode::parse(&recovery_code).map_err(from_crypto)?;
@@ -804,6 +848,7 @@ impl NetKittyClient {
     /// new secrets.
     #[wasm_bindgen(js_name = completeRecovery)]
     pub async fn complete_recovery(&self) -> Result<(), JsValue> {
+        self.check_writes_are_safe()?;
         let generation = self.shared.generation.get();
         let (email, ticket, device, mut prepared) = {
             let mut recovery = self.shared.recovery.borrow_mut();

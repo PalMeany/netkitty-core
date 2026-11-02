@@ -96,7 +96,7 @@ These calls are easy to miss, because each exists for a situation a client has t
 | Abandoning a registration | Drop the object, which leaves nothing behind | Do nothing |
 | A terminal or SFTP open should stop | Pass a `CancelHandle` and cancel it | Not applicable |
 | Secrets for one item are needed | Always in the record | `getItem(id, true)` |
-| Locking with writes neither pushed nor exported (`unsynced_writes`) | Not applicable: SQLite keeps them | Sync or `exportState`, or `lock(true)` |
+| Ending a session with writes neither pushed nor stored (`unsynced_writes`, from `lock`, `logout`, and `login` or a completed flow over an open session) | Not applicable: SQLite keeps them | Sync, or `exportState`, store it and `confirmStateSaved`, or `lock(true)` |
 
 While live sync runs, local writes go up on their own, two seconds after they stop. A sync the
 server rate limited is a report with `rate_limited`, not a failure. A failed live sync carries

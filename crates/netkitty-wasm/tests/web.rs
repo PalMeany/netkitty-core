@@ -1191,8 +1191,73 @@ async fn a_write_blocks_lock_until_it_is_exported_or_pushed() {
     );
     assert!(web.is_unlocked());
 
+    // An export proves nothing until the client says that it stored it.
     web.export_state().unwrap();
+    let error = web.lock(None).unwrap_err();
+    assert_eq!(code_of(&error), "unsynced_writes");
+
+    web.confirm_state_saved().unwrap();
     web.lock(None).unwrap();
+    assert!(!web.is_unlocked());
+}
+
+#[wasm_bindgen_test]
+async fn a_write_after_the_export_is_not_covered_by_the_confirmation() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "after-export@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let host = || js(json!({ "label": "unsynced", "address": "h" }));
+    web.create_item("host".to_owned(), host()).unwrap();
+    web.export_state().unwrap();
+    web.create_item("host".to_owned(), host()).unwrap();
+    web.confirm_state_saved().unwrap();
+    assert_eq!(code_of(&web.lock(None).unwrap_err()), "unsynced_writes");
+}
+
+/// `lock` was the only exit that looked after unsaved work.
+#[wasm_bindgen_test]
+async fn sign_out_and_a_new_session_refuse_to_lose_writes() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "guarded@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let host = js(json!({ "label": "unsynced", "address": "h" }));
+    web.create_item("host".to_owned(), host).unwrap();
+
+    let error = web.logout().await.err().unwrap();
+    assert_eq!(code_of(&error), "unsynced_writes");
+    assert!(web.is_unlocked());
+    let error = web
+        .login(
+            "guarded@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(code_of(&error), "unsynced_writes");
+    assert_eq!(web.pending_count().unwrap(), 1, "nothing was replaced");
+
+    web.sync().await.unwrap();
+    web.logout().await.unwrap();
     assert!(!web.is_unlocked());
 }
 
