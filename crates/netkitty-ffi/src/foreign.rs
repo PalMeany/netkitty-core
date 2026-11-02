@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use netkitty_sync::{LiveMode, SyncError, SyncListener, SyncReport, TokenSink, Tokens};
 
-use crate::{CoreError, LiveState, PresentedHostKey, SyncSummary};
+use crate::{
+    AuthPromptRequest, AuthPromptResponse, CoreError, LiveState, PresentedHostKey, SyncSummary,
+};
 
 pub(crate) const KEY_ACCOUNT: &str = "account_key";
 pub(crate) const KEY_ACCESS_TOKEN: &str = "access_token";
@@ -28,6 +30,17 @@ pub trait SecretStore: Send + Sync {
 #[async_trait::async_trait]
 pub trait HostKeyVerifier: Send + Sync {
     async fn confirm_new_host(&self, key: PresentedHostKey) -> bool;
+}
+
+/// Asks the user whatever signing in to a host needs: a password the identity has not
+/// saved, or the server's keyboard-interactive questions, one call per round. Return one
+/// answer per field in order, or [`AuthPromptResponse::Cancelled`], which closes the
+/// connection and fails it with [`CoreError::AuthCancelled`]. Answers are secrets: do
+/// not log or keep them. Never called for a saved password the server accepts.
+#[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
+pub trait AuthPrompter: Send + Sync {
+    async fn prompt(&self, request: AuthPromptRequest) -> AuthPromptResponse;
 }
 
 /// Receives terminal output. Calls arrive in order, on a core thread.

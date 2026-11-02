@@ -1,8 +1,8 @@
 //! The UniFFI surface for Swift, Kotlin and C#.
 //!
 //! [`NetKittyCore`] owns the store and the sync client, and every platform capability
-//! reaches the core through a foreign trait: [`SecretStore`], [`HostKeyVerifier`] and
-//! [`TerminalDelegate`]. Exported async functions run on one shared tokio runtime, so a
+//! reaches the core through a foreign trait: [`SecretStore`], [`HostKeyVerifier`],
+//! [`AuthPrompter`] and [`TerminalDelegate`]. Exported async functions run on one shared tokio runtime, so a
 //! host language only ever awaits them.
 //!
 //! Items cross this boundary as typed records. Each carries `extra_json`, the fields this
@@ -27,6 +27,8 @@ pub use crate::core::{
     is_valid_recovery_code, is_valid_secret_key, validate_server,
 };
 pub use error::CoreError;
-pub use foreign::{HostKeyVerifier, SecretStore, SyncDelegate, TerminalDelegate, TransferDelegate};
+pub use foreign::{
+    AuthPrompter, HostKeyVerifier, SecretStore, SyncDelegate, TerminalDelegate, TransferDelegate,
+};
 pub use records::*;
 pub use ssh::{CancelHandle, PortForwardHandle, SftpSession, SshConnection, TerminalSession};

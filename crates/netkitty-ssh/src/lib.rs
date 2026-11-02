@@ -3,8 +3,10 @@
 //! Terminal emulation is not here: a shell is a byte stream, and each client feeds it to
 //! its platform terminal widget. Host keys are trust on first use, and a changed key
 //! blocks the connection with no way to proceed from this crate: the user has to replace
-//! the `known_host` item explicitly.
+//! the `known_host` item explicitly. Authentication walks the methods the server offers,
+//! and asks an [`AuthPrompter`] for anything not saved.
 
+mod auth;
 mod error;
 mod forward;
 mod handler;
@@ -14,12 +16,15 @@ mod session;
 mod sftp;
 mod shell;
 
+pub use auth::{
+    AuthKind, AuthPrompter, Credentials, KeyCredential, PromptField, PromptKind, PromptRequest,
+};
 pub use error::{Result, SshError};
 pub use forward::{DynamicForward, ForwardHandle, LocalForward, RemoteForward};
 pub use keys::{GeneratedKey, KeyInfo, generate_ed25519, inspect_private_key};
 pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey,
 };
-pub use session::{AuthMethod, ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
+pub use session::{ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
 pub use sftp::{CancelToken, EntryKind, ProgressFn, SftpClient, SftpEntry};
 pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};

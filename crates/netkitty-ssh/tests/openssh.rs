@@ -1,7 +1,9 @@
 //! Interop with a real OpenSSH server. It is opt-in, because no normal test may depend on
 //! the machine's sshd. Set `NETKITTY_TEST_SSHD` to the sshd binary, and this starts a
 //! private unprivileged instance on a loopback port, using a config in a temp directory.
-//! It logs in as the current user, with a key that only that instance accepts.
+//! It logs in as the current user, with a key that only that instance accepts. Finishing
+//! keyboard-interactive would take the user's real password through PAM, so these tests
+//! stop at the first real prompt instead.
 //!
 //! ```sh
 //! NETKITTY_TEST_SSHD=/usr/sbin/sshd cargo test -p netkitty-ssh --test openssh -- --nocapture
@@ -15,14 +17,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netkitty_ssh::{
-    AuthMethod, CancelToken, ConnectOptions, DynamicForward, LocalForward, MemoryKnownHosts,
-    PtyOptions, RemoteForward, ShellEvent, ShellSession, connect,
+    AuthKind, CancelToken, ConnectOptions, Credentials, DynamicForward, LocalForward,
+    MemoryKnownHosts, PromptKind, PtyOptions, RemoteForward, Session, ShellEvent, ShellSession,
+    SshError, connect,
 };
-use support::{Prompt, fixture};
+use support::{Prompt, Typist, fixture, saved_key};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use zeroize::Zeroizing;
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -45,7 +47,8 @@ fn write_private(path: &std::path::Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn start_sshd(binary: &str) -> Sshd {
+/// `extra` goes first in the config, because the first value of a keyword wins.
+fn start_sshd(binary: &str, extra: &str) -> Sshd {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -65,7 +68,7 @@ fn start_sshd(binary: &str) -> Sshd {
     std::fs::write(
         &config,
         format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nPidFile {pid}\n\
+            "{extra}Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nPidFile {pid}\n\
              AuthorizedKeysFile {authorized}\nStrictModes no\nUsePAM no\n\
              PasswordAuthentication no\nAllowTcpForwarding yes\nGatewayPorts no\n\
              Subsystem sftp {sftp_server}\n",
@@ -135,32 +138,109 @@ async fn round_trip(stream: &mut TcpStream, message: &[u8]) {
     assert_eq!(reply, message);
 }
 
-#[tokio::test]
-async fn real_openssh_server() {
-    let Ok(binary) = std::env::var("NETKITTY_TEST_SSHD") else {
+fn sshd_binary(test: &str) -> Option<String> {
+    let binary = std::env::var("NETKITTY_TEST_SSHD").ok();
+    if binary.is_none() {
         let _ = writeln!(
             std::io::stderr(),
-            "\nSKIPPED real_openssh_server: NETKITTY_TEST_SSHD is not set.\n"
+            "\nSKIPPED {test}: NETKITTY_TEST_SSHD is not set.\n"
         );
+    }
+    binary
+}
+
+fn options(sshd: &Sshd, credentials: Credentials) -> ConnectOptions {
+    ConnectOptions {
+        host: "127.0.0.1".to_owned(),
+        port: sshd.port,
+        username: std::env::var("USER").expect("USER"),
+        credentials,
+        keepalive_secs: Some(5),
+    }
+}
+
+async fn sign_in(options: ConnectOptions, typist: &Arc<Typist>) -> netkitty_ssh::Result<Session> {
+    connect(
+        options,
+        Arc::new(MemoryKnownHosts::default()),
+        Prompt::answering(true),
+        typist.clone(),
+    )
+    .await
+}
+
+/// Without PAM, sshd has no keyboard-interactive backend, but it still lists the method
+/// and it still applies `AuthenticationMethods`.
+#[tokio::test]
+async fn real_openssh_continues_after_partial_success() {
+    let Some(binary) = sshd_binary("real_openssh_continues_after_partial_success") else {
         return;
     };
-    let sshd = start_sshd(&binary);
-    let username = std::env::var("USER").expect("USER");
+    let sshd = start_sshd(
+        &binary,
+        "KbdInteractiveAuthentication yes\n\
+         AuthenticationMethods publickey,keyboard-interactive\n",
+    );
+    let typist = Typist::silent();
+
+    let error = sign_in(
+        options(&sshd, saved_key(&fixture("id_ed25519"), None)),
+        &typist,
+    )
+    .await
+    .expect_err("no backend can finish the second step");
+    match error {
+        SshError::AuthFailed {
+            attempted, offered, ..
+        } => {
+            assert_eq!(
+                attempted,
+                vec![AuthKind::PublicKey, AuthKind::KeyboardInteractive]
+            );
+            assert_eq!(
+                offered,
+                vec![AuthKind::PublicKey, AuthKind::KeyboardInteractive]
+            );
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// A real PAM conversation, on the stock `sshd` PAM service. Cancelling at the prompt
+/// means no password is ever checked, so this cannot count against the user's account.
+#[tokio::test]
+async fn real_openssh_pam_prompt_reaches_the_prompter() {
+    let Some(binary) = sshd_binary("real_openssh_pam_prompt_reaches_the_prompter") else {
+        return;
+    };
+    let sshd = start_sshd(&binary, "UsePAM yes\nKbdInteractiveAuthentication yes\n");
+    let typist = Typist::typing(vec![None]);
+
+    let error = sign_in(options(&sshd, Credentials::default()), &typist)
+        .await
+        .expect_err("cancelled");
+    assert!(matches!(error, SshError::AuthCancelled), "{error}");
+    let asked = typist.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].kind, PromptKind::KeyboardInteractive);
+    assert_eq!(asked[0].fields.len(), 1, "{asked:?}");
+    assert!(asked[0].fields[0].text.to_lowercase().contains("password"));
+    assert!(!asked[0].fields[0].echo);
+}
+
+#[tokio::test]
+async fn real_openssh_server() {
+    let Some(binary) = sshd_binary("real_openssh_server") else {
+        return;
+    };
+    let sshd = start_sshd(&binary, "");
     let known = Arc::new(MemoryKnownHosts::default());
     let prompt = Prompt::answering(true);
     let session = connect(
-        ConnectOptions {
-            host: "127.0.0.1".to_owned(),
-            port: sshd.port,
-            username,
-            auth: AuthMethod::PublicKey {
-                private_openssh: Zeroizing::new(fixture("id_ed25519")),
-                passphrase: None,
-            },
-            keepalive_secs: Some(5),
-        },
+        options(&sshd, saved_key(&fixture("id_ed25519"), None)),
         known.clone(),
         prompt.clone(),
+        Typist::silent(),
     )
     .await
     .expect("connect");

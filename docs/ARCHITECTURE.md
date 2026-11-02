@@ -79,7 +79,7 @@ The core exposes terminals as byte streams: bytes out, bytes in, resize. Each cl
 feeds a platform terminal widget. Terminal emulation is not in the core.
 
 Platform capabilities reach the core through foreign traits rather than direct calls:
-`SecretStore`, `HostKeyVerifier`, and `TerminalDelegate`.
+`SecretStore`, `HostKeyVerifier`, `AuthPrompter`, and `TerminalDelegate`.
 
 ## Public instance
 

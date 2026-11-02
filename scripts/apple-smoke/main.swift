@@ -1,5 +1,6 @@
 // Exercises the Swift bindings against the built library: objects, async calls, typed
-// errors and every foreign trait. Run through scripts/apple-smoke/run.sh.
+// errors, every foreign trait and a real SSH sign-in. Run through
+// scripts/apple-smoke/run.sh.
 
 import Foundation
 
@@ -24,7 +25,36 @@ final class MemorySecrets: SecretStore, @unchecked Sendable {
 }
 
 final class Verifier: HostKeyVerifier, @unchecked Sendable {
-    func confirmNewHost(key: PresentedHostKey) async -> Bool { false }
+    func confirmNewHost(key: PresentedHostKey) async -> Bool { true }
+}
+
+/// Answers each prompt from the script. `nil` cancels, and so does running out.
+final class Prompter: AuthPrompter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var script: [[String]?]
+    private var requests: [AuthPromptRequest] = []
+
+    init(_ script: [[String]?]) { self.script = script }
+
+    var seen: [AuthPromptRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
+
+    private func next(_ request: AuthPromptRequest) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        requests.append(request)
+        return script.isEmpty ? nil : script.removeFirst()
+    }
+
+    func prompt(request: AuthPromptRequest) async -> AuthPromptResponse {
+        if let values = next(request) {
+            return .answers(values: values)
+        }
+        return .cancelled
+    }
 }
 
 final class Terminal: TerminalDelegate, @unchecked Sendable {
@@ -111,14 +141,59 @@ struct Smoke {
             print("ok: async call returned a typed network error")
         }
 
-        // A closed port, to prove that the async foreign verifier type-checks and links.
+        // A real sign-in through both async foreign traits.
+        guard let portText = ProcessInfo.processInfo.environment["NETKITTY_SMOKE_SSH_PORT"],
+            let port = UInt16(portText)
+        else {
+            fatalError("Run this through scripts/apple-smoke/run.sh")
+        }
+        let details = DirectConnection(
+            host: "127.0.0.1", port: port, username: "alice", password: nil,
+            privateOpenssh: nil, passphrase: nil, keepaliveSecs: nil
+        )
+        let answering = Prompter([["fixture-password"], ["123"]])
+        let connection = try await core.connectDirect(
+            details: details, verifier: Verifier(), prompter: answering
+        )
+        try await connection.close()
+        let seen = answering.seen
+        check(seen.count == 2, "both keyboard-interactive rounds reached Swift")
+        check(seen[0].kind == .keyboardInteractive, "prompt kind")
+        check(seen[0].fields[0].text == "Password: ", "prompt text")
+        check(!seen[0].fields[0].echo && seen[1].fields[0].echo, "echo flags")
+        check(seen[0].username == "alice" && seen[0].port == port, "prompt target")
+        print("ok: keyboard-interactive signed in through AuthPrompter")
+
+        do {
+            _ = try await core.connectDirect(
+                details: details, verifier: Verifier(), prompter: Prompter([nil])
+            )
+            check(false, "a cancelled prompt must fail")
+        } catch CoreError.AuthCancelled {
+            print("ok: cancelling is a typed error")
+        }
+
+        do {
+            _ = try await core.connectDirect(
+                details: details, verifier: Verifier(), prompter: Prompter([["wrong"]])
+            )
+            check(false, "a wrong answer must fail")
+        } catch let CoreError.AuthFailed(attempted, offered, keyUnusable) {
+            check(attempted == [.keyboardInteractive], "attempted methods")
+            check(offered == [.keyboardInteractive], "offered methods")
+            check(!keyUnusable, "no key was involved")
+            print("ok: a failed sign-in names what was attempted")
+        }
+
+        // A closed port.
         do {
             _ = try await core.connectDirect(
                 details: DirectConnection(
                     host: "127.0.0.1", port: 9, username: "u", password: "p",
                     privateOpenssh: nil, passphrase: nil, keepaliveSecs: nil
                 ),
-                verifier: Verifier()
+                verifier: Verifier(),
+                prompter: Prompter([])
             )
             check(false, "nothing listens on this port")
         } catch CoreError.Ssh {

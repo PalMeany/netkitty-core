@@ -1,7 +1,8 @@
 //! An in-process russh server, so that no test depends on sshd or any external host.
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use netkitty_ssh::{
-    AuthMethod, ConnectOptions, HostKeyVerifier, MemoryKnownHosts, PresentedKey, Session, connect,
+    AuthPrompter, ConnectOptions, Credentials, HostKeyVerifier, KeyCredential, MemoryKnownHosts,
+    PresentedKey, PromptRequest, Session, connect,
 };
 use russh::keys::{PrivateKey, PublicKey, decode_secret_key};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _};
@@ -39,6 +41,85 @@ pub struct Observed {
     pub resizes: Vec<(u32, u32)>,
     pub forwards: Vec<(String, u32)>,
     pub cancelled_forwards: Vec<(String, u32)>,
+    /// Passwords received through the `password` method, in order.
+    pub passwords: Vec<String>,
+    /// Every keyboard-interactive answer set received, in order.
+    pub answers: Vec<Vec<String>>,
+    /// Keyboard-interactive exchanges started.
+    pub exchanges: usize,
+}
+
+/// One round of keyboard-interactive: `(text, echo, expected answer)` per prompt.
+#[derive(Debug, Clone, Default)]
+pub struct Round {
+    pub name: &'static str,
+    pub instructions: &'static str,
+    pub prompts: Vec<(&'static str, bool, &'static str)>,
+}
+
+impl Round {
+    pub fn asking(text: &'static str, echo: bool, answer: &'static str) -> Self {
+        Self {
+            prompts: vec![(text, echo, answer)],
+            ..Self::default()
+        }
+    }
+
+    /// A round with no prompts, which any empty answer passes.
+    pub fn showing(instructions: &'static str) -> Self {
+        Self {
+            instructions,
+            ..Self::default()
+        }
+    }
+}
+
+/// How the fixture authenticates. The default takes one password or one authorized key.
+#[derive(Debug, Clone)]
+pub struct AuthPolicy {
+    pub advertised: Vec<MethodKind>,
+    /// Refuses every key, as a server without this one in `authorized_keys` would.
+    pub reject_keys: bool,
+    pub rounds: Vec<Round>,
+    /// Methods to pass in this order, like `AuthenticationMethods a,b`. When empty, any
+    /// one is enough.
+    pub required: Vec<MethodKind>,
+    /// Accepts `none`, so no credentials are needed at all.
+    pub allow_none: bool,
+    /// Keeps sending empty rounds for ever.
+    pub endless_rounds: bool,
+    /// Hangs up after this many rejections, like `MaxAuthTries`.
+    pub max_attempts: Option<usize>,
+}
+
+impl Default for AuthPolicy {
+    fn default() -> Self {
+        Self {
+            advertised: vec![MethodKind::Password, MethodKind::PublicKey],
+            reject_keys: false,
+            rounds: Vec::new(),
+            required: Vec::new(),
+            allow_none: false,
+            endless_rounds: false,
+            max_attempts: None,
+        }
+    }
+}
+
+impl AuthPolicy {
+    pub fn offering(advertised: &[MethodKind]) -> Self {
+        Self {
+            advertised: advertised.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    pub fn interactive(rounds: Vec<Round>) -> Self {
+        Self {
+            rounds,
+            ..Self::offering(&[MethodKind::KeyboardInteractive])
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,6 +135,7 @@ struct Factory {
     authorized: Arc<Vec<PublicKey>>,
     observed: Arc<Mutex<Observed>>,
     root: PathBuf,
+    policy: Arc<AuthPolicy>,
 }
 
 impl server::Server for Factory {
@@ -64,6 +146,9 @@ impl server::Server for Factory {
             authorized: self.authorized.clone(),
             observed: self.observed.clone(),
             root: self.root.clone(),
+            policy: self.policy.clone(),
+            passed: Vec::new(),
+            round: 0,
             channels: HashMap::new(),
             shells: HashSet::new(),
             ignore_eof: HashSet::new(),
@@ -76,20 +161,113 @@ struct Connection {
     authorized: Arc<Vec<PublicKey>>,
     observed: Arc<Mutex<Observed>>,
     root: PathBuf,
+    policy: Arc<AuthPolicy>,
+    /// Required methods passed so far.
+    passed: Vec<MethodKind>,
+    round: usize,
     channels: HashMap<ChannelId, Channel<Msg>>,
     shells: HashSet<ChannelId>,
     ignore_eof: HashSet<ChannelId>,
     forward_tasks: HashMap<u32, tokio::task::JoinHandle<()>>,
 }
 
+impl Connection {
+    /// The answer to a method that checked out.
+    fn pass(&mut self, method: MethodKind) -> Auth {
+        let required = &self.policy.required;
+        if required.is_empty() {
+            return Auth::Accept;
+        }
+        if required.get(self.passed.len()) != Some(&method) {
+            return Auth::reject();
+        }
+        self.passed.push(method);
+        match required.get(self.passed.len()) {
+            None => Auth::Accept,
+            Some(next) => Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(std::slice::from_ref(next))),
+                partial_success: true,
+            },
+        }
+    }
+
+    fn ask_round(&self) -> Auth {
+        if self.policy.endless_rounds {
+            return Auth::Partial {
+                name: Cow::Borrowed(""),
+                instructions: Cow::Borrowed(""),
+                prompts: Cow::Owned(Vec::new()),
+            };
+        }
+        let round = &self.policy.rounds[self.round];
+        let prompts: Vec<_> = round
+            .prompts
+            .iter()
+            .map(|(text, echo, _)| (Cow::Borrowed(*text), *echo))
+            .collect();
+        Auth::Partial {
+            name: Cow::Borrowed(round.name),
+            instructions: Cow::Borrowed(round.instructions),
+            prompts: Cow::Owned(prompts),
+        }
+    }
+}
+
 impl server::Handler for Connection {
     type Error = russh::Error;
 
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        if user == USER && password == PASSWORD {
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        if self.policy.allow_none {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.observed
+            .lock()
+            .unwrap()
+            .passwords
+            .push(password.to_owned());
+        if user == USER && password == PASSWORD {
+            Ok(self.pass(MethodKind::Password))
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(response) = response else {
+            self.observed.lock().unwrap().exchanges += 1;
+            self.round = 0;
+            return Ok(self.ask_round());
+        };
+        if self.policy.endless_rounds {
+            return Ok(self.ask_round());
+        }
+        let answers: Vec<String> = response
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect();
+        self.observed.lock().unwrap().answers.push(answers.clone());
+        let expected: Vec<&str> = self.policy.rounds[self.round]
+            .prompts
+            .iter()
+            .map(|(_, _, answer)| *answer)
+            .collect();
+        if user != USER || answers != expected {
+            return Ok(Auth::reject());
+        }
+        self.round += 1;
+        if self.round < self.policy.rounds.len() {
+            Ok(self.ask_round())
+        } else {
+            Ok(self.pass(MethodKind::KeyboardInteractive))
         }
     }
 
@@ -102,8 +280,8 @@ impl server::Handler for Connection {
             .authorized
             .iter()
             .any(|allowed| allowed.key_data() == key.public_key.key_data());
-        if user == USER && known {
-            Ok(Auth::Accept)
+        if user == USER && known && !self.policy.reject_keys {
+            Ok(self.pass(MethodKind::PublicKey))
         } else {
             Ok(Auth::reject())
         }
@@ -536,15 +714,24 @@ fn host_key(name: &str) -> PrivateKey {
 impl TestServer {
     /// Starts a server on a free loopback port with the named host key.
     pub async fn start(host_key_name: &str) -> Self {
+        Self::start_with(host_key_name, AuthPolicy::default()).await
+    }
+
+    pub async fn start_with(host_key_name: &str, policy: AuthPolicy) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        Self::on_listener(listener, host_key_name).await
+        Self::serving(listener, host_key_name, policy).await
     }
 
     pub async fn on_listener(listener: TcpListener, host_key_name: &str) -> Self {
+        Self::serving(listener, host_key_name, AuthPolicy::default()).await
+    }
+
+    async fn serving(listener: TcpListener, host_key_name: &str, policy: AuthPolicy) -> Self {
         let address = listener.local_addr().unwrap();
         let config = Arc::new(server::Config {
             keys: vec![host_key(host_key_name)],
-            methods: MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]),
+            methods: MethodSet::from(policy.advertised.as_slice()),
+            max_auth_attempts: policy.max_attempts.unwrap_or(10),
             auth_rejection_time: Duration::from_millis(1),
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..server::Config::default()
@@ -565,6 +752,7 @@ impl TestServer {
             authorized: Arc::new(authorized),
             observed: observed.clone(),
             root: root.path().to_path_buf(),
+            policy: Arc::new(policy),
         };
         tokio::spawn(async move {
             let _ = factory.run_on_socket(config, &listener).await;
@@ -609,27 +797,79 @@ impl HostKeyVerifier for Prompt {
     }
 }
 
-pub fn password_options(server: &TestServer, password: &str) -> ConnectOptions {
+/// Plays the user at an auth prompt: each prompt takes the next scripted answer, `None`
+/// is a cancellation, and running out of script is one too. Records what it was shown.
+#[derive(Default)]
+pub struct Typist {
+    script: Mutex<VecDeque<Option<Vec<&'static str>>>>,
+    asked: Mutex<Vec<PromptRequest>>,
+}
+
+impl Typist {
+    /// A user who should never be asked anything. Tests check with [`Self::asked`].
+    pub fn silent() -> Arc<Self> {
+        Arc::default()
+    }
+
+    pub fn typing(script: Vec<Option<Vec<&'static str>>>) -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(script.into()),
+            asked: Mutex::default(),
+        })
+    }
+
+    pub fn asked(&self) -> Vec<PromptRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AuthPrompter for Typist {
+    async fn prompt(&self, request: PromptRequest) -> Option<Vec<Zeroizing<String>>> {
+        self.asked.lock().unwrap().push(request);
+        let answers = self.script.lock().unwrap().pop_front().flatten()?;
+        Some(
+            answers
+                .into_iter()
+                .map(|text| Zeroizing::new(text.to_owned()))
+                .collect(),
+        )
+    }
+}
+
+pub fn options_with(server: &TestServer, credentials: Credentials) -> ConnectOptions {
     ConnectOptions {
         host: "127.0.0.1".to_owned(),
         port: server.address.port(),
         username: USER.to_owned(),
-        auth: AuthMethod::Password(Zeroizing::new(password.to_owned())),
+        credentials,
         keepalive_secs: None,
     }
 }
 
-pub fn key_options(server: &TestServer, pem: &str, passphrase: Option<&str>) -> ConnectOptions {
-    ConnectOptions {
-        host: "127.0.0.1".to_owned(),
-        port: server.address.port(),
-        username: USER.to_owned(),
-        auth: AuthMethod::PublicKey {
+pub fn saved_password(password: &str) -> Credentials {
+    Credentials {
+        key: None,
+        password: Some(Zeroizing::new(password.to_owned())),
+    }
+}
+
+pub fn saved_key(pem: &str, passphrase: Option<&str>) -> Credentials {
+    Credentials {
+        key: Some(KeyCredential {
             private_openssh: Zeroizing::new(pem.to_owned()),
             passphrase: passphrase.map(|text| Zeroizing::new(text.to_owned())),
-        },
-        keepalive_secs: None,
+        }),
+        password: None,
     }
+}
+
+pub fn password_options(server: &TestServer, password: &str) -> ConnectOptions {
+    options_with(server, saved_password(password))
+}
+
+pub fn key_options(server: &TestServer, pem: &str, passphrase: Option<&str>) -> ConnectOptions {
+    options_with(server, saved_key(pem, passphrase))
 }
 
 /// Connects with password auth, accepting the host key.
@@ -638,6 +878,7 @@ pub async fn logged_in(server: &TestServer) -> Session {
         password_options(server, PASSWORD),
         Arc::new(MemoryKnownHosts::default()),
         Prompt::answering(true),
+        Typist::silent(),
     )
     .await
     .unwrap()

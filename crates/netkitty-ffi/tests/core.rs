@@ -3,7 +3,7 @@
 #[path = "../../netkitty-ssh/tests/support/mod.rs"]
 mod ssh_support;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,8 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use netkitty_ffi::*;
 use netkitty_sync::testing::FakeServer;
+use russh::MethodKind;
 use serde_json::json;
-use ssh_support::{PASSWORD as SSH_PASSWORD, TestServer, USER};
+use ssh_support::{AuthPolicy, PASSWORD as SSH_PASSWORD, Round, TestServer, USER, fixture};
 use tokio::net::{TcpListener, TcpStream};
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -623,6 +624,80 @@ impl TransferDelegate for Transfer {
     }
 }
 
+/// Plays the user at auth prompts, through the same trait a host app implements. Running
+/// out of script is a cancellation.
+#[derive(Default)]
+struct Asker {
+    script: Mutex<VecDeque<Vec<&'static str>>>,
+    asked: Mutex<Vec<AuthPromptRequest>>,
+}
+
+impl Asker {
+    fn silent() -> Arc<Self> {
+        Arc::default()
+    }
+
+    fn typing(script: Vec<Vec<&'static str>>) -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(script.into()),
+            asked: Mutex::default(),
+        })
+    }
+
+    fn asked(&self) -> Vec<AuthPromptRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AuthPrompter for Asker {
+    async fn prompt(&self, request: AuthPromptRequest) -> AuthPromptResponse {
+        self.asked.lock().unwrap().push(request);
+        match self.script.lock().unwrap().pop_front() {
+            Some(values) => AuthPromptResponse::Answers {
+                values: values.into_iter().map(str::to_owned).collect(),
+            },
+            None => AuthPromptResponse::Cancelled,
+        }
+    }
+}
+
+/// A vault with a host at `server` whose identity holds exactly these.
+async fn app_with_identity(
+    fake: &FakeServer,
+    server: &TestServer,
+    key: Option<&str>,
+    password: Option<&str>,
+) -> (App, String) {
+    let app = app(fake);
+    app.core.create_local_vault().await.unwrap();
+    let mut saved = identity("fixture", USER, password);
+    if let Some(name) = key {
+        let private_openssh = fixture(name);
+        let facts = inspect_ssh_key(private_openssh.clone(), None).unwrap();
+        let id = app
+            .core
+            .save_ssh_key(SshKeyRecord {
+                id: None,
+                label: name.to_owned(),
+                algorithm: facts.algorithm,
+                public_openssh: facts.public_openssh,
+                private_openssh,
+                passphrase: None,
+                fingerprint_sha256: facts.fingerprint_sha256,
+                read_only: false,
+                extra_json: String::new(),
+            })
+            .unwrap();
+        saved.ssh_key_id = Some(id);
+    }
+    let identity_id = app.core.save_identity(saved).unwrap();
+    let mut host = new_host("fixture", "127.0.0.1", server.address.port());
+    host.identity_id = Some(identity_id);
+    let host_id = app.core.save_host(host).unwrap();
+    (app, host_id)
+}
+
 async fn app_with_host(fake: &FakeServer, server: &TestServer) -> (App, String) {
     let app = app(fake);
     app.core.create_local_vault().await.unwrap();
@@ -645,7 +720,7 @@ async fn ssh_through_the_vault_with_tofu_terminal_sftp_and_forwarding() {
     let prompt = Prompt::allowing();
     let connection = app
         .core
-        .connect_host(host_id.clone(), prompt.clone())
+        .connect_host(host_id.clone(), prompt.clone(), Asker::silent())
         .await
         .unwrap();
     assert_eq!(prompt.asked.lock().unwrap().len(), 1);
@@ -780,7 +855,7 @@ async fn saved_forward_items_start_from_a_connection() {
         .unwrap();
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing())
+        .connect_host(host_id, Prompt::allowing(), Asker::silent())
         .await
         .unwrap();
     let forward = connection.start_saved_forward(forward_id).await.unwrap();
@@ -826,7 +901,7 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
     let host_id = app.core.save_host(host).unwrap();
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing())
+        .connect_host(host_id, Prompt::allowing(), Asker::silent())
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -836,7 +911,9 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
     orphan.identity_id = Some(netkitty_crypto::random_uuid().unwrap().to_string());
     let orphan_id = app.core.save_host(orphan).unwrap();
     assert!(matches!(
-        app.core.connect_host(orphan_id, Prompt::allowing()).await,
+        app.core
+            .connect_host(orphan_id, Prompt::allowing(), Asker::silent())
+            .await,
         Err(CoreError::NoIdentity)
     ));
 }
@@ -860,7 +937,7 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     let prompt = Prompt::allowing();
     let connection = app
         .core
-        .connect_host(host_id.clone(), prompt.clone())
+        .connect_host(host_id.clone(), prompt.clone(), Asker::silent())
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -890,7 +967,7 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     let prompt = Prompt::allowing();
     let error = app
         .core
-        .connect_host(host_id.clone(), prompt.clone())
+        .connect_host(host_id.clone(), prompt.clone(), Asker::silent())
         .await
         .err()
         .unwrap();
@@ -909,7 +986,7 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     app.core.replace_known_host(presented).unwrap();
     let connection = app
         .core
-        .connect_host(host_id, prompt.clone())
+        .connect_host(host_id, prompt.clone(), Asker::silent())
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -1075,4 +1152,191 @@ async fn a_local_vault_that_never_had_an_account_can_still_register() {
         .await
         .unwrap();
     assert_eq!(first.core.sync_now().await.unwrap().pushed, 1);
+}
+
+#[tokio::test]
+async fn keyboard_interactive_rounds_reach_the_prompter() {
+    let fake = FakeServer::new();
+    let policy = AuthPolicy::interactive(vec![
+        Round {
+            name: "PAM",
+            instructions: "Sign in",
+            prompts: vec![("Password: ", false, SSH_PASSWORD)],
+        },
+        Round::asking("Code: ", true, "123"),
+    ]);
+    let server = TestServer::start_with("host_a", policy).await;
+    let (app, host_id) = app_with_identity(&fake, &server, None, None).await;
+    let asker = Asker::typing(vec![vec![SSH_PASSWORD], vec!["123"]]);
+
+    let connection = app
+        .core
+        .connect_host(host_id, Prompt::allowing(), asker.clone())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+
+    let asked = asker.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].kind, AuthPromptKind::KeyboardInteractive);
+    assert_eq!(asked[0].name, "PAM");
+    assert_eq!(asked[0].instructions, "Sign in");
+    assert_eq!(asked[0].username, USER);
+    assert_eq!(
+        asked[1].fields,
+        vec![AuthPromptField {
+            text: "Code: ".to_owned(),
+            echo: true
+        }]
+    );
+}
+
+#[tokio::test]
+async fn an_identity_with_no_saved_secret_gets_a_password_prompt() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_identity(&fake, &server, None, None).await;
+    let asker = Asker::typing(vec![vec![SSH_PASSWORD]]);
+
+    let connection = app
+        .core
+        .connect_host(host_id, Prompt::allowing(), asker.clone())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(asker.asked()[0].kind, AuthPromptKind::Password);
+}
+
+#[tokio::test]
+async fn cancelling_a_prompt_is_its_own_error() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_identity(&fake, &server, None, None).await;
+
+    assert!(matches!(
+        app.core
+            .connect_host(host_id, Prompt::allowing(), Asker::silent())
+            .await,
+        Err(CoreError::AuthCancelled)
+    ));
+}
+
+#[tokio::test]
+async fn a_rejected_key_falls_back_to_the_saved_password() {
+    let fake = FakeServer::new();
+    let policy = AuthPolicy {
+        reject_keys: true,
+        ..AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let (app, host_id) =
+        app_with_identity(&fake, &server, Some("id_ed25519"), Some(SSH_PASSWORD)).await;
+    let asker = Asker::silent();
+
+    let connection = app
+        .core
+        .connect_host(host_id, Prompt::allowing(), asker.clone())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(asker.asked().is_empty());
+}
+
+#[tokio::test]
+async fn partial_success_runs_both_steps_from_a_saved_identity() {
+    let fake = FakeServer::new();
+    let policy = AuthPolicy {
+        rounds: vec![Round::asking("Code: ", false, "123")],
+        required: vec![MethodKind::PublicKey, MethodKind::KeyboardInteractive],
+        ..AuthPolicy::offering(&[MethodKind::PublicKey])
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let (app, host_id) = app_with_identity(&fake, &server, Some("id_ed25519"), None).await;
+
+    let connection = app
+        .core
+        .connect_host(
+            host_id,
+            Prompt::allowing(),
+            Asker::typing(vec![vec!["123"]]),
+        )
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn when_every_method_fails_the_error_lists_them() {
+    let fake = FakeServer::new();
+    let policy = AuthPolicy {
+        reject_keys: true,
+        rounds: vec![Round::asking("Password: ", false, SSH_PASSWORD)],
+        ..AuthPolicy::offering(&[
+            MethodKind::PublicKey,
+            MethodKind::Password,
+            MethodKind::KeyboardInteractive,
+        ])
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let (app, host_id) =
+        app_with_identity(&fake, &server, Some("id_ed25519"), Some("saved-secret")).await;
+    let asker = Asker::typing(vec![vec!["typed-secret"]]);
+
+    let error = app
+        .core
+        .connect_host(host_id, Prompt::allowing(), asker)
+        .await
+        .err()
+        .unwrap();
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("saved-secret") && !shown.contains("typed-secret"));
+    match error {
+        CoreError::AuthFailed {
+            attempted,
+            offered,
+            key_unusable,
+        } => {
+            let all = vec![
+                SshAuthKind::PublicKey,
+                SshAuthKind::Password,
+                SshAuthKind::KeyboardInteractive,
+            ];
+            assert_eq!(attempted, all);
+            assert_eq!(offered.len(), 3);
+            assert!(!key_unusable);
+        }
+        other => panic!("{other}"),
+    }
+}
+
+#[tokio::test]
+async fn quick_connect_needs_no_saved_secret() {
+    let fake = FakeServer::new();
+    let server = TestServer::start_with(
+        "host_a",
+        AuthPolicy::interactive(vec![Round::asking("Password: ", false, SSH_PASSWORD)]),
+    )
+    .await;
+    let app = app(&fake);
+    app.core.create_local_vault().await.unwrap();
+    let details = DirectConnection {
+        host: "127.0.0.1".to_owned(),
+        port: server.address.port(),
+        username: USER.to_owned(),
+        password: None,
+        private_openssh: None,
+        passphrase: None,
+        keepalive_secs: None,
+    };
+
+    let connection = app
+        .core
+        .connect_direct(
+            details,
+            Prompt::allowing(),
+            Asker::typing(vec![vec![SSH_PASSWORD]]),
+        )
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
 }

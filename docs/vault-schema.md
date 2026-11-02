@@ -68,6 +68,13 @@ items sync independently. Treat a dangling reference as unset.
 | `password` | string? | |
 | `ssh_key_id` | uuid? | |
 
+Both credentials are optional, and a host can use both. A client signs in with
+publickey, then password, then keyboard-interactive, limited to the methods the server
+advertises and continuing through partial success. Whatever is not saved, it asks the
+user. A saved `password` goes out once at most: to the `password` method, or to the first
+keyboard-interactive round if that is exactly one prompt with echo off. It is never sent
+after a rejection, and never to a later round.
+
 ### `ssh_key`
 
 | Field | Type | Notes |

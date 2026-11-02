@@ -5,8 +5,8 @@ use futures::channel::oneshot;
 use netkitty_crypto::{AccountKey, RecoveryCode, SecretKey, check_password_strength};
 use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
 use netkitty_ssh::{
-    AuthMethod, ConnectOptions, KnownHosts, PresentedKey, connect, generate_ed25519,
-    inspect_private_key,
+    ConnectOptions, Credentials, KeyCredential, KnownHosts, PresentedKey, connect,
+    generate_ed25519, inspect_private_key,
 };
 use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
@@ -20,17 +20,17 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::foreign::{
-    DelegateListener, HostKeyVerifier, KEY_ACCESS_TOKEN, KEY_ACCOUNT, KEY_REFRESH_TOKEN,
-    SecretStore, SecretTokenSink, SyncDelegate, secret_key_name,
+    AuthPrompter, DelegateListener, HostKeyVerifier, KEY_ACCESS_TOKEN, KEY_ACCOUNT,
+    KEY_REFRESH_TOKEN, SecretStore, SecretTokenSink, SyncDelegate, secret_key_name,
 };
 use crate::records::{Meta, parse_item_id};
 use crate::runtime::{on_runtime, spawn};
 use crate::ssh::SshConnection;
 use crate::{
-    AccountRecord, AccountSecurity, ClientPlatform, ConflictEntry, CoreError, CoreStatus,
-    DeviceRecord, DirectConnection, GroupRecord, HostRecord, IdentityRecord, IssuedCredentials,
-    KnownHostRecord, PortForwardRecord, PresentedHostKey, ServerInfo, SnippetRecord, SshKeyFacts,
-    SshKeyRecord, SyncSummary,
+    AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictEntry, CoreError,
+    CoreStatus, DeviceRecord, DirectConnection, GroupRecord, HostRecord, IdentityRecord,
+    IssuedCredentials, KnownHostRecord, PortForwardRecord, PresentedHostKey, ServerInfo,
+    SnippetRecord, SshKeyFacts, SshKeyRecord, SyncSummary,
 };
 
 /// The API client and engine for one server URL.
@@ -263,21 +263,35 @@ impl Inner {
                 Some(ItemData::SshKey(key)) => Some(key),
                 _ => None,
             });
-        let auth = match (&key, &identity.password) {
-            (Some(key), _) => AuthMethod::PublicKey {
+        let credentials = Credentials {
+            key: key.map(|key| KeyCredential {
                 private_openssh: Zeroizing::new(key.private_openssh.clone()),
                 passphrase: key.passphrase.clone().map(Zeroizing::new),
-            },
-            (None, Some(password)) => AuthMethod::Password(Zeroizing::new(password.clone())),
-            (None, None) => return Err(CoreError::NoIdentity),
+            }),
+            password: identity.password.clone().map(Zeroizing::new),
         };
         Ok(ConnectOptions {
             host: host.address.clone(),
             port: host.port,
             username: identity.username.clone(),
-            auth,
+            credentials,
             keepalive_secs: host.keepalive_secs,
         })
+    }
+
+    async fn open_session(
+        self: &Arc<Self>,
+        options: ConnectOptions,
+        verifier: Arc<dyn HostKeyVerifier>,
+        prompter: Arc<dyn AuthPrompter>,
+    ) -> Result<netkitty_ssh::Session, CoreError> {
+        Ok(connect(
+            options,
+            Arc::new(VaultKnownHosts(self.clone())),
+            Arc::new(ForeignVerifier(verifier)),
+            Arc::new(ForeignPrompter(prompter)),
+        )
+        .await?)
     }
 
     fn saved_forwards(&self, host_id: Uuid) -> Vec<(Uuid, PortForward)> {
@@ -319,6 +333,20 @@ impl KnownHosts for VaultKnownHosts {
             .save(None, &data)
             .map(|_| ())
             .map_err(|error| netkitty_ssh::SshError::KnownHosts(error.to_string()))
+    }
+}
+
+struct ForeignPrompter(Arc<dyn AuthPrompter>);
+
+#[async_trait]
+impl netkitty_ssh::AuthPrompter for ForeignPrompter {
+    async fn prompt(&self, request: netkitty_ssh::PromptRequest) -> Option<Vec<Zeroizing<String>>> {
+        match self.0.prompt(request.into()).await {
+            AuthPromptResponse::Answers { values } => {
+                Some(values.into_iter().map(Zeroizing::new).collect())
+            }
+            AuthPromptResponse::Cancelled => None,
+        }
     }
 }
 
@@ -1094,51 +1122,56 @@ impl NetKittyCore {
     /// Connects to a saved host, resolving its identity and key from the vault. A new
     /// host key goes to `verifier`, and a changed one fails with
     /// [`CoreError::HostKeyChanged`] without asking it.
+    ///
+    /// Signing in tries publickey, then password, then keyboard-interactive, as far as
+    /// the server offers them and continuing through partial success. `prompter` gets
+    /// whatever the identity has not saved. A saved password goes out once at most: to
+    /// the `password` method, or to a first keyboard-interactive round that is exactly
+    /// one hidden prompt. See [`CoreError::AuthFailed`] and [`CoreError::AuthCancelled`].
     pub async fn connect_host(
         &self,
         host_id: String,
         verifier: Arc<dyn HostKeyVerifier>,
+        prompter: Arc<dyn AuthPrompter>,
     ) -> Result<Arc<SshConnection>, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
             let host_id = parse_item_id(&host_id)?;
             let options = inner.connect_options(host_id)?;
             let saved = inner.saved_forwards(host_id);
-            let known_hosts = Arc::new(VaultKnownHosts(inner.clone()));
-            let session =
-                connect(options, known_hosts, Arc::new(ForeignVerifier(verifier))).await?;
+            let session = inner.open_session(options, verifier, prompter).await?;
             Ok(Arc::new(SshConnection::new(session, saved)))
         })
         .await
     }
 
     /// Connects with explicit details, for "quick connect". Host keys still use the
-    /// vault's `known_host` items, so the vault must be unlocked.
+    /// vault's `known_host` items, so the vault must be unlocked. Signing in works as in
+    /// [`Self::connect_host`], so `details` can leave out every secret.
     pub async fn connect_direct(
         &self,
         details: DirectConnection,
         verifier: Arc<dyn HostKeyVerifier>,
+        prompter: Arc<dyn AuthPrompter>,
     ) -> Result<Arc<SshConnection>, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
-            let auth = match (details.private_openssh, details.password) {
-                (Some(private_openssh), _) => AuthMethod::PublicKey {
-                    private_openssh: Zeroizing::new(private_openssh),
-                    passphrase: details.passphrase.map(Zeroizing::new),
-                },
-                (None, Some(password)) => AuthMethod::Password(Zeroizing::new(password)),
-                (None, None) => return Err(CoreError::NoIdentity),
-            };
             let options = ConnectOptions {
                 host: details.host,
                 port: details.port,
                 username: details.username,
-                auth,
+                credentials: Credentials {
+                    key: details
+                        .private_openssh
+                        .map(|private_openssh| KeyCredential {
+                            private_openssh: Zeroizing::new(private_openssh),
+                            passphrase: details.passphrase.map(Zeroizing::new),
+                        }),
+                    password: details.password.map(Zeroizing::new),
+                },
                 keepalive_secs: details.keepalive_secs,
             };
-            let known_hosts = Arc::new(VaultKnownHosts(inner.clone()));
-            let session =
-                connect(options, known_hosts, Arc::new(ForeignVerifier(verifier))).await?;
+            let session = inner.open_session(options, verifier, prompter).await?;
             Ok(Arc::new(SshConnection::new(session, Vec::new())))
         })
         .await

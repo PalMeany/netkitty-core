@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::{Disconnect, client};
-use zeroize::Zeroizing;
 
+use crate::auth::{self, AuthPrompter, Credentials, Target};
 use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
 use crate::known_hosts::{HostKeyVerifier, KnownHosts};
-use crate::{Result, SshError, keys};
+use crate::{Result, SshError};
 
 /// Used when a host sets no `keepalive_secs`.
 pub const DEFAULT_KEEPALIVE_SECS: u32 = 30;
@@ -16,30 +16,13 @@ pub const DEFAULT_KEEPALIVE_SECS: u32 = 30;
 const KEEPALIVE_MAX: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How to authenticate. Secrets are wiped on drop.
-pub enum AuthMethod {
-    Password(Zeroizing<String>),
-    PublicKey {
-        private_openssh: Zeroizing<String>,
-        passphrase: Option<Zeroizing<String>>,
-    },
-}
-
-impl fmt::Debug for AuthMethod {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Password(_) => "AuthMethod::Password",
-            Self::PublicKey { .. } => "AuthMethod::PublicKey",
-        })
-    }
-}
-
 #[derive(Debug)]
 pub struct ConnectOptions {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub auth: AuthMethod,
+    /// What the identity has saved. The server's methods decide what gets used.
+    pub credentials: Credentials,
     /// `0` turns keepalive off. `None` uses [`DEFAULT_KEEPALIVE_SECS`].
     pub keepalive_secs: Option<u32>,
 }
@@ -70,11 +53,14 @@ fn client_config(keepalive_secs: Option<u32>) -> client::Config {
     }
 }
 
-/// Connects, verifies the host key and authenticates.
+/// Connects, verifies the host key and authenticates: publickey, then password, then
+/// keyboard-interactive, limited to what the server offers and continuing through partial
+/// success. `prompter` is asked for anything `options` has no saved answer for.
 pub async fn connect(
     options: ConnectOptions,
     known_hosts: Arc<dyn KnownHosts>,
     verifier: Arc<dyn HostKeyVerifier>,
+    prompter: Arc<dyn AuthPrompter>,
 ) -> Result<Session> {
     let failure: HostKeyFailure = Arc::new(Mutex::new(None));
     let remote_targets: RemoteTargets = Arc::new(Mutex::new(HashMap::new()));
@@ -105,30 +91,12 @@ pub async fn connect(
         }
     };
 
-    let authenticated = match options.auth {
-        AuthMethod::Password(password) => {
-            handle
-                .authenticate_password(options.username, password.as_str())
-                .await?
-        }
-        AuthMethod::PublicKey {
-            private_openssh,
-            passphrase,
-        } => {
-            let key = keys::parse_key(&private_openssh, passphrase.as_ref().map(|p| p.as_str()))?;
-            let rsa_hash = if key.algorithm().is_rsa() {
-                handle.best_supported_rsa_hash().await?
-            } else {
-                None
-            };
-            handle
-                .authenticate_publickey(options.username, keys::with_hash(key, rsa_hash))
-                .await?
-        }
+    let target = Target {
+        host: options.host,
+        port: options.port,
+        username: options.username,
     };
-    if !authenticated.success() {
-        return Err(SshError::AuthFailed);
-    }
+    auth::authenticate(&mut handle, target, options.credentials, prompter.as_ref()).await?;
     Ok(Session {
         handle: Arc::new(handle),
         remote_targets,

@@ -69,10 +69,24 @@ pub enum CoreError {
     },
     #[error("the host key was not trusted")]
     HostKeyRejected,
+    /// No method worked, so show what happened instead of a bare failure. `attempted` is
+    /// in the order tried, and empty means the server offered nothing this identity
+    /// could use. `offered` is what the server would take, out of the kinds known here.
+    /// `key_unusable` means a saved key was skipped because it could not be read, such
+    /// as a wrong or missing passphrase.
     #[error("authentication failed")]
-    AuthFailed,
+    AuthFailed {
+        attempted: Vec<crate::SshAuthKind>,
+        offered: Vec<crate::SshAuthKind>,
+        key_unusable: bool,
+    },
+    /// The user cancelled an [`crate::AuthPrompter`] prompt, so this is not a failure to
+    /// report.
+    #[error("sign-in was cancelled")]
+    AuthCancelled,
     #[error("the private key is invalid or the passphrase is wrong")]
     InvalidKey,
+    /// The host has no identity, so there is no username to sign in with.
     #[error("the host has no usable identity")]
     NoIdentity,
     #[error("the transfer was cancelled")]
@@ -205,7 +219,16 @@ impl From<SshError> for CoreError {
                 presented: (&changed.presented).into(),
             },
             SshError::HostKeyRejected => Self::HostKeyRejected,
-            SshError::AuthFailed => Self::AuthFailed,
+            SshError::AuthFailed {
+                attempted,
+                offered,
+                key_unusable,
+            } => Self::AuthFailed {
+                attempted: attempted.into_iter().map(Into::into).collect(),
+                offered: offered.into_iter().map(Into::into).collect(),
+                key_unusable,
+            },
+            SshError::AuthCancelled => Self::AuthCancelled,
             SshError::InvalidKey => Self::InvalidKey,
             SshError::Cancelled => Self::Cancelled,
             other => Self::Ssh {

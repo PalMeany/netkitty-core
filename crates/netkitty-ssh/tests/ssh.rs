@@ -5,27 +5,31 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use netkitty_ssh::{
-    AuthMethod, CancelToken, ConnectOptions, DynamicForward, EntryKind, KnownHosts, LocalForward,
+    CancelToken, ConnectOptions, DynamicForward, EntryKind, KnownHosts, LocalForward,
     MemoryKnownHosts, PtyOptions, RemoteForward, ShellEvent, ShellSession, SshError, connect,
     generate_ed25519, inspect_private_key,
 };
+use russh::MethodKind;
 use support::{
-    KEY_PASSPHRASE, PASSWORD, Prompt, TestServer, USER, fixture, key_options, logged_in,
-    password_options,
+    AuthPolicy, KEY_PASSPHRASE, PASSWORD, Prompt, TestServer, Typist, USER, fixture, key_options,
+    logged_in, password_options, saved_password,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use zeroize::Zeroizing;
 
 const WAIT: Duration = Duration::from_secs(10);
+
+fn keys_only() -> AuthPolicy {
+    AuthPolicy::offering(&[MethodKind::PublicKey])
+}
 
 async fn connect_with(
     options: ConnectOptions,
     known: Arc<MemoryKnownHosts>,
     prompt: Arc<Prompt>,
 ) -> netkitty_ssh::Result<netkitty_ssh::Session> {
-    connect(options, known, prompt).await
+    connect(options, known, prompt, Typist::silent()).await
 }
 
 #[tokio::test]
@@ -52,7 +56,7 @@ async fn wrong_password_is_rejected() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, SshError::AuthFailed), "{error}");
+    assert!(matches!(error, SshError::AuthFailed { .. }), "{error}");
 }
 
 #[tokio::test]
@@ -72,7 +76,7 @@ async fn public_key_auth_with_every_algorithm() {
 
 #[tokio::test]
 async fn encrypted_private_key_needs_its_passphrase() {
-    let server = TestServer::start("host_a").await;
+    let server = TestServer::start_with("host_a", keys_only()).await;
     let pem = fixture("id_encrypted");
     let session = connect_with(
         key_options(&server, &pem, Some(KEY_PASSPHRASE)),
@@ -97,7 +101,7 @@ async fn encrypted_private_key_needs_its_passphrase() {
 
 #[tokio::test]
 async fn an_unknown_key_is_rejected() {
-    let server = TestServer::start("host_a").await;
+    let server = TestServer::start_with("host_a", keys_only()).await;
     let generated = generate_ed25519("unauthorized").unwrap();
     let error = connect_with(
         key_options(&server, &generated.private_openssh, None),
@@ -106,7 +110,7 @@ async fn an_unknown_key_is_rejected() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, SshError::AuthFailed), "{error}");
+    assert!(matches!(error, SshError::AuthFailed { .. }), "{error}");
 }
 
 #[test]
@@ -143,7 +147,7 @@ fn debug_output_never_contains_credentials() {
         host: "h".to_owned(),
         port: 22,
         username: "u".to_owned(),
-        auth: AuthMethod::Password(Zeroizing::new(secret.to_owned())),
+        credentials: saved_password(secret),
         keepalive_secs: None,
     };
     assert!(!format!("{options:?}").contains(secret));
@@ -399,6 +403,7 @@ async fn keepalive_detects_a_dead_connection() {
         options,
         Arc::new(MemoryKnownHosts::default()),
         Prompt::answering(true),
+        Typist::silent(),
     )
     .await
     .unwrap();

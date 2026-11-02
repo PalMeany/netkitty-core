@@ -303,7 +303,94 @@ impl From<SftpEntry> for RemoteEntry {
     }
 }
 
-/// How to reach a host when not going through a vault item.
+/// A way of signing in to an SSH server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshAuthKind {
+    PublicKey,
+    Password,
+    KeyboardInteractive,
+}
+
+impl From<netkitty_ssh::AuthKind> for SshAuthKind {
+    fn from(kind: netkitty_ssh::AuthKind) -> Self {
+        match kind {
+            netkitty_ssh::AuthKind::PublicKey => Self::PublicKey,
+            netkitty_ssh::AuthKind::Password => Self::Password,
+            netkitty_ssh::AuthKind::KeyboardInteractive => Self::KeyboardInteractive,
+        }
+    }
+}
+
+/// What a prompt is for, so that the UI can word it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AuthPromptKind {
+    /// The `password` method, for an identity with no saved password.
+    Password,
+    /// One round of `keyboard-interactive`.
+    KeyboardInteractive,
+}
+
+/// One question.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AuthPromptField {
+    pub text: String,
+    /// When false, hide the answer as it is typed.
+    pub echo: bool,
+}
+
+/// Questions for the user. `name`, `instructions` and the field text may come from the
+/// server, so treat them as untrusted plain text, and any of them may be empty. Show
+/// `instructions` even when `fields` is empty, and then answer with no values.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AuthPromptRequest {
+    pub kind: AuthPromptKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub name: String,
+    pub instructions: String,
+    pub fields: Vec<AuthPromptField>,
+}
+
+impl From<netkitty_ssh::PromptRequest> for AuthPromptRequest {
+    fn from(request: netkitty_ssh::PromptRequest) -> Self {
+        Self {
+            kind: match request.kind {
+                netkitty_ssh::PromptKind::Password => AuthPromptKind::Password,
+                netkitty_ssh::PromptKind::KeyboardInteractive => {
+                    AuthPromptKind::KeyboardInteractive
+                }
+            },
+            host: request.host,
+            port: request.port,
+            username: request.username,
+            name: request.name,
+            instructions: request.instructions,
+            fields: request
+                .fields
+                .into_iter()
+                .map(|field| AuthPromptField {
+                    text: field.text,
+                    echo: field.echo,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The answers to an [`AuthPromptRequest`]. Holds secrets, so it has no `Debug`.
+#[derive(uniffi::Enum)]
+pub enum AuthPromptResponse {
+    /// One value per field, in order.
+    Answers {
+        values: Vec<String>,
+    },
+    Cancelled,
+}
+
+/// How to reach a host when not going through a vault item. `password` and
+/// `private_openssh` are both optional: what the server wants and these do not cover goes
+/// to the [`crate::AuthPrompter`].
 #[derive(uniffi::Record)]
 pub struct DirectConnection {
     pub host: String,

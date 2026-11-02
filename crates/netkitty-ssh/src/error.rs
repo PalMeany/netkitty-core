@@ -1,10 +1,16 @@
 use thiserror::Error;
 
+use crate::auth::AuthKind;
 use crate::known_hosts::HostKeyChanged;
 
 pub type Result<T> = core::result::Result<T, SshError>;
 
-/// Errors never carry passwords or key material.
+fn names(kinds: &[AuthKind]) -> String {
+    let names: Vec<String> = kinds.iter().map(AuthKind::to_string).collect();
+    names.join(", ")
+}
+
+/// Errors never carry passwords, prompt answers or key material.
 #[derive(Debug, Error)]
 pub enum SshError {
     #[error("could not connect: {0}")]
@@ -18,8 +24,21 @@ pub enum SshError {
     /// The user declined to trust a new host.
     #[error("the host key was not trusted")]
     HostKeyRejected,
-    #[error("authentication failed")]
-    AuthFailed,
+    /// No method worked. `attempted` is in the order tried, and is empty when the server
+    /// offered nothing this identity could use. `offered` is the methods this client
+    /// knows out of those the server listed. `key_unusable` means a saved key was
+    /// skipped because it could not be read.
+    #[error("authentication failed (tried: {})", names(.attempted))]
+    AuthFailed {
+        attempted: Vec<AuthKind>,
+        offered: Vec<AuthKind>,
+        key_unusable: bool,
+    },
+    /// The user cancelled a prompt, so the connection was closed.
+    #[error("authentication was cancelled")]
+    AuthCancelled,
+    #[error("the prompt returned {got} answers for {expected} questions")]
+    PromptMismatch { expected: usize, got: usize },
     #[error("the private key is invalid or the passphrase is wrong")]
     InvalidKey,
     #[error("unsupported key algorithm {0}")]
@@ -45,7 +64,11 @@ impl From<russh::Error> for SshError {
         match error {
             russh::Error::Disconnect | russh::Error::SendError => Self::SessionClosed,
             russh::Error::RequestDenied => Self::Refused,
-            russh::Error::NotAuthenticated => Self::AuthFailed,
+            russh::Error::NotAuthenticated => Self::AuthFailed {
+                attempted: Vec::new(),
+                offered: Vec::new(),
+                key_unusable: false,
+            },
             other => Self::Protocol(other.to_string()),
         }
     }
