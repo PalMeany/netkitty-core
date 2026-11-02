@@ -440,3 +440,21 @@ async fn weak_kdf_from_the_server_stops_login() {
     let _ = Uint8Array::new_with_length(0);
     let _: Option<&js_sys::Error> = error.dyn_ref();
 }
+
+#[wasm_bindgen_test]
+async fn registering_after_sign_out_makes_a_new_account() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "one");
+    let create = |address: &str| {
+        web.register(
+            address.to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+    };
+    let first = json_of(&create("first@example.com").await.unwrap());
+    web.logout().await.unwrap();
+    let second = json_of(&create("second@example.com").await.unwrap());
+    assert_ne!(first["accountId"], second["accountId"]);
+}

@@ -472,3 +472,47 @@ fn wipe_removes_everything_but_the_device_id() {
     assert!(store.vaults().unwrap().is_empty());
     store.create_local(&key).unwrap();
 }
+
+#[test]
+fn only_a_vault_with_no_server_account_may_register() {
+    let (mut store, _, _) = new_store();
+    store.check_can_register().unwrap();
+    store.set_server_url("https://example.test").unwrap();
+    store.check_can_register().unwrap();
+
+    store
+        .mark_registered("https://example.test", "a@example.com")
+        .unwrap();
+    assert!(matches!(
+        store.check_can_register(),
+        Err(StoreError::LocalVaultExists)
+    ));
+    store.mark_signed_out().unwrap();
+    assert!(
+        matches!(
+            store.check_can_register(),
+            Err(StoreError::LocalVaultExists)
+        ),
+        "signing out leaves the account's ID in use"
+    );
+
+    store.detach_from_server().unwrap();
+    store.check_can_register().unwrap();
+}
+
+#[test]
+fn wiping_a_signed_out_vault_allows_registering_under_a_new_account() {
+    let (mut store, _, _) = new_store();
+    let before = store.account_id().unwrap();
+    store
+        .mark_registered("https://example.test", "a@example.com")
+        .unwrap();
+    store.mark_signed_out().unwrap();
+
+    store.wipe().unwrap();
+    store.check_can_register().unwrap();
+    store
+        .create_local(&AccountKey::generate().unwrap())
+        .unwrap();
+    assert_ne!(store.account_id().unwrap(), before);
+}

@@ -569,6 +569,11 @@ impl NetKittyCore {
 
     /// Creates an account. A device with a local vault keeps it: the same keys are
     /// wrapped for the server, nothing is re-encrypted, and `sync_now` uploads it.
+    ///
+    /// A vault that already belongs to an account fails with
+    /// [`CoreError::LocalVaultExists`] before any network call, signed in or not. That is
+    /// the same error as signing in to another account, with the same way out:
+    /// [`Self::remove_vault_from_device`], and then this call again.
     pub async fn register(
         &self,
         email: String,
@@ -579,6 +584,7 @@ impl NetKittyCore {
         let inner = self.inner.clone();
         on_runtime(async move {
             let password = Zeroizing::new(password);
+            inner.store().check_can_register()?;
             inner.ensure_local_vault()?;
             let (account_id, account_key) = {
                 let store = inner.store();

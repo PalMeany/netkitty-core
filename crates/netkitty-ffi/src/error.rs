@@ -52,6 +52,9 @@ pub enum CoreError {
     NotFound,
     #[error("invalid input: {reason}")]
     InvalidInput { reason: String },
+    /// From signing in to another account, or registering on a device whose vault already
+    /// belongs to an account. Vaults do not merge: after the user agrees, call
+    /// [`crate::NetKittyCore::remove_vault_from_device`] and try again.
     #[error("this device has a local vault under another account")]
     LocalVaultExists,
     /// The host key does not match a trusted one. There is no "connect anyway": show both

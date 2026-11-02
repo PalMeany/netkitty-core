@@ -204,6 +204,17 @@ impl Store {
         self.meta_get(KEY_EMAIL)
     }
 
+    /// Refuses when this vault belongs to an account a server knows, whether or not it is
+    /// signed in. Registering reuses the vault's account ID, which that server already
+    /// holds, so the user has to remove the vault from this device first. Only a sign-in
+    /// or registration records the email, and deleting the account clears it again.
+    pub fn check_can_register(&self) -> Result<()> {
+        match self.email()? {
+            Some(_) => Err(StoreError::LocalVaultExists),
+            None => Ok(()),
+        }
+    }
+
     /// Records the account's server after registering or signing in. Nothing about the
     /// local vault changes: the same keys and envelopes stay in place.
     pub fn mark_registered(&mut self, server_url: &str, email: &str) -> Result<()> {

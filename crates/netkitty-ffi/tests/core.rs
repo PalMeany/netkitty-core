@@ -1015,3 +1015,64 @@ async fn server_url_can_change_only_while_signed_out() {
         Err(CoreError::InvalidInput { .. })
     ));
 }
+
+#[tokio::test]
+async fn registering_after_sign_out_stops_before_the_network_until_the_vault_is_removed() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let register = |address: String| {
+        let core = first.core.clone();
+        async move {
+            core.register(
+                address,
+                PASSWORD.to_owned(),
+                AccountSecurity::Password,
+                None,
+            )
+            .await
+        }
+    };
+    register(email()).await.unwrap();
+    first.core.save_host(new_host("old", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+
+    // Signed in, and then signed out: both are the same one path for the UI.
+    fake.clear_requests();
+    assert!(matches!(
+        register(email()).await,
+        Err(CoreError::LocalVaultExists)
+    ));
+    first.core.logout().await.unwrap();
+    fake.clear_requests();
+    assert!(matches!(
+        register(email()).await,
+        Err(CoreError::LocalVaultExists)
+    ));
+    assert!(fake.requests().is_empty(), "nothing reached the server");
+    assert_eq!(first.core.list_hosts().unwrap().len(), 1, "nothing changed");
+
+    first.core.remove_vault_from_device().await.unwrap();
+    register(email()).await.unwrap();
+    let status = first.core.status().unwrap();
+    assert!(status.signed_in);
+    assert!(first.core.list_hosts().unwrap().is_empty(), "no merging");
+}
+
+#[tokio::test]
+async fn a_local_vault_that_never_had_an_account_can_still_register() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    first.core.create_local_vault().await.unwrap();
+    first.core.save_host(new_host("mine", "h", 22)).unwrap();
+    first
+        .core
+        .register(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.core.sync_now().await.unwrap().pushed, 1);
+}
