@@ -7,6 +7,18 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Fails the run if the process is still here after `milliseconds`. The timer is unref'd, so it
+// keeps nothing alive itself.
+function failAfter(milliseconds, what) {
+  return setTimeout(() => {
+    const running = process.getActiveResourcesInfo().join(", ");
+    console.error(`FAILED: ${what} (still running: ${running})`);
+    process.exit(1);
+  }, milliseconds).unref();
+}
+
+const wholeRun = failAfter(120_000, "the smoke test took too long");
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
 const netkitty = require(join(root, "build/wasm/nodejs/netkitty_wasm.js"));
@@ -89,3 +101,8 @@ try {
 } finally {
   server?.kill();
 }
+
+// A locked client must leave nothing behind, so nothing here calls `process.exit` on the way
+// out: this process ends by itself once the event loop is empty, or it fails below.
+clearTimeout(wholeRun);
+failAfter(5_000, "something is still running after lock");

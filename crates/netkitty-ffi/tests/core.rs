@@ -632,6 +632,31 @@ async fn live_sync_runs_in_the_background() {
     second.core.stop_live();
 }
 
+/// A locked or stopped client keeps no loop and no timer, whichever way it got there.
+#[tokio::test]
+async fn nothing_stays_scheduled_after_a_lock_or_stop_live() {
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    app.core.sync_now().await.unwrap();
+
+    let start = |delegate: &Arc<Delegate>| app.core.start_live(delegate.clone());
+    let delegate = Arc::new(Delegate::default());
+    start(&delegate);
+    wait_until(|| app.live.waiting() > 0).await;
+    app.core.stop_live();
+    wait_until(|| app.live.waiting() == 0).await;
+
+    let delegate = Arc::new(Delegate::default());
+    start(&delegate);
+    wait_until(|| app.live.waiting() > 0).await;
+    let writes_before = fake.requests().len();
+    app.core.lock();
+    wait_until(|| app.live.waiting() == 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(app.live.waiting(), 0);
+    assert_eq!(fake.requests().len(), writes_before, "and no more requests");
+}
+
 /// The audit's case: the second device signs in before the first has uploaded, so the account
 /// ends up with two vaults, and which one sorts first is down to chance.
 #[tokio::test]

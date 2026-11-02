@@ -150,9 +150,21 @@ impl HttpTransport for FetchTransport {
     }
 }
 
+/// A `setTimeout` a wait is on. The live loop drops waits all the time, and dropping one does
+/// nothing to the JS side, so without this every one of them would stay scheduled, up to an hour
+/// past a lock, and keep a Node process alive.
+struct PendingTimer(JsValue);
+
+impl Drop for PendingTimer {
+    fn drop(&mut self) {
+        clear_timeout(&self.0);
+    }
+}
+
 /// `/v1/events` over the global `WebSocket`, with timers from `setTimeout`.
 #[derive(Debug, Default)]
-pub(crate) struct BrowserLive;
+#[doc(hidden)]
+pub struct BrowserLive;
 
 struct BrowserConnection {
     socket: WebSocket,
@@ -236,9 +248,11 @@ impl LiveTransport for BrowserLive {
     }
 
     async fn sleep_ms(&self, milliseconds: u64) {
+        let mut timer = JsValue::UNDEFINED;
         let promise = Promise::new(&mut |resolve, _| {
-            set_timeout(&resolve, milliseconds.min(i32::MAX as u64) as i32);
+            timer = set_timeout(&resolve, milliseconds.min(i32::MAX as u64) as i32);
         });
+        let _timer = PendingTimer(timer);
         let _ = JsFuture::from(promise).await;
     }
 }

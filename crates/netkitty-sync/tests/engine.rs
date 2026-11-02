@@ -3033,6 +3033,70 @@ async fn a_burst_of_writes_is_one_sync() {
     live.task.await.unwrap();
 }
 
+/// The loop has to be gone once it is told to stop, with no wait of any kind left behind.
+#[tokio::test]
+async fn stopping_live_sync_leaves_nothing_scheduled() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let live = start_live(first, &fake);
+    connected(&live).await;
+    wait_until(|| live.transport.waiting() > 0).await;
+
+    let transport = live.transport.clone();
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+    assert_eq!(transport.waiting(), 0);
+
+    // The same while polling, while settling writes, and with a retry due.
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    fake.refuse_sockets(true);
+    let live = start_live(first, &fake);
+    wait_until(|| live.transport.sleeps() == vec![POLL_INTERVAL_MS]).await;
+    live.device.add_host("settling");
+    live.writes.noted();
+    wait_until(|| live.transport.sleeps().len() == 2).await;
+    let transport = live.transport.clone();
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+    assert_eq!(transport.waiting(), 0);
+}
+
+/// A socket that never opens must not outlive a stop.
+struct NeverConnects;
+
+#[async_trait::async_trait]
+impl netkitty_sync::LiveTransport for NeverConnects {
+    async fn connect(
+        &self,
+        _url: &str,
+    ) -> Result<Box<dyn netkitty_sync::EventConnection>, netkitty_sync::TransportError> {
+        futures::future::pending().await
+    }
+
+    async fn sleep_ms(&self, _milliseconds: u64) {
+        futures::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stopping_during_a_connect_ends_the_loop() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let device = Arc::new(first);
+    let engine = Arc::new(SyncEngine::new(device.api.clone(), device.store.clone()));
+    let listener = Arc::new(RecordingListener::default());
+    let live = LiveSync::new(engine, Arc::new(NeverConnects), listener.clone());
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(live.run(stopped));
+    wait_until(|| !listener.synced.lock().unwrap().is_empty()).await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the loop has to end")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_huge_retry_after_cannot_park_live_sync() {
     let (fake, url) = server();

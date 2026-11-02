@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures::channel::{mpsc, oneshot};
+use futures::future::FusedFuture;
 use futures::{FutureExt, StreamExt};
 use uuid::Uuid;
 
@@ -78,6 +79,13 @@ fn idle_wait(failures: u32) -> u64 {
             .saturating_mul(1 << (failures - 1).min(16))
             .min(RETRY_LONGEST_MS),
     }
+}
+
+/// Whether `stop` has fired, for the places that do not wait on it. A sync runs to its end
+/// rather than being cut off, since a refresh cut off would cost the session, and this is how
+/// the loop finds out afterwards.
+fn stopped(stop: &mut Stop) -> bool {
+    stop.is_terminated() || (&mut *stop).now_or_never().is_some()
 }
 
 /// Everything already noted goes up with the next sync, so it needs no sync of its own.
@@ -191,7 +199,7 @@ impl<S: SyncStore> LiveSync<S> {
         loop {
             let result = self.engine.sync_all().await;
             let wait = rate_limit_wait(&result);
-            if self.report(result) {
+            if self.report(result) || stopped(stop) {
                 return true;
             }
             let Some(wait) = wait else {
@@ -272,7 +280,14 @@ impl<S: SyncStore> LiveSync<S> {
         refused_after_refresh: &mut bool,
     ) -> SocketEnd {
         let url = self.engine.api().server().events_url();
-        let Ok(mut connection) = self.transport.connect(&url).await else {
+        let connected = {
+            let mut connecting = std::pin::pin!(self.transport.connect(&url).fuse());
+            futures::select! {
+                connected = connecting => connected,
+                _ = &mut *stop => return SocketEnd::Stopped,
+            }
+        };
+        let Ok(mut connection) = connected else {
             return SocketEnd::Down;
         };
         let Some(token) = self.engine.api().access_token() else {
@@ -352,7 +367,7 @@ impl<S: SyncStore> LiveSync<S> {
                 self.sync_once(stop).await
             }
             other => {
-                if self.report(other) {
+                if self.report(other) || stopped(stop) {
                     return true;
                 }
                 let Some(wait) = wait else {

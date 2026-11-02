@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use js_sys::{Array, JSON, Reflect, Uint8Array};
 use netkitty_crypto::{b64, internals};
+use netkitty_sync::LiveTransport;
 use netkitty_sync::ServerUrl;
 use netkitty_sync::testing::FakeServer;
 use netkitty_wasm::*;
@@ -1319,6 +1320,114 @@ async fn listings_name_saved_secrets_and_conflicts_hide_them() {
     assert!(!row.to_string().contains("hunter2"));
     let asked = json_of(&web.conflicts(Some(true)).unwrap().get(0));
     assert_eq!(asked["data"]["password"], json!("hunter2hunter2"));
+}
+
+/// The fake server's socket, with the real `setTimeout` waits this client uses in a browser.
+struct BrowserTimers(netkitty_sync::testing::FakeLive);
+
+#[async_trait::async_trait(?Send)]
+impl netkitty_sync::LiveTransport for BrowserTimers {
+    async fn connect(
+        &self,
+        url: &str,
+    ) -> Result<Box<dyn netkitty_sync::EventConnection>, netkitty_sync::TransportError> {
+        self.0.connect(url).await
+    }
+
+    async fn sleep_ms(&self, milliseconds: u64) {
+        BrowserLive.sleep_ms(milliseconds).await;
+    }
+}
+
+/// Wraps the global timers, so that a test can see what is scheduled for the long term. The
+/// harness has short timers of its own, which do not count.
+fn watch_timers() -> JsValue {
+    js_sys::eval(
+        "(() => {
+            const set = globalThis.setTimeout, clear = globalThis.clearTimeout;
+            const long = new Set();
+            globalThis.setTimeout = (callback, milliseconds, ...rest) => {
+                const timer = set((...values) => {
+                    long.delete(timer);
+                    callback(...values);
+                }, milliseconds, ...rest);
+                if (milliseconds >= 1000) long.add(timer);
+                return timer;
+            };
+            globalThis.clearTimeout = (timer) => {
+                long.delete(timer);
+                clear(timer);
+            };
+            return {
+                count: () => long.size,
+                restore: () => {
+                    globalThis.setTimeout = set;
+                    globalThis.clearTimeout = clear;
+                },
+            };
+        })()",
+    )
+    .unwrap()
+}
+
+fn call(watch: &JsValue, method: &str) -> JsValue {
+    let method: js_sys::Function = Reflect::get(watch, &method.into())
+        .unwrap()
+        .unchecked_into();
+    method.call0(watch).unwrap()
+}
+
+fn long_timers(watch: &JsValue) -> f64 {
+    call(watch, "count").as_f64().unwrap()
+}
+
+/// `setTimeout` knows nothing about a Rust future being dropped, which left an hour's worth of
+/// timer behind for every wait the live loop gave up on, and kept a Node process running.
+#[wasm_bindgen_test]
+async fn nothing_stays_scheduled_after_a_lock_or_stop_live() {
+    let fake = FakeServer::new();
+    let web = NetKittyClient::with_transports(
+        ServerUrl::parse("https://fake.test").unwrap(),
+        Arc::new(fake.clone()),
+        Arc::new(BrowserTimers(fake.live())),
+        "timers".to_owned(),
+    );
+    web.prepare_registration(
+        "timers@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let watch = watch_timers();
+    let listener = Closure::<dyn FnMut(JsValue)>::new(|_| {});
+    let listener: &js_sys::Function = listener.as_ref().unchecked_ref();
+
+    async fn settle(watch: &JsValue, wanted: fn(f64) -> bool) -> bool {
+        for _ in 0..200 {
+            if wanted(long_timers(watch)) {
+                return true;
+            }
+            yield_to_loop().await;
+        }
+        false
+    }
+
+    web.start_live(listener.clone()).unwrap();
+    assert!(settle(&watch, |count| count > 0.0).await, "the idle timer");
+    web.stop_live();
+    let cleared = settle(&watch, |count| count == 0.0).await;
+
+    web.start_live(listener.clone()).unwrap();
+    let running = settle(&watch, |count| count > 0.0).await;
+    web.lock(None).unwrap();
+    let locked = settle(&watch, |count| count == 0.0).await;
+    call(&watch, "restore");
+    assert!(cleared, "after stopLive");
+    assert!(running, "the idle timer again");
+    assert!(locked, "after lock");
 }
 
 /// Locks the moment the answer to one request is back, while the flow that sent it still

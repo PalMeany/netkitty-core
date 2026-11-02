@@ -7,7 +7,7 @@
 //! comparison, which is only acceptable because it never leaves a test.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -1034,6 +1034,7 @@ impl FakeServer {
             idle_sleeps: Arc::new(Mutex::new(Vec::new())),
             idle_release,
             idle_released: Arc::new(futures::lock::Mutex::new(idle_released)),
+            waiting: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -1092,6 +1093,23 @@ pub struct FakeLive {
     idle_sleeps: Arc<Mutex<Vec<u64>>>,
     idle_release: mpsc::UnboundedSender<()>,
     idle_released: Arc<futures::lock::Mutex<mpsc::UnboundedReceiver<()>>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// Counts a wait for as long as it exists, which is what a real timer would stay scheduled for.
+struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl core::fmt::Debug for FakeLive {
@@ -1107,6 +1125,11 @@ impl FakeLive {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// How many waits exist right now, of either kind.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     /// Lets one sleep finish.
@@ -1155,6 +1178,7 @@ impl LiveTransport for FakeLive {
     }
 
     async fn sleep_ms(&self, milliseconds: u64) {
+        let _waiting = Waiting::start(&self.waiting);
         self.sleeps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1163,6 +1187,7 @@ impl LiveTransport for FakeLive {
     }
 
     async fn sleep_idle_ms(&self, milliseconds: u64) {
+        let _waiting = Waiting::start(&self.waiting);
         self.idle_sleeps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

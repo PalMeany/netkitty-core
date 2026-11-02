@@ -15,3 +15,5 @@ mod transport;
 
 pub use client::NetKittyClient;
 pub use primitives::*;
+#[doc(hidden)]
+pub use transport::BrowserLive;
