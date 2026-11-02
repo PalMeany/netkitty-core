@@ -1306,6 +1306,16 @@ async fn listings_name_saved_secrets_and_conflicts_hide_them() {
     other.sync().await.unwrap();
     let mine = js(json!({ "label": "mine", "username": "root" }));
     web.update_item(id.clone(), mine).unwrap();
+    // In the same millisecond, the random device IDs would decide which edit is newer.
+    let later = js_sys::Promise::new(&mut |resolve, _| {
+        let timers = js_sys::global();
+        let set: js_sys::Function = Reflect::get(&timers, &"setTimeout".into())
+            .unwrap()
+            .unchecked_into();
+        set.call2(&JsValue::NULL, &resolve, &JsValue::from(5))
+            .unwrap();
+    });
+    wasm_bindgen_futures::JsFuture::from(later).await.unwrap();
     let theirs = js(json!({ "label": "theirs", "username": "root" }));
     other.update_item(id.clone(), theirs).unwrap();
     other.sync().await.unwrap();

@@ -2545,6 +2545,8 @@ async fn a_real_edit_during_a_pending_edit_is_still_a_conflict() {
 
     first.set_label(&id, "edited there first");
     first.sync().await;
+    // In the same millisecond, the random device IDs would decide which edit is newer.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     second.set_label(&id, "edited here later");
     let report = second.sync().await;
     assert!(report.refused.is_empty());
