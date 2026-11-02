@@ -1027,6 +1027,11 @@ async fn a_read_only_folder_fails_clearly_and_changes_nothing() {
     std::fs::create_dir(&remote).unwrap();
     std::fs::write(remote.join("app.conf"), b"old").unwrap();
     set_mode(&remote, 0o555);
+    // Root ignores folder permissions, which is how a CI container runs this.
+    if std::fs::write(remote.join("probe"), b"").is_ok() {
+        eprintln!("SKIPPED read-only folder test: this user ignores folder permissions.");
+        return;
+    }
     let error = sftp
         .upload(&source, "/etc/app.conf", &no_progress(), &cancel)
         .await
