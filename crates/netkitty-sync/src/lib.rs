@@ -1,14 +1,47 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Sync client for `docs/sync-protocol.md`: API client, pull and push engine, conflict
+//! resolution and live updates.
+//!
+//! The server is untrusted, so the engine checks everything it receives: AEAD failures
+//! are refused, older HLCs cannot replace newer ones, and deletion is read from the
+//! plaintext only. Platform work sits behind [`HttpTransport`], [`LiveTransport`] and
+//! [`SyncStore`], so the engine compiles to wasm32.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod account;
+mod client;
+mod engine;
+mod error;
+mod live;
+mod memory;
+mod server_url;
+mod store;
+mod transport;
+mod wire;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod native;
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+mod sqlite;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use account::{
+    IssuedSecrets, LoginOutcome, NewAccount, PasswordChange, RecoveryTicket, RegisterOutcome,
+    SecurityMode, begin_recovery, change_password, complete_recovery, delete_account, login,
+    register,
+};
+pub use client::{ApiClient, TokenSink};
+pub use engine::{RefusalReason, RefusedItem, SyncEngine, SyncReport};
+pub use error::{ApiCode, ApiError, Result, SyncError};
+pub use live::{LiveMode, LiveSync, POLL_INTERVAL_MS, SyncListener};
+pub use memory::{MemoryStore, MemoryStoreState};
+pub use server_url::{DEFAULT_SERVER_URL, ServerUrl};
+pub use store::{RemoteVault, StoreResult, SyncStore, VaultUpload};
+pub use transport::{
+    EventConnection, EventFrame, HttpRequest, HttpResponse, HttpTransport, LiveTransport, Method,
+    TransportError,
+};
+pub use wire::{
+    AccountInfo, ApiDevice, BatchItem, BatchResponse, BatchResult, BatchStatus, ChangesResponse,
+    DeviceInfo, InstanceInfo, InstanceLimits, LoginResponse, Platform, Registration, RemoteItem,
+    ServerEvent, Tokens, VaultSummary,
+};

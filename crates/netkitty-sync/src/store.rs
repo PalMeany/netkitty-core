@@ -1,0 +1,73 @@
+use netkitty_crypto::VaultKey;
+use netkitty_model::{Item, ItemRecord};
+use uuid::Uuid;
+
+use crate::transport::MaybeSend;
+
+pub type StoreResult<T> = core::result::Result<T, String>;
+
+/// A vault to add from `GET /v1/vaults`.
+#[derive(Debug, Clone)]
+pub struct RemoteVault {
+    pub summary: crate::VaultSummary,
+}
+
+/// What `POST /v1/vaults` needs.
+#[derive(Clone)]
+#[allow(missing_debug_implementations)]
+pub struct VaultUpload {
+    pub id: Uuid,
+    pub wrapped_vault_key: Vec<u8>,
+    pub wrapped_meta: Vec<u8>,
+}
+
+/// The engine's view of a local store: envelopes, cursors and conflicts. Both
+/// `netkitty_store::Store` and [`crate::MemoryStore`] implement it. Implementations are
+/// synchronous, and the engine never holds one across an await.
+///
+/// Errors are strings because they only ever reach the user as text.
+pub trait SyncStore: MaybeSend {
+    fn vault_ids(&self) -> StoreResult<Vec<Uuid>>;
+    /// Vaults created locally that the server has not seen yet.
+    fn vaults_to_upload(&self) -> StoreResult<Vec<VaultUpload>>;
+    fn mark_vault_on_server(&mut self, vault: &Uuid) -> StoreResult<()>;
+    /// Adds a vault from the server, refusing a wrapped key that does not open.
+    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<()>;
+    /// Creates a fresh personal vault, for an account that has none yet.
+    fn create_personal_vault(&mut self) -> StoreResult<VaultUpload>;
+    fn vault_key(&self, vault: &Uuid) -> StoreResult<VaultKey>;
+
+    fn cursor(&self, vault: &Uuid) -> StoreResult<u64>;
+    fn set_cursor(&mut self, vault: &Uuid, cursor: u64) -> StoreResult<()>;
+
+    fn record(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<ItemRecord>>;
+    fn item_ids(&self, vault: &Uuid) -> StoreResult<Vec<Uuid>>;
+    fn pending(&self, vault: &Uuid) -> StoreResult<Vec<ItemRecord>>;
+
+    /// Stores a server version as clean. `item` is `None` when the envelope opened but
+    /// this build cannot parse the plaintext.
+    fn apply_remote(
+        &mut self,
+        vault: &Uuid,
+        record: &ItemRecord,
+        item: Option<Item>,
+    ) -> StoreResult<()>;
+    /// Moves a pending write onto a newer revision.
+    fn rebase(&mut self, vault: &Uuid, item: &Uuid, rev: u64, seq: u64) -> StoreResult<()>;
+    fn mark_pushed(
+        &mut self,
+        vault: &Uuid,
+        item: &Uuid,
+        pushed_payload: &[u8],
+        rev: u64,
+        seq: u64,
+    ) -> StoreResult<()>;
+    /// Queues an item the server no longer has for upload as a create.
+    fn mark_for_upload(&mut self, vault: &Uuid, item: &Uuid) -> StoreResult<()>;
+    fn save_conflict(
+        &mut self,
+        vault: &Uuid,
+        loser: &ItemRecord,
+        winning_rev: u64,
+    ) -> StoreResult<()>;
+}

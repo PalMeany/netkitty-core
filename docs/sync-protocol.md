@@ -225,7 +225,14 @@ Only the newest revision of each item is returned, ordered by `seq`. A client re
 the call with `next_since` until `has_more` is false, then stores the cursor.
 
 Tombstones are kept for 90 days. A `since` older than that horizon returns
-`410 resync_required`, and the client refetches from `0` and reconciles.
+`410 resync_required`, and the client refetches from `0` and reconciles. `since=0` never
+returns `410`.
+
+To reconcile, the client applies the refetched items by the usual rules. An item it holds
+that the refetch did not return is not treated as deleted, because only a plaintext
+tombstone may delete and a server must not be able to erase items by forcing a resync and
+omitting them. The client keeps it and pushes it again with `base_rev = 0`. A device away
+for longer than the horizon can therefore bring back an item that was deleted elsewhere.
 
 ### `POST /v1/vaults/{id}/items/batch`
 

@@ -214,24 +214,37 @@ impl Store {
             return Err(StoreError::AlreadyInitialized);
         }
         let account_id = random_uuid()?;
-        let vault_id = random_uuid()?;
-        let vault_key = VaultKey::generate()?;
-        let wrapped_vault_key = account_key.wrap_vault_key(&account_id, &vault_id, &vault_key)?;
-        let wrapped_meta = vault_key.seal_meta(&vault_id, &VaultMeta::personal().encode()?)?;
         self.meta_set(KEY_ACCOUNT, &account_id.to_string())?;
-        self.insert_vault_row(&VaultRow {
-            id: vault_id,
+        self.unlock(account_key)?;
+        let vault = self.create_personal_vault()?;
+        Ok(LocalAccount {
+            account_id,
+            vault_id: vault.id,
+        })
+    }
+
+    /// Creates a personal vault under the unlocked account, not yet on any server.
+    pub fn create_personal_vault(&mut self) -> Result<VaultRow> {
+        let state = self.state()?;
+        let id = random_uuid()?;
+        let key = VaultKey::generate()?;
+        let wrapped_vault_key = state
+            .account_key
+            .wrap_vault_key(&state.account_id, &id, &key)?;
+        let wrapped_meta = key.seal_meta(&id, &VaultMeta::personal().encode()?)?;
+        let row = VaultRow {
+            id,
             wrapped_vault_key,
             wrapped_meta,
             role: "owner".to_owned(),
             cursor: 0,
             on_server: false,
-        })?;
-        self.unlock(account_key)?;
-        Ok(LocalAccount {
-            account_id,
-            vault_id,
-        })
+        };
+        self.insert_vault_row(&row)?;
+        self.state_mut()?
+            .vaults
+            .insert(id, VaultSession::new(id, key));
+        Ok(row)
     }
 
     /// Takes on an existing account after a sign-in, and unlocks. A device with a

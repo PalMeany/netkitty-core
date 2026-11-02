@@ -1,0 +1,502 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use futures::lock::Mutex as AsyncMutex;
+use netkitty_crypto::VaultKey;
+use netkitty_model::{Hlc, Item, ItemRecord, ModelError, open_item};
+use uuid::Uuid;
+
+use crate::error::ApiCode;
+use crate::store::{RemoteVault, SyncStore, VaultUpload};
+use crate::wire::{BatchItem, BatchStatus, RemoteItem};
+use crate::{ApiClient, Result, SyncError};
+
+/// Conflicts resolve in one extra round each, so this only guards against a server that
+/// keeps inventing them.
+const MAX_PUSH_ROUNDS: usize = 8;
+
+/// Why an incoming version was not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// Its HLC is older than the version already held, so this could be a rollback.
+    Replay,
+    /// The envelope did not open: tampered, swapped between items, or truncated.
+    Tampered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedItem {
+    pub vault_id: Uuid,
+    pub item_id: Uuid,
+    pub reason: RefusalReason,
+}
+
+/// What a sync did. Refusals are not errors, because one bad item must not stop the rest,
+/// but they are surfaced: a non-empty list means the server misbehaved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Remote versions stored locally.
+    pub pulled: usize,
+    /// Local versions accepted by the server.
+    pub pushed: usize,
+    /// Conflicts the local version won.
+    pub conflicts_local_won: usize,
+    /// Conflicts the remote version won. The local version is in `conflicts`.
+    pub conflicts_remote_won: usize,
+    pub refused: Vec<RefusedItem>,
+    /// Items above `max_item_bytes`, left pending.
+    pub oversized: Vec<Uuid>,
+    /// The server answered `410 resync_required` and the vault was refetched from `0`.
+    pub resynced: bool,
+    /// Local items the server no longer had after a resync, queued for upload again.
+    pub reuploaded: usize,
+}
+
+impl SyncReport {
+    fn absorb(&mut self, other: SyncReport) {
+        self.pulled += other.pulled;
+        self.pushed += other.pushed;
+        self.conflicts_local_won += other.conflicts_local_won;
+        self.conflicts_remote_won += other.conflicts_remote_won;
+        self.refused.extend(other.refused);
+        self.oversized.extend(other.oversized);
+        self.resynced |= other.resynced;
+        self.reuploaded += other.reuploaded;
+    }
+}
+
+/// How an opened remote version compares with the stored one.
+enum Verdict {
+    /// Store it. `keep_local` is set when a pending local write loses to it.
+    Apply { keep_local: Option<ItemRecord> },
+    /// The stored version is the same one, so only sync metadata moves.
+    SameVersion,
+    /// A pending local write is newer and stays pending, on the remote revision.
+    LocalWins,
+    /// The stored version is newer and nothing local is pending: a rollback attempt.
+    Replay,
+}
+
+/// The pull and push engine for one account.
+pub struct SyncEngine<S> {
+    api: Arc<ApiClient>,
+    store: Arc<Mutex<S>>,
+    /// One sync at a time, so that two pushes never race on the same `base_rev`.
+    running: AsyncMutex<()>,
+}
+
+impl<S> core::fmt::Debug for SyncEngine<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncEngine").finish_non_exhaustive()
+    }
+}
+
+fn store_error(error: String) -> SyncError {
+    SyncError::Store(error)
+}
+
+fn record_from(remote: &RemoteItem, deleted: bool) -> ItemRecord {
+    ItemRecord {
+        id: remote.id,
+        rev: remote.rev,
+        seq: remote.seq,
+        deleted,
+        payload: remote.payload.clone(),
+        updated_at: remote.updated_at.clone(),
+        dirty: false,
+    }
+}
+
+impl<S: SyncStore> SyncEngine<S> {
+    pub fn new(api: Arc<ApiClient>, store: Arc<Mutex<S>>) -> Self {
+        Self {
+            api,
+            store,
+            running: AsyncMutex::new(()),
+        }
+    }
+
+    pub fn api(&self) -> &Arc<ApiClient> {
+        &self.api
+    }
+
+    fn store(&self) -> MutexGuard<'_, S> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Brings every vault in line with the server: creates or uploads vaults the server
+    /// lacks, adds vaults this device lacks, then pulls and pushes each one.
+    pub async fn sync_all(&self) -> Result<SyncReport> {
+        let _running = self.running.lock().await;
+        let vault_ids = self.reconcile_vaults().await?;
+        let mut report = SyncReport::default();
+        for vault_id in vault_ids {
+            report.absorb(self.sync_vault_locked(&vault_id).await?);
+        }
+        Ok(report)
+    }
+
+    /// Pulls and pushes one vault, for a `vault_changed` event.
+    pub async fn sync_vault(&self, vault_id: &Uuid) -> Result<SyncReport> {
+        let _running = self.running.lock().await;
+        self.sync_vault_locked(vault_id).await
+    }
+
+    async fn reconcile_vaults(&self) -> Result<Vec<Uuid>> {
+        let remote = self.api.vaults().await?;
+        let remote_ids: HashSet<Uuid> = remote.iter().map(|vault| vault.id).collect();
+        let known: HashSet<Uuid> = self
+            .store()
+            .vault_ids()
+            .map_err(store_error)?
+            .into_iter()
+            .collect();
+
+        for summary in remote {
+            if !known.contains(&summary.id) {
+                self.store()
+                    .add_vault(RemoteVault { summary })
+                    .map_err(store_error)?;
+            }
+        }
+
+        let uploads = self.store().vaults_to_upload().map_err(store_error)?;
+        for upload in uploads {
+            if remote_ids.contains(&upload.id) {
+                self.store()
+                    .mark_vault_on_server(&upload.id)
+                    .map_err(store_error)?;
+            } else {
+                self.upload_vault(&upload).await?;
+            }
+        }
+
+        let mut ids = self.store().vault_ids().map_err(store_error)?;
+        if ids.is_empty() {
+            let upload = self.store().create_personal_vault().map_err(store_error)?;
+            self.upload_vault(&upload).await?;
+            ids.push(upload.id);
+        }
+        Ok(ids)
+    }
+
+    async fn upload_vault(&self, upload: &VaultUpload) -> Result<()> {
+        let created = self
+            .api
+            .create_vault(upload.id, &upload.wrapped_vault_key, &upload.wrapped_meta)
+            .await;
+        match created {
+            Ok(()) => {}
+            // An earlier attempt got through but its response was lost.
+            Err(error) if error.is_code(&ApiCode::Conflict) => {}
+            Err(error) => return Err(error),
+        }
+        self.store()
+            .mark_vault_on_server(&upload.id)
+            .map_err(store_error)
+    }
+
+    async fn sync_vault_locked(&self, vault_id: &Uuid) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        let key = self.store().vault_key(vault_id).map_err(store_error)?;
+        self.pull(vault_id, &key, &mut report).await?;
+        self.push(vault_id, &key, &mut report).await?;
+        Ok(report)
+    }
+
+    async fn pull(&self, vault_id: &Uuid, key: &VaultKey, report: &mut SyncReport) -> Result<()> {
+        let mut since = self.store().cursor(vault_id).map_err(store_error)?;
+        let mut seen = HashSet::new();
+        loop {
+            let page = match self.api.changes(vault_id, since, None).await {
+                Ok(page) => page,
+                Err(error) if error.is_code(&ApiCode::ResyncRequired) => {
+                    if report.resynced {
+                        return Err(SyncError::Protocol("resync_required for since=0"));
+                    }
+                    report.resynced = true;
+                    since = 0;
+                    seen.clear();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for remote in &page.items {
+                seen.insert(remote.id);
+                self.receive(vault_id, key, remote, report)?;
+            }
+            if !page.has_more {
+                since = if report.resynced {
+                    page.next_since
+                } else {
+                    since.max(page.next_since)
+                };
+                break;
+            }
+            if page.next_since <= since {
+                return Err(SyncError::Protocol("changes did not advance"));
+            }
+            since = page.next_since;
+        }
+
+        // The cursor moves only once every page has been processed, as the spec requires.
+        self.store()
+            .set_cursor(vault_id, since)
+            .map_err(store_error)?;
+
+        if report.resynced {
+            self.reconcile_missing(vault_id, &seen, report)?;
+        }
+        Ok(())
+    }
+
+    /// After a full refetch, an item this device holds but the server did not return is
+    /// not deleted: only a plaintext tombstone may delete, so a server cannot erase items
+    /// by forcing a resync and omitting them. The item goes back up as a create instead.
+    fn reconcile_missing(
+        &self,
+        vault_id: &Uuid,
+        seen: &HashSet<Uuid>,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let mut store = self.store();
+        for id in store.item_ids(vault_id).map_err(store_error)? {
+            if seen.contains(&id) {
+                continue;
+            }
+            let Some(record) = store.record(vault_id, &id).map_err(store_error)? else {
+                continue;
+            };
+            // A write never pushed is already queued as a create.
+            if record.dirty && record.rev == 0 {
+                continue;
+            }
+            store.mark_for_upload(vault_id, &id).map_err(store_error)?;
+            report.reuploaded += 1;
+        }
+        Ok(())
+    }
+
+    /// Decides what to do with a remote version.
+    fn judge(&self, local: &ItemRecord, local_item: Option<&Item>, remote_hlc: &Hlc) -> Verdict {
+        let Some(local_item) = local_item else {
+            // The local copy is unreadable, so it can neither be compared nor protected.
+            return Verdict::Apply { keep_local: None };
+        };
+        match remote_hlc.cmp(&local_item.hlc) {
+            core::cmp::Ordering::Greater => Verdict::Apply {
+                keep_local: local.dirty.then(|| local.clone()),
+            },
+            core::cmp::Ordering::Equal => Verdict::SameVersion,
+            core::cmp::Ordering::Less if local.dirty => Verdict::LocalWins,
+            core::cmp::Ordering::Less => Verdict::Replay,
+        }
+    }
+
+    /// Handles one version from `changes` or from a push conflict. Deletion comes from
+    /// the decrypted plaintext; `remote.deleted` is not consulted.
+    fn receive(
+        &self,
+        vault_id: &Uuid,
+        key: &VaultKey,
+        remote: &RemoteItem,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let mut store = self.store();
+        let local = store.record(vault_id, &remote.id).map_err(store_error)?;
+
+        if local
+            .as_ref()
+            .is_some_and(|local| local.payload == remote.payload)
+        {
+            // This device's own write coming back. It may have been accepted with the
+            // response lost, in which case this also clears `dirty`.
+            store
+                .mark_pushed(
+                    vault_id,
+                    &remote.id,
+                    &remote.payload,
+                    remote.rev,
+                    remote.seq,
+                )
+                .map_err(store_error)?;
+            return Ok(());
+        }
+
+        let opened = match open_item(key, vault_id, &remote.id, &remote.payload) {
+            Ok(item) => Some(item),
+            // The envelope is authentic but this build cannot parse the plaintext. It
+            // came from a client holding the vault key, so it is preserved opaquely.
+            Err(ModelError::Malformed(_)) => None,
+            Err(_) => {
+                report.refused.push(RefusedItem {
+                    vault_id: *vault_id,
+                    item_id: remote.id,
+                    reason: RefusalReason::Tampered,
+                });
+                return Ok(());
+            }
+        };
+
+        let deleted = opened.as_ref().is_some_and(|item| item.deleted);
+        let verdict = match (&local, &opened) {
+            (None, _) => Verdict::Apply { keep_local: None },
+            (Some(local), Some(item)) => {
+                let local_item = open_item(key, vault_id, &local.id, &local.payload).ok();
+                self.judge(local, local_item.as_ref(), &item.hlc)
+            }
+            (Some(local), None) => Verdict::Apply {
+                keep_local: local.dirty.then(|| local.clone()),
+            },
+        };
+
+        match verdict {
+            Verdict::Apply { keep_local } => {
+                if let Some(loser) = keep_local {
+                    store
+                        .save_conflict(vault_id, &loser, remote.rev)
+                        .map_err(store_error)?;
+                    report.conflicts_remote_won += 1;
+                }
+                store
+                    .apply_remote(vault_id, &record_from(remote, deleted), opened)
+                    .map_err(store_error)?;
+                report.pulled += 1;
+            }
+            Verdict::SameVersion | Verdict::LocalWins => {
+                store
+                    .rebase(vault_id, &remote.id, remote.rev, remote.seq)
+                    .map_err(store_error)?;
+                if matches!(verdict, Verdict::LocalWins) {
+                    report.conflicts_local_won += 1;
+                }
+            }
+            Verdict::Replay => report.refused.push(RefusedItem {
+                vault_id: *vault_id,
+                item_id: remote.id,
+                reason: RefusalReason::Replay,
+            }),
+        }
+        Ok(())
+    }
+
+    fn batch_items(
+        &self,
+        vault_id: &Uuid,
+        skip: &HashSet<Uuid>,
+        report: &mut SyncReport,
+    ) -> Result<Vec<BatchItem>> {
+        let limit = self.api.limits().max_item_bytes;
+        let pending = self.store().pending(vault_id).map_err(store_error)?;
+        let mut items = Vec::with_capacity(pending.len());
+        for record in pending {
+            if skip.contains(&record.id) {
+                continue;
+            }
+            // Limits are checked on the base64 size, which holds whichever way a server
+            // measures an item. See `max_item_bytes` in sync-protocol.md.
+            let encoded_len = (record.payload.len() as u64).div_ceil(3) * 4;
+            if limit > 0 && encoded_len > limit {
+                if !report.oversized.contains(&record.id) {
+                    report.oversized.push(record.id);
+                }
+                continue;
+            }
+            items.push(BatchItem {
+                id: record.id,
+                base_rev: record.rev,
+                deleted: record.deleted,
+                payload: record.payload,
+            });
+        }
+        Ok(items)
+    }
+
+    async fn push(&self, vault_id: &Uuid, key: &VaultKey, report: &mut SyncReport) -> Result<()> {
+        let batch_size = (self.api.limits().max_batch_items as usize).max(1);
+        // Items whose `current` was refused stay pending for a later sync, not this one.
+        let mut skip = HashSet::new();
+        for _round in 0..MAX_PUSH_ROUNDS {
+            let items = self.batch_items(vault_id, &skip, report)?;
+            if items.is_empty() {
+                return Ok(());
+            }
+            for chunk in items.chunks(batch_size) {
+                self.push_chunk(vault_id, key, chunk, &mut skip, report)
+                    .await?;
+            }
+        }
+        Err(SyncError::Protocol("push conflicts did not settle"))
+    }
+
+    async fn push_chunk(
+        &self,
+        vault_id: &Uuid,
+        key: &VaultKey,
+        chunk: &[BatchItem],
+        skip: &mut HashSet<Uuid>,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let response = self.api.push_batch(vault_id, chunk).await?;
+        if response.results.len() != chunk.len() {
+            return Err(SyncError::Protocol("batch result count mismatch"));
+        }
+        for (sent, result) in chunk.iter().zip(&response.results) {
+            if sent.id != result.id {
+                return Err(SyncError::Protocol("batch results out of order"));
+            }
+            match result.status {
+                BatchStatus::Ok => {
+                    let (Some(rev), Some(seq)) = (result.rev, result.seq) else {
+                        return Err(SyncError::Protocol("batch ok without rev and seq"));
+                    };
+                    self.store()
+                        .mark_pushed(vault_id, &sent.id, &sent.payload, rev, seq)
+                        .map_err(store_error)?;
+                    report.pushed += 1;
+                }
+                BatchStatus::Conflict => {
+                    self.resolve_conflict(
+                        vault_id,
+                        key,
+                        sent,
+                        result.current.as_ref(),
+                        skip,
+                        report,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_conflict(
+        &self,
+        vault_id: &Uuid,
+        key: &VaultKey,
+        sent: &BatchItem,
+        current: Option<&RemoteItem>,
+        skip: &mut HashSet<Uuid>,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let Some(current) = current else {
+            // The stored item is gone (a collected tombstone), so there is nothing to
+            // lose to. Send it again as a create.
+            self.store()
+                .rebase(vault_id, &sent.id, 0, 0)
+                .map_err(store_error)?;
+            return Ok(());
+        };
+        if current.id != sent.id {
+            return Err(SyncError::Protocol("conflict for a different item"));
+        }
+        let refused_before = report.refused.len();
+        self.receive(vault_id, key, current, report)?;
+        if report.refused.len() > refused_before {
+            skip.insert(sent.id);
+        }
+        Ok(())
+    }
+}
