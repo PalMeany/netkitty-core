@@ -38,6 +38,8 @@ struct SavedItem {
     payload: Vec<u8>,
     updated_at: Option<String>,
     dirty: bool,
+    #[serde(default)]
+    base_hlc: Option<Hlc>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +93,8 @@ struct Vault {
     last_full_pull_ms: u64,
     full_pull_progress: Option<String>,
     records: BTreeMap<Uuid, ItemRecord>,
+    /// The version each pending edit was based on.
+    edit_bases: HashMap<Uuid, Hlc>,
     conflicts: Vec<ConflictRecord>,
     session: VaultSession,
 }
@@ -157,7 +161,11 @@ impl MemoryStore {
                 .map_err(err)?;
             let mut session = VaultSession::new(saved.id, key);
             let mut records = BTreeMap::new();
+            let mut edit_bases = HashMap::new();
             for item in saved.items {
+                if let Some(base) = item.base_hlc {
+                    edit_bases.insert(item.id, base);
+                }
                 let record = ItemRecord {
                     id: item.id,
                     rev: item.rev,
@@ -195,6 +203,7 @@ impl MemoryStore {
                     last_full_pull_ms: saved.last_full_pull_ms,
                     full_pull_progress: saved.full_pull_progress,
                     records,
+                    edit_bases,
                     conflicts,
                     session,
                 },
@@ -228,6 +237,7 @@ impl MemoryStore {
                         payload: record.payload.clone(),
                         updated_at: record.updated_at.clone(),
                         dirty: record.dirty,
+                        base_hlc: vault.edit_bases.get(&record.id).cloned(),
                     })
                     .collect(),
                 conflicts: vault
@@ -343,6 +353,13 @@ impl MemoryStore {
             .vaults
             .get_mut(vault)
             .ok_or_else(|| "no such vault".to_owned())?;
+        // The first edit since the last clean version sets this, and later ones keep it.
+        if target.records.get(&id).is_some_and(|known| !known.dirty) {
+            match target.session.get(&id) {
+                Some(held) => target.edit_bases.insert(id, held.hlc.clone()),
+                None => target.edit_bases.remove(&id),
+            };
+        }
         target.records.insert(id, record);
         target.session.accept(id, Some(item), &mut self.clock);
         Ok(id)
@@ -449,6 +466,7 @@ impl MemoryStore {
                 last_full_pull_ms: 0,
                 full_pull_progress: None,
                 records: BTreeMap::new(),
+                edit_bases: HashMap::new(),
                 conflicts: Vec::new(),
                 session: VaultSession::new(id, key),
             },
@@ -507,6 +525,7 @@ impl SyncStore for MemoryStore {
                 last_full_pull_ms: 0,
                 full_pull_progress: None,
                 records: BTreeMap::new(),
+                edit_bases: HashMap::new(),
                 conflicts: Vec::new(),
                 session: VaultSession::new(summary.id, key),
             },
@@ -576,6 +595,10 @@ impl SyncStore for MemoryStore {
             .collect())
     }
 
+    fn edit_base(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<Hlc>> {
+        Ok(self.vault(vault)?.edit_bases.get(item).cloned())
+    }
+
     fn apply_remote(
         &mut self,
         vault: &Uuid,
@@ -586,6 +609,7 @@ impl SyncStore for MemoryStore {
             .vaults
             .get_mut(vault)
             .ok_or_else(|| "no such vault".to_owned())?;
+        target.edit_bases.remove(&record.id);
         target.records.insert(record.id, record.clone());
         target.session.accept(record.id, item, &mut self.clock);
         Ok(())
@@ -607,21 +631,30 @@ impl SyncStore for MemoryStore {
         rev: u64,
         seq: u64,
     ) -> StoreResult<()> {
-        if let Some(record) = self.vault_mut(vault)?.records.get_mut(item) {
+        let target = self.vault_mut(vault)?;
+        if let Some(record) = target.records.get_mut(item) {
             record.rev = rev;
             record.seq = seq;
             if record.payload == pushed_payload {
                 record.dirty = false;
+                target.edit_bases.remove(item);
             }
         }
         Ok(())
     }
 
     fn mark_for_upload(&mut self, vault: &Uuid, item: &Uuid) -> StoreResult<()> {
-        if let Some(record) = self.vault_mut(vault)?.records.get_mut(item) {
+        let target = self.vault_mut(vault)?;
+        if let Some(record) = target.records.get_mut(item) {
             record.rev = 0;
             record.seq = 0;
             record.dirty = true;
+            if let Some(held) = target.session.get(item) {
+                target
+                    .edit_bases
+                    .entry(*item)
+                    .or_insert_with(|| held.hlc.clone());
+            }
         }
         Ok(())
     }

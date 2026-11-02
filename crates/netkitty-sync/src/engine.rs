@@ -166,6 +166,10 @@ enum Verdict {
     LocalWins,
     /// The stored version is newer and nothing local is pending: a rollback attempt.
     Replay,
+    /// A pending write is newer, and this is the version it was based on or an older one,
+    /// under a newer revision. Nobody edited anything, so it is no conflict: it is a replay,
+    /// and keeping it would let a restore bring it back.
+    ReplayUnderEdit,
 }
 
 /// The pull and push engine for one account.
@@ -570,7 +574,14 @@ impl<S: SyncStore> SyncEngine<S> {
     }
 
     /// Decides what to do with a remote version.
-    fn judge(&self, local: &ItemRecord, local_item: Option<&Item>, remote_hlc: &Hlc) -> Verdict {
+    fn judge(
+        &self,
+        local: &ItemRecord,
+        local_item: Option<&Item>,
+        base: Option<&Hlc>,
+        remote_hlc: &Hlc,
+        remote_rev: u64,
+    ) -> Verdict {
         let Some(local_item) = local_item else {
             // The local copy is unreadable, so it can neither be compared nor protected.
             return Verdict::Apply { keep_local: None };
@@ -580,7 +591,14 @@ impl<S: SyncStore> SyncEngine<S> {
                 keep_local: local.dirty.then(|| local.clone()),
             },
             core::cmp::Ordering::Equal => Verdict::SameVersion,
-            core::cmp::Ordering::Less if local.dirty => Verdict::LocalWins,
+            core::cmp::Ordering::Less if local.dirty => {
+                let replayed = base.is_some_and(|base| remote_hlc <= base);
+                if replayed && remote_rev > local.rev {
+                    Verdict::ReplayUnderEdit
+                } else {
+                    Verdict::LocalWins
+                }
+            }
             core::cmp::Ordering::Less => Verdict::Replay,
         }
     }
@@ -635,7 +653,14 @@ impl<S: SyncStore> SyncEngine<S> {
             (None, _) => Verdict::Apply { keep_local: None },
             (Some(local), Some(item)) => {
                 let local_item = open_item(key, vault_id, &local.id, &local.payload).ok();
-                self.judge(local, local_item.as_ref(), &item.hlc)
+                let base = store.edit_base(vault_id, &local.id).map_err(store_error)?;
+                self.judge(
+                    local,
+                    local_item.as_ref(),
+                    base.as_ref(),
+                    &item.hlc,
+                    remote.rev,
+                )
             }
             (Some(local), None) => Verdict::Apply {
                 keep_local: local.dirty.then(|| local.clone()),
@@ -673,6 +698,17 @@ impl<S: SyncStore> SyncEngine<S> {
                     .map_err(store_error)?;
                 report.conflicts_local_won += 1;
             }
+            // The write stays pending, and goes up on top of what the server now serves.
+            Verdict::ReplayUnderEdit => {
+                store
+                    .rebase(vault_id, &remote.id, remote.rev, remote.seq)
+                    .map_err(store_error)?;
+                report.refused.push(RefusedItem {
+                    vault_id: *vault_id,
+                    item_id: remote.id,
+                    reason: RefusalReason::Replay,
+                });
+            }
             // A full pull is where a server that lost history shows, so the older version is
             // still refused, and this device's newer one goes back up on top of it.
             Verdict::Replay if report.resynced || report.reconciled => {
@@ -683,6 +719,14 @@ impl<S: SyncStore> SyncEngine<S> {
                     .rebase(vault_id, &remote.id, remote.rev, remote.seq)
                     .map_err(store_error)?;
                 report.reuploaded += 1;
+                // Only a resync comes with the server's word that it lost something.
+                if !report.resynced {
+                    report.refused.push(RefusedItem {
+                        vault_id: *vault_id,
+                        item_id: remote.id,
+                        reason: RefusalReason::Replay,
+                    });
+                }
             }
             Verdict::Replay => report.refused.push(RefusedItem {
                 vault_id: *vault_id,
@@ -839,7 +883,13 @@ impl<S: SyncStore> SyncEngine<S> {
         }
         let refused_before = report.refused.len();
         self.receive(vault_id, key, current, report)?;
-        if report.refused.len() > refused_before {
+        // A replay under a pending edit moves the edit onto it, so that one goes up now.
+        let moved = self
+            .store()
+            .record(vault_id, &sent.id)
+            .map_err(store_error)?
+            .is_some_and(|record| record.rev == current.rev);
+        if report.refused.len() > refused_before && !moved {
             skip.insert(sent.id);
         }
         Ok(())

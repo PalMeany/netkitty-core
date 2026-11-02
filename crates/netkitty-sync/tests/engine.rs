@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::channel::oneshot;
-use netkitty_crypto::{CryptoError, KdfParams, SecretKey, b64};
+use netkitty_crypto::{AccountKey, CryptoError, KdfParams, SecretKey, b64};
 use netkitty_model::{Hlc, Host, Item, ItemData};
 use netkitty_sync::testing::{FakeLive, FakeServer};
 use netkitty_sync::{
     ApiClient, ApiCode, BatchItem, HttpTransport, LiveMode, LiveSync, LocalWrites, MemoryStore,
     POLL_INTERVAL_MS, PUSH_DEBOUNCE_MS, RefusalReason, SecurityMode, ServerUrl, SyncEngine,
-    SyncError, SyncListener, SyncReport, TokenSink, Tokens,
+    SyncError, SyncListener, SyncReport, SyncStore, TokenSink, Tokens,
 };
 use serde_json::json;
 use support::{
@@ -2455,6 +2455,101 @@ async fn the_daily_pull_sends_back_what_the_server_lost_and_deletes_nothing() {
     assert_eq!(report.reuploaded, 1);
     assert_eq!(second.label(&id).unwrap(), "kept by devices");
     assert!(fake.item(&vault, &id).is_some(), "it went back up");
+}
+
+/// A pending edit used to turn a replay into a conflict, and restoring that conflict would
+/// have spread the old secret under a new HLC.
+#[tokio::test]
+async fn a_replay_during_a_pending_edit_is_refused_and_kept_nowhere() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("old-leaked-password");
+    first.sync().await;
+    second.sync().await;
+    let old = fake.item(&vault, &id).unwrap().payload.clone();
+    first.set_label(&id, "rotated");
+    first.sync().await;
+    second.sync().await;
+
+    second.set_label(&id, "rotated and renamed");
+    fake.tamper_item(&vault, &id, false, &old);
+    let report = second.sync().await;
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].reason, RefusalReason::Replay);
+    assert_eq!(report.conflicts_local_won, 0);
+    assert_eq!(second.conflict_count(), 0);
+
+    assert_eq!(second.label(&id).unwrap(), "rotated and renamed");
+    second.sync().await;
+    assert!(second.store().pending(&vault).unwrap().is_empty());
+    first.sync().await;
+    assert_eq!(first.label(&id).unwrap(), "rotated and renamed");
+}
+
+/// A version the edit was based on can come back with its own `rev`, and that is a normal day.
+#[tokio::test]
+async fn the_daily_pull_during_a_pending_edit_is_not_a_replay() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("settled");
+    first.sync().await;
+    second.sync().await;
+
+    second.set_label(&id, "being edited");
+    second.store().set_last_full_pull_ms(&vault, 1).unwrap();
+    let report = second.sync().await;
+    assert!(report.reconciled);
+    assert!(report.refused.is_empty());
+    assert_eq!(second.conflict_count(), 0);
+    assert_eq!(report.pushed, 1);
+}
+
+/// A real edit from elsewhere that lost to this one is still kept.
+#[tokio::test]
+async fn a_real_edit_during_a_pending_edit_is_still_a_conflict() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let id = first.add_host("settled");
+    first.sync().await;
+    second.sync().await;
+
+    first.set_label(&id, "edited there first");
+    first.sync().await;
+    second.set_label(&id, "edited here later");
+    let report = second.sync().await;
+    assert!(report.refused.is_empty());
+    assert_eq!(report.conflicts_local_won, 1);
+    assert_eq!(second.conflict_count(), 1);
+}
+
+/// The base of an edit has to outlive a restart, or the replay would pass as a conflict.
+#[test]
+fn the_memory_store_keeps_the_base_of_an_edit_across_an_export() {
+    let account = AccountKey::generate().unwrap();
+    let id = || netkitty_crypto::random_uuid().unwrap();
+    let mut memory = MemoryStore::new(id(), id(), account.duplicate(), || 5);
+    let upload = memory.create_personal_vault().unwrap();
+    let data = ItemData::from_parts("host", &json!({ "label": "web", "address": "h" })).unwrap();
+    let item = memory.insert(&upload.id, &data).unwrap();
+    assert_eq!(memory.edit_base(&upload.id, &item).unwrap(), None);
+    let record = memory.record(&upload.id, &item).unwrap().unwrap();
+    memory
+        .mark_pushed(&upload.id, &item, &record.payload, 1, 1)
+        .unwrap();
+    memory.update(&upload.id, &item, &data).unwrap();
+    let base = memory.edit_base(&upload.id, &item).unwrap();
+    assert!(base.is_some());
+    memory.update(&upload.id, &item, &data).unwrap();
+    assert_eq!(memory.edit_base(&upload.id, &item).unwrap(), base);
+
+    let saved = serde_json::to_string(&memory.export()).unwrap();
+    let restored = MemoryStore::restore(serde_json::from_str(&saved).unwrap(), account, || 5);
+    assert_eq!(
+        restored.unwrap().edit_base(&upload.id, &item).unwrap(),
+        base
+    );
 }
 
 /// Passes everything on, except that `/changes` dies after a set number of pages.

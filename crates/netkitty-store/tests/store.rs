@@ -537,3 +537,41 @@ fn the_kdf_pin_outlasts_a_sign_out_but_not_the_account() {
     store.wipe().unwrap();
     assert_eq!(store.kdf_pin().unwrap(), None);
 }
+
+/// A database from before the column came in: this is the upgrade every install takes.
+#[test]
+fn a_version_1_database_upgrades_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE vaults (id TEXT PRIMARY KEY, wrapped_vault_key BLOB NOT NULL,
+                     wrapped_meta BLOB NOT NULL, role TEXT NOT NULL,
+                     cursor INTEGER NOT NULL DEFAULT 0, on_server INTEGER NOT NULL DEFAULT 0)
+                     WITHOUT ROWID;
+                 CREATE TABLE items (vault_id TEXT NOT NULL REFERENCES vaults (id)
+                     ON DELETE CASCADE, id TEXT NOT NULL, rev INTEGER NOT NULL,
+                     seq INTEGER NOT NULL, deleted INTEGER NOT NULL, payload BLOB NOT NULL,
+                     updated_at TEXT, dirty INTEGER NOT NULL, PRIMARY KEY (vault_id, id))
+                     WITHOUT ROWID;
+                 CREATE TABLE conflicts (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     vault_id TEXT NOT NULL REFERENCES vaults (id) ON DELETE CASCADE,
+                     item_id TEXT NOT NULL, base_rev INTEGER NOT NULL,
+                     winning_rev INTEGER NOT NULL, payload BLOB NOT NULL,
+                     recorded_at INTEGER NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+    }
+    let path = path.to_str().unwrap();
+    Store::open(path).unwrap();
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    connection.prepare("SELECT base_hlc FROM items").unwrap();
+}

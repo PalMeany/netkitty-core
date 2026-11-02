@@ -1,5 +1,5 @@
 use netkitty_crypto::VaultKey;
-use netkitty_model::{Item, ItemRecord};
+use netkitty_model::{Hlc, Item, ItemRecord};
 use uuid::Uuid;
 
 use crate::transport::MaybeSend;
@@ -57,6 +57,8 @@ pub trait SyncStore: MaybeSend {
     fn record(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<ItemRecord>>;
     fn item_ids(&self, vault: &Uuid) -> StoreResult<Vec<Uuid>>;
     fn pending(&self, vault: &Uuid) -> StoreResult<Vec<ItemRecord>>;
+    /// The version a pending edit was based on, if there is one.
+    fn edit_base(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<Hlc>>;
 
     /// Stores a server version as clean. `item` is `None` when the envelope opened but
     /// this build cannot parse the plaintext.

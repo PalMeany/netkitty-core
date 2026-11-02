@@ -399,7 +399,12 @@ The server cannot read items, so merging happens on the client:
    `conflicts` table.
 
 Either way the version that lost was a real edit, so it is never silently lost. The same
-rule applies when a pull finds a version older than a pending local write.
+rule applies when a pull finds a version older than a pending local write, with one exception.
+A client remembers the HLC of the version its pending edit was based on. A remote version at or
+below that HLC under a newer `rev` is no edit at all, but a replay: the client refuses and
+reports it, keeps no copy, and pushes on top of it. A copy would let a restore bring the old
+secret back, under a new HLC. The same version under its own `rev`, as any full pull returns it
+during an edit, is not a replay.
 
 ## Live updates
 

@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::{Result, StoreError};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (
@@ -46,15 +46,24 @@ CREATE TABLE conflicts (
 CREATE INDEX conflicts_item ON conflicts (vault_id, item_id);
 ";
 
+/// `base_hlc` is the version a pending edit was based on, so that a replay of it can be told
+/// from a real edit made elsewhere.
+const SCHEMA_V2: &str = "
+ALTER TABLE items ADD COLUMN base_hlc TEXT;
+";
+
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match version {
-        0 => {
+        0 | 1 => {
             let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA_V1)?;
+            if version == 0 {
+                tx.execute_batch(SCHEMA_V1)?;
+            }
+            tx.execute_batch(SCHEMA_V2)?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
             Ok(())

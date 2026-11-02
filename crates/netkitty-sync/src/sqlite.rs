@@ -1,5 +1,5 @@
 use netkitty_crypto::VaultKey;
-use netkitty_model::{Item, ItemRecord};
+use netkitty_model::{Hlc, Item, ItemRecord};
 use netkitty_store::{Store, VaultRow};
 use uuid::Uuid;
 
@@ -117,6 +117,10 @@ impl SyncStore for Store {
 
     fn pending(&self, vault: &Uuid) -> StoreResult<Vec<ItemRecord>> {
         Store::pending(self, vault).map_err(err)
+    }
+
+    fn edit_base(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<Hlc>> {
+        Store::edit_base(self, vault, item).map_err(err)
     }
 
     fn apply_remote(

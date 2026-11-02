@@ -730,17 +730,24 @@ impl Store {
         rows.map(|row| finish_record(row?)).collect()
     }
 
-    fn write_record(&self, vault_id: &Uuid, record: &ItemRecord) -> Result<()> {
+    fn write_record(
+        &self,
+        vault_id: &Uuid,
+        record: &ItemRecord,
+        base_hlc: Option<&str>,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO items (vault_id, id, rev, seq, deleted, payload, updated_at, dirty)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO items (vault_id, id, rev, seq, deleted, payload, updated_at, dirty,
+                                base_hlc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (vault_id, id) DO UPDATE SET
                  rev = excluded.rev,
                  seq = excluded.seq,
                  deleted = excluded.deleted,
                  payload = excluded.payload,
                  updated_at = excluded.updated_at,
-                 dirty = excluded.dirty",
+                 dirty = excluded.dirty,
+                 base_hlc = excluded.base_hlc",
             params![
                 vault_id.to_string(),
                 record.id.to_string(),
@@ -750,9 +757,53 @@ impl Store {
                 record.payload,
                 record.updated_at,
                 record.dirty,
+                base_hlc,
             ],
         )?;
         Ok(())
+    }
+
+    fn stored_base(&self, vault_id: &Uuid, item_id: &Uuid) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT base_hlc FROM items WHERE vault_id = ?1 AND id = ?2",
+                [vault_id.to_string(), item_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// The HLC of the version now in memory, as text for `base_hlc`.
+    fn held_hlc(&self, vault_id: &Uuid, item_id: &Uuid) -> Result<Option<String>> {
+        let hlc = self
+            .session(vault_id)?
+            .get(item_id)
+            .map(|item| serde_json::to_string(&item.hlc))
+            .transpose()
+            .map_err(|_| StoreError::Corrupt("unwritable HLC"))?;
+        Ok(hlc)
+    }
+
+    /// The version a pending edit was based on: the first edit since the last clean version
+    /// sets it, and later ones keep it.
+    fn base_for_edit(&self, vault_id: &Uuid, item_id: &Uuid) -> Result<Option<String>> {
+        match self.record(vault_id, item_id)? {
+            Some(current) if current.dirty => self.stored_base(vault_id, item_id),
+            Some(_) => self.held_hlc(vault_id, item_id),
+            None => Ok(None),
+        }
+    }
+
+    /// What a pending edit was based on, if there is one.
+    pub fn edit_base(
+        &self,
+        vault_id: &Uuid,
+        item_id: &Uuid,
+    ) -> Result<Option<netkitty_model::Hlc>> {
+        let base = self.stored_base(vault_id, item_id)?;
+        Ok(base.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     fn stamp(&mut self) -> Result<netkitty_model::Hlc> {
@@ -766,7 +817,8 @@ impl Store {
         prepared: ModelResult<(ItemRecord, Item)>,
     ) -> Result<Uuid> {
         let (record, item) = prepared?;
-        self.write_record(vault_id, &record)?;
+        let base = self.base_for_edit(vault_id, &record.id)?;
+        self.write_record(vault_id, &record, base.as_deref())?;
         let state = self.state_mut()?;
         let session = state
             .vaults
@@ -814,7 +866,7 @@ impl Store {
         record: &ItemRecord,
         item: Option<Item>,
     ) -> Result<()> {
-        self.write_record(vault_id, record)?;
+        self.write_record(vault_id, record, None)?;
         let state = self.state_mut()?;
         let session = state
             .vaults
@@ -850,6 +902,7 @@ impl Store {
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE items SET rev = ?3, seq = ?4,
+                 base_hlc = CASE WHEN payload = ?5 THEN NULL ELSE base_hlc END,
                  dirty = CASE WHEN payload = ?5 THEN 0 ELSE dirty END
              WHERE vault_id = ?1 AND id = ?2",
             params![
@@ -865,9 +918,11 @@ impl Store {
 
     /// Marks an item for upload as new, for reconciling after `410 resync_required`.
     pub fn mark_for_upload(&mut self, vault_id: &Uuid, item_id: &Uuid) -> Result<()> {
+        let held = self.held_hlc(vault_id, item_id)?;
         self.conn.execute(
-            "UPDATE items SET rev = 0, seq = 0, dirty = 1 WHERE vault_id = ?1 AND id = ?2",
-            [vault_id.to_string(), item_id.to_string()],
+            "UPDATE items SET rev = 0, seq = 0, dirty = 1, base_hlc = COALESCE(base_hlc, ?3)
+             WHERE vault_id = ?1 AND id = ?2",
+            params![vault_id.to_string(), item_id.to_string(), held],
         )?;
         Ok(())
     }
