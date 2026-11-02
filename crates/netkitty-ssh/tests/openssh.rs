@@ -1,0 +1,283 @@
+//! Interop with a real OpenSSH server. It is opt-in, because no normal test may depend on
+//! the machine's sshd. Set `NETKITTY_TEST_SSHD` to the sshd binary, and this starts a
+//! private unprivileged instance on a loopback port, using a config in a temp directory.
+//! It logs in as the current user, with a key that only that instance accepts.
+//!
+//! ```sh
+//! NETKITTY_TEST_SSHD=/usr/sbin/sshd cargo test -p netkitty-ssh --test openssh -- --nocapture
+//! ```
+
+mod support;
+
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use netkitty_ssh::{
+    AuthMethod, CancelToken, ConnectOptions, DynamicForward, LocalForward, MemoryKnownHosts,
+    PtyOptions, RemoteForward, ShellEvent, ShellSession, connect,
+};
+use support::{Prompt, fixture};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+struct Sshd {
+    child: Child,
+    port: u16,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_private(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn start_sshd(binary: &str) -> Sshd {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let host_key = path.join("host_key");
+    write_private(&host_key, &fixture("host_a"));
+    let authorized = path.join("authorized_keys");
+    write_private(&authorized, &fixture("id_ed25519.pub"));
+    let sftp_server = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server"]
+        .into_iter()
+        .find(|candidate| std::path::Path::new(candidate).exists())
+        .expect("sftp-server");
+    let config = path.join("sshd_config");
+    std::fs::write(
+        &config,
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nPidFile {pid}\n\
+             AuthorizedKeysFile {authorized}\nStrictModes no\nUsePAM no\n\
+             PasswordAuthentication no\nAllowTcpForwarding yes\nGatewayPorts no\n\
+             Subsystem sftp {sftp_server}\n",
+            host = host_key.display(),
+            pid = path.join("sshd.pid").display(),
+            authorized = authorized.display(),
+        ),
+    )
+    .unwrap();
+    let child = Command::new(binary)
+        .args(["-D", "-e", "-f"])
+        .arg(&config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start sshd");
+    let sshd = Sshd { child, port, dir };
+    for _ in 0..200 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return sshd;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("sshd did not start");
+}
+
+async fn read_until(shell: &mut ShellSession, needle: &str) -> String {
+    let mut seen = Vec::new();
+    loop {
+        match timeout(WAIT, shell.next_event()).await {
+            Ok(Some(ShellEvent::Output(bytes))) => {
+                seen.extend_from_slice(&bytes);
+                if String::from_utf8_lossy(&seen).contains(needle) {
+                    return String::from_utf8_lossy(&seen).into_owned();
+                }
+            }
+            other => panic!(
+                "wanted {needle:?}, got {other:?} after {:?}",
+                String::from_utf8_lossy(&seen)
+            ),
+        }
+    }
+}
+
+async fn echo_service() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    port
+}
+
+async fn round_trip(stream: &mut TcpStream, message: &[u8]) {
+    stream.write_all(message).await.unwrap();
+    let mut reply = vec![0u8; message.len()];
+    timeout(WAIT, stream.read_exact(&mut reply))
+        .await
+        .expect("no reply")
+        .unwrap();
+    assert_eq!(reply, message);
+}
+
+#[tokio::test]
+async fn real_openssh_server() {
+    let Ok(binary) = std::env::var("NETKITTY_TEST_SSHD") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "\nSKIPPED real_openssh_server: NETKITTY_TEST_SSHD is not set.\n"
+        );
+        return;
+    };
+    let sshd = start_sshd(&binary);
+    let username = std::env::var("USER").expect("USER");
+    let known = Arc::new(MemoryKnownHosts::default());
+    let prompt = Prompt::answering(true);
+    let session = connect(
+        ConnectOptions {
+            host: "127.0.0.1".to_owned(),
+            port: sshd.port,
+            username,
+            auth: AuthMethod::PublicKey {
+                private_openssh: Zeroizing::new(fixture("id_ed25519")),
+                passphrase: None,
+            },
+            keepalive_secs: Some(5),
+        },
+        known.clone(),
+        prompt.clone(),
+    )
+    .await
+    .expect("connect");
+    assert_eq!(prompt.times_asked(), 1);
+    assert!(fixture("host_a.pub").contains(&known.entries()[0].public_key));
+
+    // A real PTY and a real shell.
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    shell
+        .write(b"stty size; echo marker-$((40+2))\n")
+        .await
+        .unwrap();
+    let output = read_until(&mut shell, "marker-42").await;
+    assert!(output.contains("24 80"), "{output}");
+    shell.resize(132, 43).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    shell
+        .write(b"stty size; echo marker-$((50+2))\n")
+        .await
+        .unwrap();
+    let output = read_until(&mut shell, "marker-52").await;
+    assert!(output.contains("43 132"), "{output}");
+    shell.write(b"exit 3\n").await.unwrap();
+    let status = loop {
+        match timeout(WAIT, shell.next_event()).await.expect("shell end") {
+            Some(ShellEvent::Output(_)) => {}
+            Some(ShellEvent::Closed { exit_status }) => break exit_status,
+            None => panic!("no close event"),
+        }
+    };
+    assert_eq!(status, Some(3));
+
+    // The real sftp-server.
+    let sftp = session.open_sftp().await.unwrap();
+    let base = sshd.dir.path().join("sftp");
+    let base = base.to_str().unwrap().to_owned();
+    sftp.mkdir(&base).await.unwrap();
+    let local = sshd.dir.path().join("source.bin");
+    let data: Vec<u8> = (0..1_000_000u32).map(|index| (index % 253) as u8).collect();
+    std::fs::write(&local, &data).unwrap();
+    let remote = format!("{base}/copy.bin");
+    let cancel = CancelToken::new();
+    let progress = |_: u64, _: Option<u64>| {};
+    sftp.upload(&local, &remote, &progress, &cancel)
+        .await
+        .unwrap();
+    let back = sshd.dir.path().join("back.bin");
+    sftp.download(&remote, &back, &progress, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), data);
+    sftp.chmod(&remote, 0o640).await.unwrap();
+    let stat = sftp.stat(&remote).await.unwrap();
+    assert_eq!(stat.permissions, Some(0o640));
+    assert_eq!(stat.size, Some(data.len() as u64));
+    let renamed = format!("{base}/renamed.bin");
+    sftp.rename(&remote, &renamed).await.unwrap();
+    assert_eq!(sftp.list(&base).await.unwrap()[0].name, "renamed.bin");
+    sftp.delete(&renamed).await.unwrap();
+    sftp.delete(&base).await.unwrap();
+
+    // All three kinds of forwarding through the real server.
+    let echo = echo_service().await;
+    let forward = session
+        .forward_local(LocalForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port: echo,
+        })
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    round_trip(&mut stream, b"local forward").await;
+
+    let forward = session
+        .forward_remote(RemoteForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port: echo,
+        })
+        .await
+        .unwrap();
+    assert_ne!(forward.port(), 0);
+    let mut stream = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    round_trip(&mut stream, b"remote forward").await;
+    forward.stop().await.unwrap();
+
+    let forward = session
+        .forward_dynamic(DynamicForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+        })
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await.unwrap();
+    let mut request = vec![5, 1, 0, 3, 9];
+    request.extend_from_slice(b"localhost");
+    request.extend_from_slice(&echo.to_be_bytes());
+    stream.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    timeout(WAIT, stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply[1], 0, "SOCKS success");
+    round_trip(&mut stream, b"dynamic forward").await;
+
+    session.close().await.unwrap();
+}

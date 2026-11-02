@@ -1,5 +1,6 @@
-// Drives the built wasm package through real fetch and WebSocket, against the fake server
-// on a loopback port. Run through scripts/test-wasm.sh.
+// Drives the built wasm package through real fetch and WebSocket. The argument is either
+// the path of the fake_server example, started here on a loopback port, as
+// scripts/test-wasm.sh does, or the URL of a running server.
 
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -10,14 +11,19 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
 const netkitty = require(join(root, "build/wasm/nodejs/netkitty_wasm.js"));
 
-const server = spawn(process.argv[2], { stdio: ["ignore", "pipe", "inherit"] });
-const url = await new Promise((resolve, reject) => {
-  server.stdout.on("data", (chunk) => {
-    const match = /listening on (\S+)/.exec(chunk.toString());
-    if (match) resolve(match[1]);
-  });
-  server.on("exit", () => reject(new Error("the server exited")));
-});
+const target = process.argv[2];
+const server = target.startsWith("http")
+  ? null
+  : spawn(target, { stdio: ["ignore", "pipe", "inherit"] });
+const url = server
+  ? await new Promise((resolve, reject) => {
+      server.stdout.on("data", (chunk) => {
+        const match = /listening on (\S+)/.exec(chunk.toString());
+        if (match) resolve(match[1]);
+      });
+      server.on("exit", () => reject(new Error("the server exited")));
+    })
+  : target;
 
 function check(condition, message) {
   if (!condition) throw new Error(`FAILED: ${message}`);
@@ -79,5 +85,5 @@ try {
   check(!second.isUnlocked(), "lock discards the session");
   console.log("wasm smoke test passed");
 } finally {
-  server.kill();
+  server?.kill();
 }

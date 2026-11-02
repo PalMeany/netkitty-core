@@ -2,12 +2,13 @@
 //!
 //! Every scenario runs in-process against the fake server and over loopback HTTP, which
 //! keeps the suite itself honest. Set `NETKITTY_TEST_SERVER_URL` to run the same scenarios
-//! against a real `netkitty-server`, which must have open registration and email
-//! verification off. Without it, `real_server` prints a visible skip message.
+//! against a real `netkitty-server`. It needs open registration, email verification off,
+//! and rate limits off, because the suite registers many accounts from one address; the
+//! README has the exact settings. Without it, `real_server` prints a visible skip message.
 //!
 //! ```sh
 //! NETKITTY_TEST_SERVER_URL=http://127.0.0.1:8080 \
-//!   cargo test -p netkitty-sync --all-features --test e2e -- --nocapture --test-threads=1
+//!   cargo test -p netkitty-sync --all-features --test e2e real_server -- --nocapture
 //! ```
 //!
 //! Use `NETKITTY_TEST_ALLOW_INSECURE=1` for plain http to a host other than loopback.

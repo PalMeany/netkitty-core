@@ -1,0 +1,36 @@
+image: rust:1.98
+
+stages:
+  - check
+  - test
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
+
+cache:
+  key: "$CI_COMMIT_REF_SLUG"
+  paths:
+    - .cargo-home/registry
+    - target/
+
+# aws-lc-rs, used by russh and reqwest, builds with cmake and clang.
+before_script:
+  - apt-get update -qq && apt-get install -y -qq cmake clang
+
+fmt:
+  stage: check
+  before_script:
+    - rustup component add rustfmt
+  script:
+    - cargo fmt --all --check
+
+clippy:
+  stage: check
+  script:
+    - rustup component add clippy
+    - cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+test:
+  stage: test
+  script:
+    - cargo test --workspace --all-features

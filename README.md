@@ -5,6 +5,75 @@ Shared Rust core for NetKitty: cryptography, data model, encrypted local store, 
 The specs that bind every NetKitty repository live here:
 
 - [Architecture and milestones](docs/ARCHITECTURE.md)
-- [Cryptography](docs/crypto.md)
+- [Cryptography](docs/crypto.md), with [test vectors](docs/crypto-vectors.json)
 - [Sync protocol](docs/sync-protocol.md)
 - [Vault schema](docs/vault-schema.md)
+
+## Crates
+
+| Crate | Purpose |
+| --- | --- |
+| `netkitty-crypto` | Key hierarchy, envelope, KDF rules |
+| `netkitty-model` | Item kinds, HLC, forward compatibility |
+| `netkitty-store` | Encrypted local SQLite store |
+| `netkitty-sync` | API client, sync engine, live updates |
+| `netkitty-ssh` | SSH, SFTP, port forwarding, known hosts |
+| `netkitty-ffi` | UniFFI surface for Swift, Kotlin and C# |
+| `netkitty-wasm` | wasm-bindgen surface for the web client |
+
+## Testing
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo test --workspace --all-features
+```
+
+Native tests are hermetic: SSH runs against an in-process russh server, and sync runs against an in-process implementation of the protocol.
+
+### End-to-end suite
+
+`crates/netkitty-sync/tests/e2e.rs` always runs against the fake server, in-process and over loopback HTTP. To run the same scenarios against a real `netkitty-server`, point it at an instance with open registration, email verification off and rate limits off, because the suite registers many accounts from one address:
+
+```sh
+# On the server:
+NETKITTY_REGISTRATION=open \
+NETKITTY_RATE_PRELOGIN_IP=0 NETKITTY_RATE_PRELOGIN_ACCOUNT=0 \
+NETKITTY_RATE_LOGIN_IP=0 NETKITTY_RATE_LOGIN_ACCOUNT=0 \
+NETKITTY_RATE_REGISTER_IP=0 NETKITTY_RATE_REGISTER_ACCOUNT=0 \
+NETKITTY_RATE_RECOVER_IP=0 NETKITTY_RATE_RECOVER_ACCOUNT=0 \
+NETKITTY_RATE_GENERAL_IP=0 NETKITTY_RATE_GENERAL_ACCOUNT=0 \
+netkitty-server serve
+
+# Here:
+NETKITTY_TEST_SERVER_URL=http://127.0.0.1:8080 \
+  cargo test -p netkitty-sync --all-features --test e2e real_server -- --nocapture
+```
+
+Without `NETKITTY_TEST_SERVER_URL` the test prints a skip message. Plain http to a host other than loopback also needs `NETKITTY_TEST_ALLOW_INSECURE=1`.
+
+### Real OpenSSH
+
+An opt-in test starts a private, unprivileged sshd and exercises a real PTY, the real `sftp-server` and all three kinds of forwarding:
+
+```sh
+NETKITTY_TEST_SSHD=/usr/sbin/sshd cargo test -p netkitty-ssh --test openssh -- --nocapture
+```
+
+## Apple build
+
+```sh
+scripts/build-apple.sh     # build/apple/NetKittyCore.xcframework and swift/netkitty_ffi.swift
+scripts/apple-smoke/run.sh # compiles a Swift program against it and runs it
+```
+
+Add the xcframework and `netkitty_ffi.swift` to the app target, and link the `Security` and `SystemConfiguration` frameworks. Slices are a list at the top of the script, so iOS is only more entries there.
+
+## WebAssembly build
+
+Homebrew's Rust has no wasm32 target, and the scripts find a rustup toolchain on their own. [`scripts/wasm-env.sh`](scripts/wasm-env.sh) lists what to install.
+
+```sh
+scripts/build-wasm.sh  # build/wasm/bundler, for Vite and webpack
+scripts/test-wasm.sh   # wasm-bindgen tests in Node, then a real fetch and WebSocket run
+```
