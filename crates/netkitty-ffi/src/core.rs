@@ -14,10 +14,11 @@ use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::{
     ApiClient, DEFAULT_SERVER_URL, DeviceInfo, HttpTransport, IssuedSecrets, LiveSync,
-    LiveTransport, LoginOutcome, NewAccount, PasswordChange, Platform, PreparedPasswordChange,
-    PreparedRecovery, PreparedRegistration, RecoveryTicket, SecurityMode, ServerUrl, SyncEngine,
-    Tokens, begin_recovery, commit_password_change, commit_recovery, commit_registration,
-    delete_account, login, prepare_password_change, prepare_recovery, prepare_registration,
+    LiveTransport, LocalWrites, LoginOutcome, NewAccount, PasswordChange, Platform,
+    PreparedPasswordChange, PreparedRecovery, PreparedRegistration, RecoveryTicket, SecurityMode,
+    ServerUrl, SyncEngine, Tokens, begin_recovery, commit_password_change, commit_recovery,
+    commit_registration, delete_account, login, prepare_password_change, prepare_recovery,
+    prepare_registration,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -50,6 +51,8 @@ struct Inner {
     live: Arc<dyn LiveTransport>,
     remote: Mutex<Arc<Remote>>,
     live_stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// Set while live sync runs, so that local writes go up on their own.
+    live_writes: Mutex<Option<LocalWrites>>,
 }
 
 /// The core of one app install: local vault, sync client and SSH.
@@ -273,8 +276,15 @@ impl Inner {
     }
 
     fn stop_live(&self) {
+        *locked(&self.live_writes) = None;
         if let Some(stop) = locked(&self.live_stop).take() {
             let _ = stop.send(());
+        }
+    }
+
+    fn note_write(&self) {
+        if let Some(writes) = &*locked(&self.live_writes) {
+            writes.noted();
         }
     }
 
@@ -321,6 +331,7 @@ impl Inner {
                 self.store().insert(&vault, data)?
             }
         };
+        self.note_write();
         Ok(id.to_string())
     }
 
@@ -610,6 +621,7 @@ impl NetKittyCore {
                 live,
                 remote: Mutex::new(remote),
                 live_stop: Mutex::new(None),
+                live_writes: Mutex::new(None),
             }),
         }))
     }
@@ -1201,7 +1213,8 @@ impl NetKittyCore {
     }
 
     /// Keeps the vault current through `/v1/events`, falling back to polling at most once
-    /// a minute. Runs until `stop_live`, lock, sign-out or the session ending.
+    /// a minute, and pushes local writes shortly after they stop. Runs until `stop_live`,
+    /// lock, sign-out or the session ending.
     pub fn start_live(&self, delegate: Arc<dyn SyncDelegate>) {
         let inner = &self.inner;
         inner.stop_live();
@@ -1212,6 +1225,7 @@ impl NetKittyCore {
             inner.live.clone(),
             Arc::new(DelegateListener(delegate)),
         );
+        *locked(&inner.live_writes) = Some(live.local_writes());
         spawn(live.run(stopped));
     }
 
@@ -1243,7 +1257,10 @@ impl NetKittyCore {
         let vault = store
             .vault_of_conflict(conflict_id)?
             .ok_or(netkitty_store::StoreError::UnknownConflict)?;
-        Ok(store.restore_conflict(&vault, conflict_id)?)
+        store.restore_conflict(&vault, conflict_id)?;
+        drop(store);
+        self.inner.note_write();
+        Ok(())
     }
 
     pub fn dismiss_conflict(&self, conflict_id: i64) -> Result<(), CoreError> {
@@ -1254,7 +1271,9 @@ impl NetKittyCore {
     pub fn delete_item(&self, id: String) -> Result<(), CoreError> {
         let id = parse_item_id(&id)?;
         let vault = self.inner.vault_for(&id)?;
-        Ok(self.inner.store().delete(&vault, &id)?)
+        self.inner.store().delete(&vault, &id)?;
+        self.inner.note_write();
+        Ok(())
     }
 
     pub fn list_groups(&self) -> Result<Vec<GroupRecord>, CoreError> {

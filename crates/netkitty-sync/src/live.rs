@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use futures::FutureExt;
-use futures::channel::oneshot;
+use futures::channel::{mpsc, oneshot};
+use futures::{FutureExt, StreamExt};
 use uuid::Uuid;
 
 use crate::error::ApiCode;
@@ -14,6 +14,11 @@ use crate::{Result, SyncEngine, SyncError, SyncReport};
 pub const POLL_INTERVAL_MS: u64 = 60_000;
 
 const CLOSE_UNAUTHORIZED: u16 = 4401;
+/// How long local writes must stop before they go up, so that typing does not mean a sync
+/// per keystroke.
+pub const PUSH_DEBOUNCE_MS: u64 = 2_000;
+/// Writes that never stop still go up, after this many debounce intervals.
+const MAX_DEBOUNCE_ROUNDS: usize = 5;
 /// A `Retry-After` beyond this is treated as this, so that a server cannot park a client.
 const MAX_RATE_LIMIT_WAIT_MS: u64 = 60 * 60 * 1000;
 
@@ -33,6 +38,18 @@ pub trait SyncListener: MaybeSendSync {
 }
 
 type Stop = futures::future::Fuse<oneshot::Receiver<()>>;
+type Writes = mpsc::UnboundedReceiver<()>;
+
+/// Tells a running [`LiveSync`] that the local store changed, so that it pushes.
+#[derive(Debug, Clone)]
+pub struct LocalWrites(mpsc::UnboundedSender<()>);
+
+impl LocalWrites {
+    pub fn noted(&self) {
+        // Nothing is listening once live sync has ended, and the next sync pushes anyway.
+        let _ = self.0.unbounded_send(());
+    }
+}
 
 /// How long to hold off after a sync the server rate limited, if it was. Everything the
 /// sync finished is stored, so this is only a pause.
@@ -59,6 +76,8 @@ pub struct LiveSync<S> {
     engine: Arc<SyncEngine<S>>,
     transport: Arc<dyn LiveTransport>,
     listener: Arc<dyn SyncListener>,
+    writes_in: LocalWrites,
+    writes: Option<Writes>,
 }
 
 impl<S> core::fmt::Debug for LiveSync<S> {
@@ -73,16 +92,28 @@ impl<S: SyncStore> LiveSync<S> {
         transport: Arc<dyn LiveTransport>,
         listener: Arc<dyn SyncListener>,
     ) -> Self {
+        let (sender, writes) = mpsc::unbounded();
         Self {
             engine,
             transport,
             listener,
+            writes_in: LocalWrites(sender),
+            writes: Some(writes),
         }
     }
 
+    /// The handle for telling this loop about local writes.
+    pub fn local_writes(&self) -> LocalWrites {
+        self.writes_in.clone()
+    }
+
     /// Runs until `stop` fires or the session ends.
-    pub async fn run(self, stop: oneshot::Receiver<()>) {
+    pub async fn run(mut self, stop: oneshot::Receiver<()>) {
         let mut stop = stop.fuse();
+        let Some(mut writes) = self.writes.take() else {
+            return;
+        };
+        let writes = &mut writes;
         let mut mode = None;
         // A fresh token that is refused again must wait, or this would spin on the server.
         let mut refused_after_refresh = false;
@@ -91,7 +122,7 @@ impl<S: SyncStore> LiveSync<S> {
                 return;
             }
             match self
-                .socket_session(&mut stop, &mut mode, &mut refused_after_refresh)
+                .socket_session(&mut stop, writes, &mut mode, &mut refused_after_refresh)
                 .await
             {
                 SocketEnd::Stopped => return,
@@ -105,7 +136,7 @@ impl<S: SyncStore> LiveSync<S> {
                     }
                     if refreshed.is_err() || refused_after_refresh {
                         self.announce(&mut mode, LiveMode::Polling);
-                        if self.wait_poll_interval(&mut stop).await {
+                        if self.wait_poll_interval(&mut stop, writes).await {
                             return;
                         }
                     }
@@ -113,7 +144,7 @@ impl<S: SyncStore> LiveSync<S> {
                 }
                 SocketEnd::Down => {
                     self.announce(&mut mode, LiveMode::Polling);
-                    if self.wait_poll_interval(&mut stop).await {
+                    if self.wait_poll_interval(&mut stop, writes).await {
                         return;
                     }
                 }
@@ -158,8 +189,31 @@ impl<S: SyncStore> LiveSync<S> {
         }
     }
 
-    async fn wait_poll_interval(&self, stop: &mut Stop) -> bool {
-        self.wait(POLL_INTERVAL_MS, stop).await
+    /// Waits out a poll interval. A local write ends the wait early, and the sync that
+    /// follows pushes it. Returns true when stopped.
+    async fn wait_poll_interval(&self, stop: &mut Stop, writes: &mut Writes) -> bool {
+        let wrote = {
+            let mut sleep = std::pin::pin!(self.transport.sleep_ms(POLL_INTERVAL_MS).fuse());
+            futures::select! {
+                _ = sleep => false,
+                _ = writes.select_next_some() => true,
+                _ = &mut *stop => return true,
+            }
+        };
+        wrote && self.settle_writes(stop, writes).await
+    }
+
+    /// Waits for writes to stop for a moment. Returns true when stopped.
+    async fn settle_writes(&self, stop: &mut Stop, writes: &mut Writes) -> bool {
+        for _ in 0..MAX_DEBOUNCE_ROUNDS {
+            let mut sleep = std::pin::pin!(self.transport.sleep_ms(PUSH_DEBOUNCE_MS).fuse());
+            futures::select! {
+                _ = sleep => return false,
+                _ = writes.select_next_some() => {}
+                _ = &mut *stop => return true,
+            }
+        }
+        false
     }
 
     /// Returns true when stopped during the wait.
@@ -174,6 +228,7 @@ impl<S: SyncStore> LiveSync<S> {
     async fn socket_session(
         &self,
         stop: &mut Stop,
+        writes: &mut Writes,
         mode: &mut Option<LiveMode>,
         refused_after_refresh: &mut bool,
     ) -> SocketEnd {
@@ -202,9 +257,18 @@ impl<S: SyncStore> LiveSync<S> {
         loop {
             let frame = {
                 let mut next = std::pin::pin!(connection.next_frame().fuse());
-                futures::select! {
-                    frame = next => frame,
-                    _ = &mut *stop => return SocketEnd::Stopped,
+                loop {
+                    futures::select! {
+                        frame = next => break frame,
+                        _ = writes.select_next_some() => {
+                            if self.settle_writes(stop, writes).await
+                                || self.sync_once(stop).await
+                            {
+                                return SocketEnd::Stopped;
+                            }
+                        }
+                        _ = &mut *stop => return SocketEnd::Stopped,
+                    }
                 }
             };
             match frame {

@@ -45,23 +45,26 @@ impl SecretStore for MemorySecrets {
 struct App {
     core: Arc<NetKittyCore>,
     secrets: Arc<MemorySecrets>,
+    live: netkitty_sync::testing::FakeLive,
     _dir: tempfile::TempDir,
 }
 
 fn app(fake: &FakeServer) -> App {
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(MemorySecrets::default());
+    let live = fake.live();
     let core = NetKittyCore::for_testing(
         dir.path().join("vault.db").to_str().unwrap(),
         secrets.clone(),
         Arc::new(fake.clone()),
-        Arc::new(fake.live()),
+        Arc::new(live.clone()),
         URL,
     )
     .unwrap();
     App {
         core,
         secrets,
+        live,
         _dir: dir,
     }
 }
@@ -702,6 +705,45 @@ async fn items_stay_visible_when_an_account_has_two_vaults() {
         assert_eq!(second.core.list_hosts().unwrap().len(), 2);
         assert_eq!(second.core.status().unwrap().pending_items, 1);
     }
+}
+
+#[tokio::test]
+async fn saving_during_live_sync_needs_no_sync_call() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let second = app(&fake);
+    login(&second, &address, PASSWORD).await.unwrap();
+    second.core.sync_now().await.unwrap();
+
+    let delegate = Arc::new(Delegate::default());
+    first.core.start_live(delegate.clone());
+    wait_until(|| {
+        delegate
+            .states
+            .lock()
+            .unwrap()
+            .contains(&LiveState::Connected)
+    })
+    .await;
+
+    first
+        .core
+        .save_host(new_host("no sync call", "h", 22))
+        .unwrap();
+    wait_until(|| !first.live.sleeps().is_empty()).await;
+    first.live.release_sleep();
+    wait_until(|| first.core.status().unwrap().pending_items == 0).await;
+    first.core.stop_live();
+
+    second.core.sync_now().await.unwrap();
+    assert!(
+        second
+            .core
+            .list_hosts()
+            .unwrap()
+            .iter()
+            .any(|host| host.label == "no sync call")
+    );
 }
 
 #[tokio::test]

@@ -33,7 +33,7 @@ pub use account::{
 pub use client::{ApiClient, TokenSink};
 pub use engine::{RefusalReason, RefusedItem, SyncEngine, SyncReport};
 pub use error::{ApiCode, ApiError, Result, SyncError};
-pub use live::{LiveMode, LiveSync, POLL_INTERVAL_MS, SyncListener};
+pub use live::{LiveMode, LiveSync, LocalWrites, POLL_INTERVAL_MS, PUSH_DEBOUNCE_MS, SyncListener};
 pub use memory::{MemoryStore, MemoryStoreState};
 pub use server_url::{DEFAULT_SERVER_URL, ServerUrl};
 pub use store::{RemoteVault, StoreResult, SyncStore, VaultUpload};

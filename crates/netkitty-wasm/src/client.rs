@@ -8,7 +8,7 @@ use netkitty_crypto::{AccountKey, KdfPin, RecoveryCode, SecretKey, random_uuid};
 use netkitty_model::{Item, ItemData, Visibility};
 use netkitty_sync::{
     ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LiveMode, LiveSync, LiveTransport,
-    LoginOutcome, MemoryStore, MemoryStoreState, NewAccount, PasswordChange, Platform,
+    LocalWrites, LoginOutcome, MemoryStore, MemoryStoreState, NewAccount, PasswordChange, Platform,
     PreparedPasswordChange, PreparedRecovery, PreparedRegistration, RecoveryTicket, SecurityMode,
     ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport, SyncStore, begin_recovery,
     commit_password_change, commit_recovery, commit_registration, delete_account, login,
@@ -104,6 +104,8 @@ struct Shared {
     recovery: RefCell<Option<RecoveryInProgress>>,
     password_change: RefCell<Option<PreparedPasswordChange>>,
     live_stop: RefCell<Option<oneshot::Sender<()>>>,
+    /// Set while live sync runs, so that local writes go up on their own.
+    live_writes: RefCell<Option<LocalWrites>>,
 }
 
 /// One signed-in web session. See the crate documentation.
@@ -226,6 +228,7 @@ impl NetKittyClient {
                 recovery: RefCell::new(None),
                 password_change: RefCell::new(None),
                 live_stop: RefCell::new(None),
+                live_writes: RefCell::new(None),
             }),
         }
     }
@@ -278,6 +281,12 @@ impl NetKittyClient {
                 "this client is signed in to another account",
             )),
             _ => Ok(()),
+        }
+    }
+
+    fn note_write(&self) {
+        if let Some(writes) = &*self.shared.live_writes.borrow() {
+            writes.noted();
         }
     }
 
@@ -762,7 +771,8 @@ impl NetKittyClient {
         Ok(report_to_js(&report))
     }
 
-    /// Keeps the vault current. `listener` receives `{ type: "synced", report }`,
+    /// Keeps the vault current, and pushes local writes shortly after they stop, so nothing
+    /// else has to call `sync`. `listener` receives `{ type: "synced", report }`,
     /// `{ type: "failed", code, message }` and `{ type: "mode", mode }`, where `mode` is
     /// `connected` or `polling`. `code` is the same one a failed call throws with.
     #[wasm_bindgen(js_name = startLive)]
@@ -776,12 +786,14 @@ impl NetKittyClient {
             self.shared.live.clone(),
             Arc::new(JsListener(listener)),
         );
+        *self.shared.live_writes.borrow_mut() = Some(live.local_writes());
         spawn_local(live.run(stopped));
         Ok(())
     }
 
     #[wasm_bindgen(js_name = stopLive)]
     pub fn stop_live(&self) {
+        *self.shared.live_writes.borrow_mut() = None;
         if let Some(stop) = self.shared.live_stop.borrow_mut().take() {
             let _ = stop.send(());
         }
@@ -842,6 +854,7 @@ impl NetKittyClient {
             .store()
             .insert(&vault, &typed)
             .map_err(|reason| coded("store", &reason))?;
+        self.note_write();
         Ok(id.to_string())
     }
 
@@ -863,7 +876,10 @@ impl NetKittyClient {
         let typed = ItemData::from_parts(&kind, &value).map_err(from_model)?;
         store
             .update(&vault, &id, &typed)
-            .map_err(|reason| coded("store", &reason))
+            .map_err(|reason| coded("store", &reason))?;
+        drop(store);
+        self.note_write();
+        Ok(())
     }
 
     /// Replaces an item with an encrypted deletion, which syncs like any other write.
@@ -875,7 +891,9 @@ impl NetKittyClient {
         session
             .store()
             .delete(&vault, &id)
-            .map_err(|reason| coded("store", &reason))
+            .map_err(|reason| coded("store", &reason))?;
+        self.note_write();
+        Ok(())
     }
 
     /// Local writes the server has not accepted yet.
@@ -929,7 +947,9 @@ impl NetKittyClient {
         session
             .store()
             .restore_conflict(&vault, conflict_id as i64)
-            .map_err(|reason| coded("store", &reason))
+            .map_err(|reason| coded("store", &reason))?;
+        self.note_write();
+        Ok(())
     }
 
     /// Discards a kept version.
