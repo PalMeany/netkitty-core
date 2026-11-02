@@ -223,3 +223,38 @@ async fn a_redirect_is_an_error_and_is_not_followed() {
     assert!(transport.send(post(origin)).await.is_err());
     assert_eq!(reached.load(Ordering::SeqCst), 0, "not followed");
 }
+
+#[tokio::test]
+async fn a_declared_body_over_the_limit_is_refused() {
+    let (port, _) =
+        one_reply_server(b"HTTP/1.1 200 OK\r\ncontent-length: 2048\r\n\r\n".to_vec()).await;
+    let transport = ReqwestTransport::with_body_limit(1024).unwrap();
+    let error = transport.send(post(port)).await.unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+}
+
+/// With chunked encoding a server declares nothing up front.
+#[tokio::test]
+async fn an_undeclared_body_over_the_limit_is_refused() {
+    let mut reply = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    for _ in 0..4 {
+        reply.extend_from_slice(b"400\r\n");
+        reply.extend_from_slice(&[b'x'; 1024]);
+        reply.extend_from_slice(b"\r\n");
+    }
+    reply.extend_from_slice(b"0\r\n\r\n");
+    let (port, _) = one_reply_server(reply).await;
+    let transport = ReqwestTransport::with_body_limit(1024).unwrap();
+    let error = transport.send(post(port)).await.unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+}
+
+#[tokio::test]
+async fn a_body_at_the_limit_arrives_whole() {
+    let mut reply = b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n".to_vec();
+    reply.extend_from_slice(&[b'x'; 1024]);
+    let (port, _) = one_reply_server(reply).await;
+    let transport = ReqwestTransport::with_body_limit(1024).unwrap();
+    let response = transport.send(post(port)).await.unwrap();
+    assert_eq!(response.body.len(), 1024);
+}

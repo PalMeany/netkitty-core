@@ -16,6 +16,9 @@ use crate::transport::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Above the largest legal answer, which is a changes page of 1000 items at
+/// `max_item_bytes`: about 88 MB as base64 in JSON.
+const MAX_RESPONSE_BYTES: usize = 96 * 1024 * 1024;
 
 fn describe(error: &reqwest::Error) -> TransportError {
     // `without_url` keeps query strings out of messages. They hold no secrets today, but
@@ -34,6 +37,7 @@ fn describe(error: &reqwest::Error) -> TransportError {
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    body_limit: usize,
 }
 
 impl fmt::Debug for ReqwestTransport {
@@ -44,6 +48,11 @@ impl fmt::Debug for ReqwestTransport {
 
 impl ReqwestTransport {
     pub fn new() -> Result<Self, TransportError> {
+        Self::with_body_limit(MAX_RESPONSE_BYTES)
+    }
+
+    /// With a smaller cap on what a response body may hold.
+    pub fn with_body_limit(body_limit: usize) -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             // A 307 or 308 repeats the body, so following one sends a login to whatever
@@ -52,7 +61,7 @@ impl ReqwestTransport {
             .user_agent(concat!("netkitty-core/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| describe(&error))?;
-        Ok(Self { client })
+        Ok(Self { client, body_limit })
     }
 }
 
@@ -73,7 +82,7 @@ impl HttpTransport for ReqwestTransport {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_vec());
         }
-        let response = builder.send().await.map_err(|error| describe(&error))?;
+        let mut response = builder.send().await.map_err(|error| describe(&error))?;
         if response.status().is_redirection() {
             return Err(TransportError(
                 "the server answered with a redirect".to_owned(),
@@ -85,11 +94,24 @@ impl HttpTransport for ReqwestTransport {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse().ok());
-        let body = response.bytes().await.map_err(|error| describe(&error))?;
+        let too_large = || TransportError("the server's response is too large".to_owned());
+        let declared = response.content_length().unwrap_or(0);
+        let declared = usize::try_from(declared).map_err(|_| too_large())?;
+        if declared > self.body_limit {
+            return Err(too_large());
+        }
+        // Sized up front, since growing would leave copies that nothing zeroes.
+        let mut body = Zeroizing::new(Vec::with_capacity(declared));
+        while let Some(chunk) = response.chunk().await.map_err(|error| describe(&error))? {
+            if chunk.len() > self.body_limit - body.len() {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse {
             status,
             retry_after,
-            body: Zeroizing::new(body.to_vec()),
+            body,
         })
     }
 }
