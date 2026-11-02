@@ -245,6 +245,17 @@ impl VaultKey {
         envelope::seal(&self.0, &aad::item_aad(vault_id, item_id), &padded)
     }
 
+    /// [`Self::seal_item`] for a deletion, which is padded to less.
+    pub fn seal_tombstone(
+        &self,
+        vault_id: &Uuid,
+        item_id: &Uuid,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        let padded = padding::pad_tombstone(plaintext);
+        envelope::seal(&self.0, &aad::item_aad(vault_id, item_id), &padded)
+    }
+
     /// Decrypts an item and removes its padding.
     pub fn open_item(
         &self,
@@ -412,7 +423,7 @@ mod tests {
         );
 
         let sealed = vault_key.seal_item(&vault, &item, b"{}").unwrap();
-        assert_eq!(sealed.len(), 1 + 24 + 256 + 16);
+        assert_eq!(sealed.len(), 1 + 24 + 5888 + 16);
         assert_eq!(
             vault_key
                 .open_item(&vault, &item, &sealed)

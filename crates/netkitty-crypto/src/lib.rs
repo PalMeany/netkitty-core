@@ -30,7 +30,7 @@ pub use keys::{
     AccountKey, AuthKey, MasterKey, SecretKey, StretchedKey, VaultKey, WrapKey, derive_login_keys,
     derive_master_key, stretch_password,
 };
-pub use padding::{PADDING_BLOCK, pad, unpad};
+pub use padding::{PADDING_CLASSES, TOMBSTONE_PADDED_LEN, pad, pad_tombstone, unpad};
 pub use recovery::{RecoveryAuth, RecoveryCode, RecoveryKey};
 pub use rng::random_uuid;
 pub use strength::{MIN_PASSWORD_CHARS, check_password_strength};

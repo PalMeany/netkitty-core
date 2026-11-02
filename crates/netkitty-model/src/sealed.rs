@@ -5,7 +5,13 @@ use crate::{Item, Result};
 
 /// Serializes, pads and encrypts an item.
 pub fn seal_item(key: &VaultKey, vault_id: &Uuid, item_id: &Uuid, item: &Item) -> Result<Vec<u8>> {
-    Ok(key.seal_item(vault_id, item_id, &item.encode()?)?)
+    let plaintext = item.encode()?;
+    let sealed = if item.deleted {
+        key.seal_tombstone(vault_id, item_id, &plaintext)
+    } else {
+        key.seal_item(vault_id, item_id, &plaintext)
+    };
+    Ok(sealed?)
 }
 
 /// Decrypts and parses an item. A [`crate::ModelError::Crypto`] means the envelope is not

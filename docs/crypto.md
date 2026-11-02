@@ -169,9 +169,35 @@ form:
 ### Padding
 
 Item plaintext is padded before encryption so that ciphertext length does not reveal
-the item kind (an SSH key is much larger than a host): append `0x80`, then `0x00` until
-the length is a multiple of 256 bytes. Padding is always added. Reject malformed padding
-on decryption.
+the item kind: append `0x80`, then `0x00` up to the smallest of these sizes that holds both.
+
+| Padded size | Sealed size | What lands here |
+| --- | --- | --- |
+| 5888 | 5929 | Hosts, identities, known hosts, groups, snippets, and SSH keys up to RSA 4096 |
+| 16128 | 16169 | Items with long notes or scripts |
+| 32512 | 32553 | |
+| 65280 | 65321 | The largest item that fits the default `max_item_bytes` of 65536 |
+
+Padding is always added, so a plaintext the size of a class moves to the next one. Past the
+last class, sizes are multiples of 65280, and such an item stays local unless an instance
+allows it. Reject malformed padding on decryption, including a class larger than the
+plaintext needs.
+
+A deletion has `data: {}` and pads to 256 bytes, 297 sealed. The server sees the `deleted`
+flag anyway, so a large one would hide nothing, and deletions stay around.
+
+**Storage cost.** Most items used to take 297 to 553 bytes sealed, and now take 5929, about ten
+times as much. The default `max_account_bytes` of 52428800 holds about 8800 such items, where
+it held about 90000 small ones, and a first sync of 500 items moves about 3 MB instead of
+0.3 MB. Hiding the kind costs this much because an SSH key sets the size of everything else.
+
+**What padding does not hide:**
+
+- Which class an item is in, so a large item stands out from the common ones.
+- How many items an account has, and which of them change and when.
+- That an item is a deletion, through both its size and the `deleted` flag.
+- What a large item probably is. Above the first class there are few candidates, such as a
+  long snippet.
 
 ## Replay and deletion
 

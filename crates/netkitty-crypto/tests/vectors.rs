@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use netkitty_crypto::{
     AccountKey, CryptoError, KdfParams, MasterKey, RecoveryCode, SecretKey, StretchedKey, VaultKey,
     X25519Keypair, account_key_aad, b64, derive_master_key, internals, item_aad, open, pad,
-    recovery_wrap_aad, stretch_password, unpad, vault_key_aad, vault_meta_aad, x25519_aad,
+    pad_tombstone, recovery_wrap_aad, stretch_password, unpad, vault_key_aad, vault_meta_aad,
+    x25519_aad,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -126,7 +127,13 @@ fn compute_envelope(vector: &Value) -> Value {
 fn compute_padding(vector: &Value) -> Value {
     let len = vector["plaintext_len"].as_u64().unwrap() as usize;
     let fill = u8::try_from(vector["fill_byte"].as_u64().unwrap()).unwrap();
-    let padded = pad(&vec![fill; len]);
+    let plaintext = vec![fill; len];
+    let tombstone = vector["tombstone"].as_bool().unwrap_or(false);
+    let padded = if tombstone {
+        pad_tombstone(&plaintext)
+    } else {
+        pad(&plaintext)
+    };
     json!({
         "padded_len": padded.len(),
         "marker_offset": len,

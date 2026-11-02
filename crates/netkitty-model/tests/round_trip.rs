@@ -1,7 +1,7 @@
 use netkitty_crypto::{CryptoError, VaultKey};
 use netkitty_model::{
-    CURRENT_SCHEMA, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, ModelError, PortForward,
-    VaultMeta, Visibility, open_item, seal_item,
+    CURRENT_SCHEMA, Group, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, KnownHost, ModelError,
+    PortForward, SshKey, VaultMeta, Visibility, open_item, seal_item,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -289,4 +289,61 @@ fn vault_meta_round_trip_preserves_unknown_fields() {
         VaultMeta::personal().encode().unwrap().as_slice(),
         br#"{"schema":1,"name":"Personal"}"#
     );
+}
+
+/// The kinds a server could otherwise tell apart by size, with the largest common key.
+#[test]
+fn ciphertext_length_does_not_show_the_kind() {
+    let key = VaultKey::generate().unwrap();
+    let hlc = || Hlc::new(1_793_620_800_000, 0, "018f2c4e-7b1a-4c3d-9e2f-0123456789ab");
+    let sealed_len = |data: &ItemData| {
+        let item = Item::new(data, hlc()).unwrap();
+        seal_item(&key, &Uuid::from_u128(1), &Uuid::from_u128(2), &item)
+            .unwrap()
+            .len()
+    };
+    let rsa_4096 = ItemData::SshKey(SshKey {
+        label: "work laptop".to_owned(),
+        algorithm: "rsa".to_owned(),
+        public_openssh: "A".repeat(780),
+        private_openssh: format!("{}\n", "B".repeat(70)).repeat(50),
+        passphrase: Some("a passphrase of a reasonable length".to_owned()),
+        fingerprint_sha256: format!("SHA256:{}", "C".repeat(43)),
+        extra: Default::default(),
+    });
+    let kinds = [
+        ItemData::Host(Host::new("web", "web.example.com")),
+        ItemData::Group(Group {
+            name: "production".to_owned(),
+            parent_id: None,
+            default_identity_id: None,
+            extra: Default::default(),
+        }),
+        ItemData::KnownHost(KnownHost {
+            host: "web.example.com".to_owned(),
+            port: 22,
+            algorithm: "ssh-ed25519".to_owned(),
+            public_key: "A".repeat(68),
+            fingerprint_sha256: format!("SHA256:{}", "B".repeat(43)),
+            first_seen_at: "2026-11-02T12:00:00Z".to_owned(),
+            extra: Default::default(),
+        }),
+    ];
+    for kind in &kinds {
+        assert_eq!(sealed_len(kind), 5929);
+    }
+    assert_eq!(sealed_len(&rsa_4096), 5929);
+}
+
+#[test]
+fn a_deletion_seals_small() {
+    let key = VaultKey::generate().unwrap();
+    let (vault, id) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let data = ItemData::Host(Host::new("web", "web.example.com"));
+    let hlc = Hlc::new(1, 0, "device");
+    let item = Item::new(&data, hlc.clone()).unwrap();
+    let tombstone = item.tombstone(Hlc::new(2, 0, "device")).unwrap();
+    let sealed = seal_item(&key, &vault, &id, &tombstone).unwrap();
+    assert_eq!(sealed.len(), 297);
+    assert!(open_item(&key, &vault, &id, &sealed).unwrap().deleted);
 }

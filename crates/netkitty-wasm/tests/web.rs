@@ -152,7 +152,7 @@ fn kdf_bounds_are_enforced_at_the_surface() {
 
 #[wasm_bindgen_test]
 fn padding_and_passwords() {
-    assert_eq!(pad_plaintext(b"abc").to_vec().len(), 256);
+    assert_eq!(pad_plaintext(b"abc").to_vec().len(), 5888);
     assert_eq!(
         unpad_plaintext(&pad_plaintext(b"abc").to_vec())
             .unwrap()
