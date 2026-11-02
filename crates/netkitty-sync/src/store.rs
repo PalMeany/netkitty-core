@@ -37,6 +37,12 @@ pub trait SyncStore: MaybeSend {
     fn create_personal_vault(&mut self) -> StoreResult<VaultUpload>;
     fn vault_key(&self, vault: &Uuid) -> StoreResult<VaultKey>;
 
+    /// The time, in the store's own clock.
+    fn now_ms(&self) -> u64;
+    /// When a pull from `0` last finished for this vault, or `0` if none has.
+    fn last_full_pull_ms(&self, vault: &Uuid) -> StoreResult<u64>;
+    fn set_last_full_pull_ms(&mut self, vault: &Uuid, at_ms: u64) -> StoreResult<()>;
+
     fn cursor(&self, vault: &Uuid) -> StoreResult<u64>;
     fn set_cursor(&mut self, vault: &Uuid, cursor: u64) -> StoreResult<()>;
     /// The highest `seq` of any stored item, which includes this device's own pushes.

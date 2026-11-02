@@ -19,6 +19,7 @@ const KEY_REGISTERED: &str = "registered";
 const KEY_SERVER: &str = "server_url";
 const KEY_EMAIL: &str = "email";
 const KEY_KDF_PIN: &str = "kdf_pin";
+const KEY_FULL_PULL_PREFIX: &str = "full_pull:";
 
 const ITEM_COLUMNS: &str = "id, rev, seq, deleted, payload, updated_at, dirty";
 
@@ -156,6 +157,23 @@ impl Store {
     /// Replaces the wall clock used for HLCs, for tests.
     pub fn set_clock(&mut self, now_ms: fn() -> u64) {
         self.now_ms = now_ms;
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        (self.now_ms)()
+    }
+
+    /// When a pull from `0` last finished for a vault, or `0` if none has.
+    pub fn last_full_pull_ms(&self, vault_id: &Uuid) -> Result<u64> {
+        let text = self.meta_get(&format!("{KEY_FULL_PULL_PREFIX}{vault_id}"))?;
+        Ok(text.and_then(|text| text.parse().ok()).unwrap_or(0))
+    }
+
+    pub fn set_last_full_pull_ms(&mut self, vault_id: &Uuid, at_ms: u64) -> Result<()> {
+        self.meta_set(
+            &format!("{KEY_FULL_PULL_PREFIX}{vault_id}"),
+            &at_ms.to_string(),
+        )
     }
 
     fn meta_get(&self, key: &str) -> Result<Option<String>> {

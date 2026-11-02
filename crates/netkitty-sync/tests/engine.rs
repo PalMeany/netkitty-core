@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::channel::oneshot;
@@ -2282,4 +2283,92 @@ async fn the_old_floor_for_kdf_parameters_is_refused() {
             .iter()
             .any(|request| request.path.ends_with("/v1/auth/login"))
     );
+}
+
+static CLOCK: AtomicU64 = AtomicU64::new(1_800_000_000_000);
+
+fn test_clock() -> u64 {
+    CLOCK.load(Ordering::SeqCst)
+}
+
+const A_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The audit's case. Only one test may move this clock.
+#[tokio::test]
+async fn the_daily_pull_finds_what_a_reused_seq_hid() {
+    let (fake, url) = server();
+    let email = unique_email();
+    let first = device("first", &fake, &url);
+    first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    first.sync().await;
+    let second = device("second", &fake, &url);
+    second.store().set_clock(test_clock);
+    second.login(&email, PASSWORD, None).await.unwrap();
+    second.sync().await;
+    let vault = first.vault();
+
+    first.add_host("early");
+    first.sync().await;
+    second.sync().await;
+    let backup = fake.backup_vault(&vault);
+    for index in 0..3 {
+        first.add_host(&format!("after backup {index}"));
+    }
+    first.sync().await;
+    second.sync().await;
+    let cursor = second.store().cursor(&vault).unwrap();
+
+    fake.restore_vault(&vault, &backup);
+    let third = device("third", &fake, &url);
+    third.login(&email, PASSWORD, None).await.unwrap();
+    third.sync().await;
+    let hidden = third.add_host("written just after the restore");
+    third.sync().await;
+    assert!(fake.item(&vault, &hidden).unwrap().seq <= cursor);
+    first.sync().await;
+
+    CLOCK.fetch_add(A_DAY_MS - 1, Ordering::SeqCst);
+    let report = second.sync().await;
+    assert!(!report.reconciled && !report.resynced);
+    assert!(second.label(&hidden).is_none(), "a clean sync misses it");
+
+    CLOCK.fetch_add(1, Ordering::SeqCst);
+    let report = second.sync().await;
+    assert!(report.reconciled);
+    assert_eq!(
+        second.label(&hidden).unwrap(),
+        "written just after the restore"
+    );
+
+    fake.clear_requests();
+    let report = second.sync().await;
+    assert!(!report.reconciled, "at most once a day");
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.contains("since=0"))
+    );
+}
+
+/// `1` is long past, so the first sync of a device that has a cursor is due at once.
+#[tokio::test]
+async fn the_daily_pull_sends_back_what_the_server_lost_and_deletes_nothing() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("kept by devices");
+    first.sync().await;
+    second.sync().await;
+    assert!(second.store().pending(&vault).unwrap().is_empty());
+    fake.remove_item(&vault, &id);
+
+    second.store().set_last_full_pull_ms(&vault, 1).unwrap();
+    let report = second.sync().await;
+    assert!(report.reconciled);
+    assert_eq!(report.reuploaded, 1);
+    assert_eq!(second.label(&id).unwrap(), "kept by devices");
+    assert!(fake.item(&vault, &id).is_some(), "it went back up");
 }

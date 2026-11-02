@@ -66,6 +66,18 @@ impl SyncStore for Store {
         Ok(self.session(vault).map_err(err)?.key().duplicate())
     }
 
+    fn now_ms(&self) -> u64 {
+        Store::now_ms(self)
+    }
+
+    fn last_full_pull_ms(&self, vault: &Uuid) -> StoreResult<u64> {
+        Store::last_full_pull_ms(self, vault).map_err(err)
+    }
+
+    fn set_last_full_pull_ms(&mut self, vault: &Uuid, at_ms: u64) -> StoreResult<()> {
+        Store::set_last_full_pull_ms(self, vault, at_ms).map_err(err)
+    }
+
     fn cursor(&self, vault: &Uuid) -> StoreResult<u64> {
         Store::cursor(self, vault).map_err(err)
     }

@@ -14,6 +14,10 @@ use crate::{ApiClient, Result, SyncError};
 /// Conflicts resolve in one extra round each, so this only guards against a server that
 /// keeps inventing them.
 const MAX_PUSH_ROUNDS: usize = 8;
+/// How often each vault is pulled from `0`. A server restored from a backup reuses `seq`
+/// values and cannot always tell, so items can land below a device's cursor with every sync
+/// looking clean. This is what finds them. One such pull moves every item in the vault.
+const FULL_PULL_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Why an incoming version was not applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,8 @@ pub struct SyncReport {
     pub resynced: bool,
     /// Local items the server no longer had after a resync, queued for upload again.
     pub reuploaded: usize,
+    /// This was the vault's periodic pull from `0`.
+    pub reconciled: bool,
 }
 
 impl SyncReport {
@@ -69,6 +75,7 @@ impl SyncReport {
         self.quota_exceeded |= other.quota_exceeded;
         self.resynced |= other.resynced;
         self.reuploaded += other.reuploaded;
+        self.reconciled |= other.reconciled;
     }
 }
 
@@ -217,9 +224,22 @@ impl<S: SyncStore> SyncEngine<S> {
         Ok(report)
     }
 
+    /// Whether this vault's periodic pull from `0` has come round. A clock now behind the
+    /// last one counts, or a clock that was once wrong would put it off for good.
+    fn full_pull_due(&self, vault_id: &Uuid) -> Result<(bool, u64)> {
+        let store = self.store();
+        let now = store.now_ms();
+        let last = store.last_full_pull_ms(vault_id).map_err(store_error)?;
+        Ok((now < last || now - last >= FULL_PULL_INTERVAL_MS, now))
+    }
+
     async fn pull(&self, vault_id: &Uuid, key: &VaultKey, report: &mut SyncReport) -> Result<()> {
-        let mut since = self.store().cursor(vault_id).map_err(store_error)?;
-        let high_water = since.max(self.store().max_seq(vault_id).map_err(store_error)?);
+        let cursor = self.store().cursor(vault_id).map_err(store_error)?;
+        let high_water = cursor.max(self.store().max_seq(vault_id).map_err(store_error)?);
+        let (due, now) = self.full_pull_due(vault_id)?;
+        // A first pull starts from `0` anyway, and has nothing to reconcile.
+        report.reconciled = due && cursor > 0;
+        let mut since = if due { 0 } else { cursor };
         let mut seen = HashSet::new();
         loop {
             let page = match self.api.changes(vault_id, since, None).await {
@@ -268,8 +288,13 @@ impl<S: SyncStore> SyncEngine<S> {
             .set_cursor(vault_id, since)
             .map_err(store_error)?;
 
-        if report.resynced {
+        if report.resynced || report.reconciled {
             self.reconcile_missing(vault_id, &seen, report)?;
+        }
+        if report.resynced || due {
+            self.store()
+                .set_last_full_pull_ms(vault_id, now)
+                .map_err(store_error)?;
         }
         Ok(())
     }
@@ -396,9 +421,9 @@ impl<S: SyncStore> SyncEngine<S> {
                     report.conflicts_local_won += 1;
                 }
             }
-            // During a resync the server is known to have lost history, so the older version
-            // is still refused, and this device's newer one goes back up on top of it.
-            Verdict::Replay if report.resynced => {
+            // A full pull is where a server that lost history shows, so the older version is
+            // still refused, and this device's newer one goes back up on top of it.
+            Verdict::Replay if report.resynced || report.reconciled => {
                 store
                     .mark_for_upload(vault_id, &remote.id)
                     .map_err(store_error)?;

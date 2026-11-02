@@ -152,6 +152,7 @@ fn report_to_js(report: &SyncReport) -> JsValue {
         "quotaExceeded": report.quota_exceeded,
         "resynced": report.resynced,
         "reuploaded": report.reuploaded,
+        "reconciled": report.reconciled,
     });
     to_js(&value).unwrap_or(JsValue::NULL)
 }

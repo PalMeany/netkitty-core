@@ -20,6 +20,8 @@ struct SavedVault {
     role: String,
     cursor: u64,
     on_server: bool,
+    #[serde(default)]
+    last_full_pull_ms: u64,
     items: Vec<SavedItem>,
     conflicts: Vec<SavedConflict>,
 }
@@ -84,6 +86,7 @@ struct Vault {
     role: String,
     cursor: u64,
     on_server: bool,
+    last_full_pull_ms: u64,
     records: BTreeMap<Uuid, ItemRecord>,
     conflicts: Vec<ConflictRecord>,
     session: VaultSession,
@@ -186,6 +189,7 @@ impl MemoryStore {
                     role: saved.role,
                     cursor: saved.cursor,
                     on_server: saved.on_server,
+                    last_full_pull_ms: saved.last_full_pull_ms,
                     records,
                     conflicts,
                     session,
@@ -207,6 +211,7 @@ impl MemoryStore {
                 role: vault.role.clone(),
                 cursor: vault.cursor,
                 on_server: vault.on_server,
+                last_full_pull_ms: vault.last_full_pull_ms,
                 items: vault
                     .records
                     .values()
@@ -405,6 +410,7 @@ impl MemoryStore {
                 role: "owner".to_owned(),
                 cursor: 0,
                 on_server: false,
+                last_full_pull_ms: 0,
                 records: BTreeMap::new(),
                 conflicts: Vec::new(),
                 session: VaultSession::new(id, key),
@@ -457,6 +463,7 @@ impl SyncStore for MemoryStore {
                 role: summary.role,
                 cursor: 0,
                 on_server: true,
+                last_full_pull_ms: 0,
                 records: BTreeMap::new(),
                 conflicts: Vec::new(),
                 session: VaultSession::new(summary.id, key),
@@ -471,6 +478,19 @@ impl SyncStore for MemoryStore {
 
     fn vault_key(&self, vault: &Uuid) -> StoreResult<VaultKey> {
         Ok(self.vault(vault)?.session.key().duplicate())
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.now_ms)()
+    }
+
+    fn last_full_pull_ms(&self, vault: &Uuid) -> StoreResult<u64> {
+        Ok(self.vault(vault)?.last_full_pull_ms)
+    }
+
+    fn set_last_full_pull_ms(&mut self, vault: &Uuid, at_ms: u64) -> StoreResult<()> {
+        self.vault_mut(vault)?.last_full_pull_ms = at_ms;
+        Ok(())
     }
 
     fn cursor(&self, vault: &Uuid) -> StoreResult<u64> {

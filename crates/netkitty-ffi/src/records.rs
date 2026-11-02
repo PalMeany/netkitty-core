@@ -187,6 +187,8 @@ pub struct SyncSummary {
     pub quota_exceeded: bool,
     pub resynced: bool,
     pub reuploaded: u64,
+    /// This was a vault's periodic pull from the beginning.
+    pub reconciled: bool,
 }
 
 impl From<&SyncReport> for SyncSummary {
@@ -210,6 +212,7 @@ impl From<&SyncReport> for SyncSummary {
             quota_exceeded: report.quota_exceeded,
             resynced: report.resynced,
             reuploaded: report.reuploaded as u64,
+            reconciled: report.reconciled,
         }
     }
 }
