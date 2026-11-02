@@ -7,6 +7,12 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+netkitty-crypto = { version = "0.1.0", path = "../netkitty-crypto" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+thiserror = "2.0.21"
+uuid = { version = "1.29.0", features = ["serde"] }
+zeroize = "1.9.1"
 
 [lints]
 workspace = true

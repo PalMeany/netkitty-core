@@ -1,0 +1,276 @@
+use core::fmt;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+use crate::Result;
+
+pub const KNOWN_KINDS: &[&str] = &[
+    "group",
+    "host",
+    "identity",
+    "ssh_key",
+    "known_host",
+    "snippet",
+    "port_forward",
+];
+
+/// Prints only the type name: every field of an item is user content.
+macro_rules! redacted_debug {
+    ($($name:ident),+ $(,)?) => {
+        $(impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        })+
+    };
+}
+
+fn default_port() -> u16 {
+    22
+}
+
+fn default_bind_address() -> String {
+    "127.0.0.1".to_owned()
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_identity_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Host {
+    pub label: String,
+    pub address: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<Uuid>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u32>,
+    /// Ordered. M2.
+    #[serde(default)]
+    pub jump_host_ids: Vec<Uuid>,
+    /// M2.
+    #[serde(default)]
+    pub agent_forwarding: bool,
+    /// M2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_snippet_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Host {
+    /// A host with the spec's defaults.
+    pub fn new(label: impl Into<String>, address: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            address: address.into(),
+            port: default_port(),
+            group_id: None,
+            identity_id: None,
+            tags: Vec::new(),
+            notes: None,
+            keepalive_secs: None,
+            jump_host_ids: Vec::new(),
+            agent_forwarding: false,
+            startup_snippet_id: None,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    pub label: String,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_key_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SshKey {
+    pub label: String,
+    /// `ed25519`, `ecdsa` or `rsa`.
+    pub algorithm: String,
+    /// `authorized_keys` format.
+    pub public_openssh: String,
+    /// OpenSSH PEM format.
+    pub private_openssh: String,
+    /// Only if the private key is itself encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    /// `SHA256:…`
+    pub fingerprint_sha256: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Drop for SshKey {
+    fn drop(&mut self) {
+        self.private_openssh.zeroize();
+        self.passphrase.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownHost {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint_sha256: String,
+    /// RFC 3339 UTC.
+    pub first_seen_at: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// M2. The kind is defined now so that it syncs and round-trips from the start.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub label: String,
+    pub script: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl ForwardKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Dynamic => "dynamic",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortForward {
+    pub label: String,
+    pub host_id: Uuid,
+    /// Kept as a string so that a kind added later round-trips. See
+    /// [`PortForward::forward_kind`].
+    pub kind: String,
+    #[serde(default = "default_bind_address")]
+    pub bind_address: String,
+    pub bind_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_port: Option<u16>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl PortForward {
+    pub fn forward_kind(&self) -> Option<ForwardKind> {
+        match self.kind.as_str() {
+            "local" => Some(ForwardKind::Local),
+            "remote" => Some(ForwardKind::Remote),
+            "dynamic" => Some(ForwardKind::Dynamic),
+            _ => None,
+        }
+    }
+}
+
+redacted_debug!(
+    Group,
+    Host,
+    Identity,
+    SshKey,
+    KnownHost,
+    Snippet,
+    PortForward
+);
+
+/// The typed view of an item's `data`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemData {
+    Group(Group),
+    Host(Host),
+    Identity(Identity),
+    SshKey(SshKey),
+    KnownHost(KnownHost),
+    Snippet(Snippet),
+    PortForward(PortForward),
+}
+
+impl ItemData {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Group(_) => "group",
+            Self::Host(_) => "host",
+            Self::Identity(_) => "identity",
+            Self::SshKey(_) => "ssh_key",
+            Self::KnownHost(_) => "known_host",
+            Self::Snippet(_) => "snippet",
+            Self::PortForward(_) => "port_forward",
+        }
+    }
+
+    pub fn to_value(&self) -> Result<Value> {
+        Ok(match self {
+            Self::Group(value) => serde_json::to_value(value)?,
+            Self::Host(value) => serde_json::to_value(value)?,
+            Self::Identity(value) => serde_json::to_value(value)?,
+            Self::SshKey(value) => serde_json::to_value(value)?,
+            Self::KnownHost(value) => serde_json::to_value(value)?,
+            Self::Snippet(value) => serde_json::to_value(value)?,
+            Self::PortForward(value) => serde_json::to_value(value)?,
+        })
+    }
+
+    /// Parses known kinds. Callers check the kind first; see [`crate::Item::typed`].
+    pub fn from_parts(kind: &str, data: &Value) -> Result<Self> {
+        fn parse<T: DeserializeOwned>(data: &Value) -> Result<T> {
+            Ok(T::deserialize(data)?)
+        }
+        match kind {
+            "group" => parse(data).map(Self::Group),
+            "host" => parse(data).map(Self::Host),
+            "identity" => parse(data).map(Self::Identity),
+            "ssh_key" => parse(data).map(Self::SshKey),
+            "known_host" => parse(data).map(Self::KnownHost),
+            "snippet" => parse(data).map(Self::Snippet),
+            "port_forward" => parse(data).map(Self::PortForward),
+            _ => Err(crate::ModelError::Malformed("unknown kind")),
+        }
+    }
+}

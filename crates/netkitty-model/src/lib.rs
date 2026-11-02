@@ -1,14 +1,30 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Decrypted item formats, as specified in `docs/vault-schema.md`.
+//!
+//! [`Item`] is the lossless form: it keeps everything a newer client wrote, so an older
+//! client can sync, store and re-save an item without destroying data. Typed views in
+//! [`ItemData`] are derived from it on demand.
+//!
+//! Item contents are secret. `Debug` output here never includes field values, and error
+//! messages never quote the JSON that failed to parse.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod error;
+mod hlc;
+mod item;
+mod kinds;
+mod meta;
+mod record;
+mod sealed;
+mod session;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use error::{ModelError, Result};
+pub use hlc::{Hlc, HlcClock};
+pub use item::{CURRENT_SCHEMA, Item, Visibility};
+pub use kinds::{
+    ForwardKind, Group, Host, Identity, ItemData, KNOWN_KINDS, KnownHost, PortForward, Snippet,
+    SshKey,
+};
+pub use meta::VaultMeta;
+pub use record::{ConflictRecord, ItemRecord};
+pub use sealed::{open_item, seal_item};
+pub use serde_json::{Map, Value};
+pub use session::VaultSession;
