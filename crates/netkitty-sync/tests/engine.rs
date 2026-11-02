@@ -2552,6 +2552,60 @@ fn the_memory_store_keeps_the_base_of_an_edit_across_an_export() {
     );
 }
 
+/// A proxy in front of the server: the application did its work, and the client only gets
+/// the proxy's own page.
+struct ProxyPage {
+    inner: FakeServer,
+    path: &'static str,
+    status: u16,
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for ProxyPage {
+    async fn send(
+        &self,
+        request: netkitty_sync::HttpRequest,
+    ) -> Result<netkitty_sync::HttpResponse, netkitty_sync::TransportError> {
+        let hit = request.url.ends_with(self.path);
+        let mut reply = HttpTransport::send(&self.inner, request).await?;
+        if hit {
+            reply.status = self.status;
+            reply.body = b"<html>Request Timeout</html>".to_vec().into();
+        }
+        Ok(reply)
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_page_after_a_commit_is_an_unknown_outcome() {
+    let (fake, url) = server();
+    let device = Device::new(
+        "behind a proxy",
+        &url,
+        Arc::new(ProxyPage {
+            inner: fake.clone(),
+            path: "/v1/auth/change-password",
+            status: 408,
+        }) as Arc<dyn HttpTransport>,
+    );
+    let email = unique_email();
+    device
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    let change = Change {
+        email: &email,
+        current_password: PASSWORD,
+        held_secret_key: None,
+        new_password: NEW_PASSWORD,
+        new_mode: SecurityMode::Password,
+    };
+    let result = change_password(&device, change).await;
+    assert!(matches!(
+        result,
+        Err(SyncError::CredentialChangeUnknown { may_retry: true })
+    ));
+}
+
 /// Passes everything on, except that `/changes` dies after a set number of pages.
 struct DropsChanges {
     inner: FakeServer,

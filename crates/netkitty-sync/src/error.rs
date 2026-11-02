@@ -23,6 +23,9 @@ pub enum ApiCode {
     Internal,
     /// A code this build does not know, kept verbatim.
     Other(String),
+    /// The body was no error envelope, so this came from something in front of the
+    /// application, such as a proxy or a gateway, and says nothing about what it did.
+    Unparsable,
 }
 
 impl ApiCode {
@@ -59,6 +62,7 @@ impl ApiCode {
             Self::RateLimited => "rate_limited",
             Self::Internal => "internal",
             Self::Other(other) => other,
+            Self::Unparsable => "unparsable",
         }
     }
 }

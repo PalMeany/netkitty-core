@@ -260,15 +260,16 @@ struct CommitState {
 }
 
 impl CommitState {
-    /// Sorts a failed commit. Only an answer from the application proves anything: a lost
-    /// response, a gateway's 5xx or a body that makes no sense all come from a request the
-    /// server may have finished. Once that has happened, a refusal proves nothing either,
-    /// because a repeat of an applied commit is refused too.
+    /// Sorts a failed commit. Only an answer from the application proves anything, which
+    /// means a parsed error below `500`: a lost response, a gateway's 5xx, a proxy's page for
+    /// a `408` or a body that makes no sense all come from a request the server may have
+    /// finished. Once that has happened, a refusal proves nothing either, because a repeat
+    /// of an applied commit is refused too.
     fn failed(&mut self, error: SyncError) -> SyncError {
         let rate_limited = error.is_code(&ApiCode::RateLimited);
         let answered = matches!(
             &error,
-            SyncError::Api(api) if api.status < 500
+            SyncError::Api(api) if api.status < 500 && api.code != ApiCode::Unparsable
         ) || matches!(error, SyncError::NotSignedIn | SyncError::SessionExpired);
         self.retryable = rate_limited || !answered;
         self.outcome_unknown |= !answered;

@@ -211,9 +211,10 @@ first, and send them second:
    and have the user confirm that they are saved. Nothing has been sent, so stopping here
    changes nothing.
 3. Check step 1 again, and send the request.
-4. A `4xx` means nothing changed, and the user starts over, except that after `429` the
-   client can wait and go to step 3 again. Anything else, such as no response, a `5xx` or
-   an unreadable body, means the outcome is unknown.
+4. A `4xx` with the error envelope above means nothing changed, and the user starts over,
+   except that after `429` the client can wait and go to step 3 again. Anything else, such as
+   no response, a `5xx`, an unreadable body, or a `4xx` page from a proxy in front of the
+   server, means the outcome is unknown.
 5. After an unknown outcome, the client repeats step 3 with exactly the same prepared
    material, and must never generate new secrets, because the ones the user saved may be
    in force. No server support is needed for this to settle. If the server never saw the
@@ -228,8 +229,8 @@ first, and send them second:
    `kdf` this device sent, with `secret_key: false`, it leaves the key out. Whichever
    credentials are in force then sign in, and the device drops the key once that succeeds.
 6. On success, the device holds the secret key the account uses now, and no other. A
-   held key is always mixed in at sign-in, so one left over from secret key mode has to
-   be deleted. A failed write to the `SecretStore` at this point is reported and is not
+   held key is mixed in at sign-in, apart from the case in step 5, so one left over from
+   secret key mode has to be deleted. A failed write to the `SecretStore` at this point is reported and is not
    an error: the credentials are in force and the user has them.
 
 ## Account and devices

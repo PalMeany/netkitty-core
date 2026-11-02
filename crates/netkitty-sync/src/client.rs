@@ -74,7 +74,7 @@ fn api_error(response: &HttpResponse) -> SyncError {
     }
     let (code, message) = match serde_json::from_slice::<Envelope>(&response.body) {
         Ok(envelope) => (ApiCode::parse(&envelope.error.code), envelope.error.message),
-        Err(_) => (ApiCode::Other("unparsable".to_owned()), String::new()),
+        Err(_) => (ApiCode::Unparsable, String::new()),
     };
     SyncError::Api(ApiError {
         status: response.status,
