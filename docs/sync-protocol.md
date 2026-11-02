@@ -353,9 +353,13 @@ The server cannot read items, so merging happens on the client:
    (see [vault-schema.md](vault-schema.md)).
 2. The newer HLC wins for the whole item (last-writer-wins). Ties cannot occur because
    the device ID is part of the HLC.
-3. If the local version wins, push again with `base_rev = current.rev`.
+3. If the local version wins, keep `current` in the local `conflicts` table and push again
+   with `base_rev = current.rev`.
 4. If the remote version wins, apply it, and keep the local version in the local
-   `conflicts` table so it is not silently lost.
+   `conflicts` table.
+
+Either way the version that lost was a real edit, so it is never silently lost. The same
+rule applies when a pull finds a version older than a pending local write.
 
 ## Live updates
 

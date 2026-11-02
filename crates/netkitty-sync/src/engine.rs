@@ -43,7 +43,7 @@ pub struct SyncReport {
     pub pulled: usize,
     /// Local versions accepted by the server.
     pub pushed: usize,
-    /// Conflicts the local version won.
+    /// Conflicts the local version won. The remote version is in `conflicts`.
     pub conflicts_local_won: usize,
     /// Conflicts the remote version won. The local version is in `conflicts`.
     pub conflicts_remote_won: usize,
@@ -112,7 +112,8 @@ enum Verdict {
     Apply { keep_local: Option<ItemRecord> },
     /// The stored version is the same one, so only sync metadata moves.
     SameVersion,
-    /// A pending local write is newer and stays pending, on the remote revision.
+    /// A pending local write is newer and stays pending, on the remote revision. The
+    /// remote version is a real edit from another device, so it is kept as a conflict.
     LocalWins,
     /// The stored version is newer and nothing local is pending: a rollback attempt.
     Replay,
@@ -477,13 +478,23 @@ impl<S: SyncStore> SyncEngine<S> {
                     .map_err(store_error)?;
                 report.pulled += 1;
             }
-            Verdict::SameVersion | Verdict::LocalWins => {
+            Verdict::SameVersion => {
                 store
                     .rebase(vault_id, &remote.id, remote.rev, remote.seq)
                     .map_err(store_error)?;
-                if matches!(verdict, Verdict::LocalWins) {
-                    report.conflicts_local_won += 1;
+            }
+            Verdict::LocalWins => {
+                // A revision already rebased onto has been seen and kept.
+                let seen = local.as_ref().is_some_and(|local| local.rev >= remote.rev);
+                if !seen {
+                    store
+                        .save_conflict(vault_id, &record_from(remote, deleted), remote.rev)
+                        .map_err(store_error)?;
                 }
+                store
+                    .rebase(vault_id, &remote.id, remote.rev, remote.seq)
+                    .map_err(store_error)?;
+                report.conflicts_local_won += 1;
             }
             // A full pull is where a server that lost history shows, so the older version is
             // still refused, and this device's newer one goes back up on top of it.

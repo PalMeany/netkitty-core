@@ -11,8 +11,8 @@ use netkitty_model::{Hlc, Host, Item, ItemData};
 use netkitty_sync::testing::{FakeLive, FakeServer};
 use netkitty_sync::{
     ApiClient, ApiCode, BatchItem, HttpTransport, LiveMode, LiveSync, MemoryStore,
-    POLL_INTERVAL_MS, RefusalReason, SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener,
-    SyncReport, TokenSink, Tokens,
+    POLL_INTERVAL_MS, RefusalReason, SecurityMode, ServerUrl, SyncEngine,
+    SyncError, SyncListener, SyncReport, TokenSink, Tokens,
 };
 use serde_json::json;
 use support::{
@@ -271,10 +271,37 @@ async fn conflict_newer_local_wins_and_repushes_on_the_current_revision() {
     assert_eq!(report.pushed, 1);
     let vault = first.vault();
     assert_eq!(fake.item(&vault, &id).unwrap().rev, 3);
-    assert_eq!(first.conflict_count(), 0);
+
+    // The other device's edit lost, but it was a real edit, so it is kept here.
+    assert_eq!(first.conflict_count(), 1);
+    let conflict = first.store().conflicts(&vault).unwrap()[0].clone();
+    let kept = first.store().open_conflict(&vault, &conflict).unwrap();
+    assert_eq!(kept.data["label"], "older edit");
 
     second.sync().await;
     assert_eq!(second.label(&id).unwrap(), "newer edit");
+    first.sync().await;
+    assert_eq!(first.conflict_count(), 1, "kept once");
+}
+
+#[tokio::test]
+async fn a_version_kept_for_a_push_conflict_is_not_kept_twice() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let id = first.add_host("base");
+    first.sync().await;
+    second.sync().await;
+    second.set_label(&id, "older edit");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    first.set_label(&id, "newer edit");
+    second.sync().await;
+
+    // Pulls that keep seeing the same revision, as a full pull does, keep one copy.
+    first.sync().await;
+    let vault = first.vault();
+    first.store().set_last_full_pull_ms(&vault, 1).unwrap();
+    first.sync().await;
+    assert_eq!(first.conflict_count(), 1);
 }
 
 /// Pull runs first, so a push-time conflict needs a write landing between the two.
