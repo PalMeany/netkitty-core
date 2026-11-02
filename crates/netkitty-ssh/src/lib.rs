@@ -25,7 +25,7 @@ pub use error::{Result, SshError};
 pub use forward::{DynamicForward, ForwardHandle, LocalForward, RemoteForward};
 pub use keys::{GeneratedKey, KeyInfo, generate_ed25519, inspect_private_key};
 pub use known_hosts::{
-    HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey,
+    HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey, same_host,
 };
 pub use session::{ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
 pub use sftp::{EntryKind, ProgressFn, SftpClient, SftpEntry};

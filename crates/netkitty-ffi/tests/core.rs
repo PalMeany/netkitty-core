@@ -1003,6 +1003,52 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
 }
 
 #[tokio::test]
+async fn a_host_pinned_in_the_vault_stays_pinned_under_another_case() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    let port = server.address.port();
+    let details = |host: &str| DirectConnection {
+        host: host.to_owned(),
+        password: Some(SSH_PASSWORD.to_owned()),
+        ..direct_to(port)
+    };
+
+    let first = Prompt::allowing();
+    let connection = app
+        .core
+        .connect_direct(
+            details("LocalHost"),
+            first.clone(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(first.asked.lock().unwrap().len(), 1);
+    assert_eq!(app.core.list_known_hosts().unwrap()[0].host, "localhost");
+
+    let second = Prompt::allowing();
+    let connection = app
+        .core
+        .connect_direct(
+            details("LOCALHOST"),
+            second.clone(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(
+        second.asked.lock().unwrap().is_empty(),
+        "no first-use prompt"
+    );
+    assert_eq!(app.core.list_known_hosts().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     let fake = FakeServer::new();
     let first_server = TestServer::start("host_a").await;

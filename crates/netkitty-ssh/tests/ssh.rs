@@ -264,6 +264,96 @@ async fn a_changed_key_blocks_with_no_way_through() {
     assert_eq!(prompt.times_asked(), 0);
 }
 
+/// OpenSSH lowercases before looking a host up, and a letter's case is not a new machine.
+#[tokio::test]
+async fn a_known_host_stays_known_under_another_case() {
+    let server = TestServer::start("host_a").await;
+    let known = Arc::new(MemoryKnownHosts::default());
+    let first = Prompt::answering(true);
+    let mut options = password_options(&server, PASSWORD);
+    options.host = "Localhost".to_owned();
+    let session = connect_with(options, known.clone(), first.clone())
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    assert_eq!(first.times_asked(), 1);
+    assert_eq!(known.entries()[0].host, "localhost");
+
+    let second = Prompt::answering(false);
+    let mut options = password_options(&server, PASSWORD);
+    options.host = "LOCALHOST".to_owned();
+    let session = connect_with(options, known.clone(), second.clone())
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    assert_eq!(second.times_asked(), 0, "no first-use prompt");
+    assert_eq!(known.entries().len(), 1);
+}
+
+/// An entry stored before hosts were lowercased still counts.
+#[tokio::test]
+async fn a_changed_key_is_caught_under_another_case() {
+    let server = TestServer::start("host_a").await;
+    let other = TestServer::start("host_b").await;
+    let known = Arc::new(MemoryKnownHosts::default());
+    let session = connect_with(
+        password_options(&other, PASSWORD),
+        known.clone(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+    let mut pinned = known.entries().remove(0);
+    pinned.host = "LocalHost".to_owned();
+    pinned.port = server.address.port();
+    let known = Arc::new(MemoryKnownHosts::new(vec![pinned]));
+
+    let prompt = Prompt::answering(true);
+    let mut options = password_options(&server, PASSWORD);
+    options.host = "localhost".to_owned();
+    let error = connect_with(options, known, prompt.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SshError::HostKeyChanged(_)), "{error}");
+    assert_eq!(prompt.times_asked(), 0);
+}
+
+/// `lookup` failing is how a store says it cannot tell, and that must not read as new.
+#[tokio::test]
+async fn a_known_hosts_store_that_cannot_tell_blocks_the_connection() {
+    struct Unreadable;
+
+    #[async_trait::async_trait]
+    impl KnownHosts for Unreadable {
+        async fn lookup(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> netkitty_ssh::Result<Vec<netkitty_model::KnownHost>> {
+            Err(SshError::KnownHosts("an entry does not parse".to_owned()))
+        }
+
+        async fn remember(&self, _key: &netkitty_ssh::PresentedKey) -> netkitty_ssh::Result<()> {
+            panic!("nothing may be trusted");
+        }
+    }
+
+    let server = TestServer::start("host_a").await;
+    let prompt = Prompt::answering(true);
+    let error = connect(
+        password_options(&server, PASSWORD),
+        Arc::new(Unreadable),
+        prompt.clone(),
+        Typist::silent(),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SshError::KnownHosts(_)), "{error}");
+    assert_eq!(prompt.times_asked(), 0);
+}
+
 #[tokio::test]
 async fn a_different_algorithm_for_a_known_host_also_counts_as_changed() {
     let server = TestServer::start("host_a").await;

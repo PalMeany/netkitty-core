@@ -6,7 +6,7 @@ use netkitty_crypto::{AccountKey, RecoveryCode, SecretKey, check_password_streng
 use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
 use netkitty_ssh::{
     CancelToken, ConnectOptions, Credentials, KeyCredential, KnownHosts, PresentedKey, connect,
-    generate_ed25519, inspect_private_key,
+    generate_ed25519, inspect_private_key, same_host,
 };
 use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
@@ -394,19 +394,15 @@ struct VaultKnownHosts(Arc<Inner>);
 #[async_trait]
 impl KnownHosts for VaultKnownHosts {
     async fn lookup(&self, host: &str, port: u16) -> netkitty_ssh::Result<Vec<KnownHost>> {
-        let items = self
+        let vault = self
             .0
-            .items()
+            .vault()
             .map_err(|error| netkitty_ssh::SshError::KnownHosts(error.to_string()))?;
-        Ok(items
-            .into_iter()
-            .filter_map(|(_, _, data)| match data {
-                ItemData::KnownHost(known) if known.host == host && known.port == port => {
-                    Some(known)
-                }
-                _ => None,
-            })
-            .collect())
+        let store = self.0.store();
+        let session = store
+            .session(&vault)
+            .map_err(|error| netkitty_ssh::SshError::KnownHosts(error.to_string()))?;
+        pinned_keys(session.visible().map(|(_, item)| item), host, port)
     }
 
     async fn remember(&self, key: &PresentedKey) -> netkitty_ssh::Result<()> {
@@ -416,6 +412,41 @@ impl KnownHosts for VaultKnownHosts {
             .map(|_| ())
             .map_err(|error| netkitty_ssh::SshError::KnownHosts(error.to_string()))
     }
+}
+
+/// The keys pinned for a host. An entry that names this host but cannot be read blocks the
+/// connection: it may be the pin, and treating the host as new would hand it to whoever
+/// answers.
+fn pinned_keys<'a>(
+    items: impl Iterator<Item = &'a Item>,
+    host: &str,
+    port: u16,
+) -> netkitty_ssh::Result<Vec<KnownHost>> {
+    let mut keys = Vec::new();
+    for item in items {
+        match item.typed() {
+            Ok(Some(ItemData::KnownHost(known))) => {
+                if same_host(&known.host, host) && known.port == port {
+                    keys.push(known);
+                }
+            }
+            Err(_) if item.kind == "known_host" => {
+                let named = item.data["host"]
+                    .as_str()
+                    .is_some_and(|name| same_host(name, host));
+                let other_port = item.data["port"]
+                    .as_u64()
+                    .is_some_and(|value| value != u64::from(port));
+                if named && !other_port {
+                    return Err(netkitty_ssh::SshError::KnownHosts(
+                        "an entry for this host cannot be read".to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(keys)
 }
 
 struct ForeignPrompter(Arc<dyn AuthPrompter>);
@@ -1288,7 +1319,7 @@ impl NetKittyCore {
             .into_iter()
             .filter_map(|(id, _, data)| match data {
                 ItemData::KnownHost(known)
-                    if known.host == presented.host && known.port == presented.port =>
+                    if same_host(&known.host, &presented.host) && known.port == presented.port =>
                 {
                     Some(id)
                 }
@@ -1431,5 +1462,50 @@ impl NetKittyCore {
             Ok(Arc::new(SshConnection::new(session, no_saved_host)))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use netkitty_model::Hlc;
+    use serde_json::{Map, Value, json};
+
+    use super::*;
+
+    fn known_host(data: Value) -> Item {
+        Item {
+            schema: 1,
+            kind: "known_host".to_owned(),
+            hlc: Hlc::new(1, 0, "device"),
+            deleted: false,
+            data,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_entry_for_the_host_blocks_it() {
+        let items = [known_host(json!({ "host": "Example.com", "port": 22 }))];
+        let error = pinned_keys(items.iter(), "example.com", 22).unwrap_err();
+        assert!(matches!(error, netkitty_ssh::SshError::KnownHosts(_)));
+    }
+
+    #[test]
+    fn an_unreadable_entry_with_no_readable_port_also_blocks_it() {
+        let items = [known_host(json!({ "host": "example.com" }))];
+        assert!(pinned_keys(items.iter(), "example.com", 22).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_entry_for_another_host_or_port_does_not() {
+        let items = [
+            known_host(json!({ "host": "other.example", "port": 22 })),
+            known_host(json!({ "host": "example.com", "port": 2222 })),
+        ];
+        assert!(
+            pinned_keys(items.iter(), "example.com", 22)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

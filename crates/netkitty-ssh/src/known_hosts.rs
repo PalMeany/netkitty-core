@@ -8,6 +8,17 @@ use serde_json::Map;
 
 use crate::{Result, SshError};
 
+/// The form a host name is pinned under. A name's case means nothing to DNS, so `LOCALHOST`
+/// is not a new machine to someone who pinned `localhost`.
+pub(crate) fn normalize_host(host: &str) -> String {
+    host.to_lowercase()
+}
+
+/// Whether two names are the same host, for entries stored before names were normalized.
+pub fn same_host(left: &str, right: &str) -> bool {
+    normalize_host(left) == normalize_host(right)
+}
+
 /// A host key as the server presented it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentedKey {
@@ -71,7 +82,10 @@ pub struct HostKeyChanged {
 /// accepted on one device is trusted on all of them.
 #[async_trait]
 pub trait KnownHosts: Send + Sync {
-    /// All keys trusted for this host and port.
+    /// All keys trusted for this host and port, under any case of the name.
+    ///
+    /// An error means the store cannot tell, and blocks the connection: only an honest
+    /// empty answer leads to a first-use prompt.
     async fn lookup(&self, host: &str, port: u16) -> Result<Vec<KnownHost>>;
     /// Records a newly accepted key.
     async fn remember(&self, key: &PresentedKey) -> Result<()>;
@@ -117,7 +131,7 @@ impl MemoryKnownHosts {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.retain(|entry| entry.host != key.host || entry.port != key.port);
+        entries.retain(|entry| !same_host(&entry.host, &key.host) || entry.port != key.port);
         entries.push(key.to_known_host(first_seen_at));
     }
 }
@@ -128,7 +142,7 @@ impl KnownHosts for MemoryKnownHosts {
         Ok(self
             .entries()
             .into_iter()
-            .filter(|entry| entry.host == host && entry.port == port)
+            .filter(|entry| same_host(&entry.host, host) && entry.port == port)
             .collect())
     }
 

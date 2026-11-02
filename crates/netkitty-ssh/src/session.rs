@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use crate::auth::{self, AuthPrompter, Credentials, Target};
 use crate::cancel::{AttemptStream, CancelToken, HandshakeClock};
 use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
-use crate::known_hosts::{HostKeyVerifier, KnownHosts};
+use crate::known_hosts::{HostKeyVerifier, KnownHosts, normalize_host};
 use crate::{Result, SshError};
 
 /// Used when a host sets no `keepalive_secs`.
@@ -116,7 +116,7 @@ async fn establish(
     let remote_targets: RemoteTargets = Arc::new(Mutex::new(HashMap::new()));
     let clock = HandshakeClock::default();
     let handler = ClientHandler {
-        host: options.host.clone(),
+        host: normalize_host(&options.host),
         port: options.port,
         known_hosts,
         verifier,
