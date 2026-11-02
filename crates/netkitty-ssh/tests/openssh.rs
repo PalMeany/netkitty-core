@@ -294,6 +294,30 @@ async fn real_openssh_server() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), data);
+
+    // A real server refuses a plain rename over an existing file.
+    sftp.chmod(&remote, 0o640).await.unwrap();
+    std::fs::write(&local, b"second version").unwrap();
+    sftp.upload(&local, &remote, &progress, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(sftp.list(&base).await.unwrap().len(), 1);
+    assert_eq!(sftp.stat(&remote).await.unwrap().permissions, Some(0o640));
+    sftp.download(&remote, &back, &progress, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), b"second version");
+    assert!(
+        sftp.download(&format!("{base}/missing"), &back, &progress, &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&back).unwrap(), b"second version");
+    std::fs::write(&local, &data).unwrap();
+    sftp.upload(&local, &remote, &progress, &cancel)
+        .await
+        .unwrap();
+
     sftp.chmod(&remote, 0o640).await.unwrap();
     let stat = sftp.stat(&remote).await.unwrap();
     assert_eq!(stat.permissions, Some(0o640));

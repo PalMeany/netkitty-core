@@ -517,6 +517,233 @@ async fn sftp_cancellation_leaves_no_partial_files() {
     assert!(!target.exists());
 }
 
+const ORIGINAL: &[u8] = b"production config";
+
+fn no_progress() -> impl Fn(u64, Option<u64>) {
+    |_, _| {}
+}
+
+fn names_in(directory: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn an_upload_that_cannot_start_leaves_the_remote_file() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    std::fs::write(server.root.join("important.conf"), ORIGINAL).unwrap();
+    let local = tempfile::tempdir().unwrap();
+
+    let result = sftp
+        .upload(
+            &local.path().join("does-not-exist"),
+            "/important.conf",
+            &no_progress(),
+            &CancelToken::new(),
+        )
+        .await;
+
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(server.root.join("important.conf")).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(names_in(&server.root), vec!["important.conf"]);
+}
+
+#[tokio::test]
+async fn a_download_that_cannot_start_leaves_the_local_file() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let target = local.path().join("thesis.docx");
+    std::fs::write(&target, ORIGINAL).unwrap();
+
+    let result = sftp
+        .download(
+            "/no-such-file",
+            &target,
+            &no_progress(),
+            &CancelToken::new(),
+        )
+        .await;
+
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+    assert_eq!(names_in(local.path()), vec!["thesis.docx"]);
+}
+
+#[tokio::test]
+async fn cancelling_a_transfer_leaves_the_original_and_no_temporary_file() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("big.bin");
+    std::fs::write(&source, content(500_000)).unwrap();
+    std::fs::write(server.root.join("target.bin"), ORIGINAL).unwrap();
+
+    let cancelling = |cancel: &CancelToken| {
+        let token = cancel.clone();
+        move |done: u64, _: Option<u64>| {
+            if done > 64_000 {
+                token.cancel();
+            }
+        }
+    };
+    let cancel = CancelToken::new();
+    let error = sftp
+        .upload(&source, "/target.bin", &cancelling(&cancel), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SshError::Cancelled), "{error}");
+    assert_eq!(
+        std::fs::read(server.root.join("target.bin")).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(names_in(&server.root), vec!["target.bin"]);
+
+    std::fs::write(server.root.join("whole.bin"), content(500_000)).unwrap();
+    let target = local.path().join("target.bin");
+    std::fs::write(&target, ORIGINAL).unwrap();
+    let cancel = CancelToken::new();
+    let error = sftp
+        .download("/whole.bin", &target, &cancelling(&cancel), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SshError::Cancelled), "{error}");
+    assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+    assert_eq!(names_in(local.path()), vec!["big.bin", "target.bin"]);
+}
+
+#[tokio::test]
+async fn overwriting_keeps_the_mode_of_the_target_on_both_sides() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("new.conf");
+    std::fs::write(&source, b"new").unwrap();
+    let remote = server.root.join("secret.conf");
+    std::fs::write(&remote, ORIGINAL).unwrap();
+    set_mode(&remote, 0o640);
+
+    sftp.upload(&source, "/secret.conf", &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&remote).unwrap(), b"new");
+    assert_eq!(mode_of(&remote), 0o640);
+    assert_eq!(names_in(&server.root), vec!["secret.conf"]);
+
+    let target = local.path().join("key");
+    std::fs::write(&target, ORIGINAL).unwrap();
+    set_mode(&target, 0o600);
+    sftp.download("/secret.conf", &target, &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert_eq!(mode_of(&target), 0o600);
+    assert_eq!(names_in(local.path()), vec!["key", "new.conf"]);
+}
+
+#[tokio::test]
+async fn transfers_write_through_a_symlink_instead_of_replacing_it() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("new.conf");
+    std::fs::write(&source, b"new").unwrap();
+
+    std::fs::write(server.root.join("real.conf"), ORIGINAL).unwrap();
+    std::os::unix::fs::symlink("real.conf", server.root.join("link.conf")).unwrap();
+    sftp.upload(&source, "/link.conf", &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(server.root.join("real.conf")).unwrap(),
+        b"new"
+    );
+    assert!(
+        std::fs::symlink_metadata(server.root.join("link.conf"))
+            .unwrap()
+            .is_symlink()
+    );
+
+    let real = local.path().join("real-target");
+    std::fs::write(&real, ORIGINAL).unwrap();
+    let link = local.path().join("link-target");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    sftp.download("/real.conf", &link, &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&real).unwrap(), b"new");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+}
+
+#[tokio::test]
+async fn a_directory_target_is_refused_and_left_alone() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("new.conf");
+    std::fs::write(&source, b"new").unwrap();
+    std::fs::create_dir(server.root.join("dir")).unwrap();
+    std::fs::write(server.root.join("dir").join("kept"), ORIGINAL).unwrap();
+
+    assert!(
+        sftp.upload(&source, "/dir", &no_progress(), &CancelToken::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(names_in(&server.root.join("dir")), vec!["kept"]);
+}
+
+/// Plain SFTP v3 refuses a rename over an existing file, and not every server has the
+/// OpenSSH extension. The original is moved aside for as short a time as possible.
+#[tokio::test]
+async fn overwriting_works_on_a_server_with_plain_rename() {
+    let policy = AuthPolicy {
+        sftp_rename_refuses_existing: true,
+        ..AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("new.conf");
+    std::fs::write(&source, b"new").unwrap();
+    std::fs::write(server.root.join("target.conf"), ORIGINAL).unwrap();
+
+    sftp.upload(&source, "/target.conf", &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(server.root.join("target.conf")).unwrap(),
+        b"new"
+    );
+    assert_eq!(names_in(&server.root), vec!["target.conf"]);
+}
+
 #[tokio::test]
 async fn sftp_file_operations() {
     let server = TestServer::start("host_a").await;

@@ -95,6 +95,8 @@ pub struct AuthPolicy {
     pub silent_after_key_exchange: bool,
     /// Goes silent once a keyboard-interactive round has been answered.
     pub silent_after_answer: bool,
+    /// Refuses to rename over an existing file, as plain SFTP v3 specifies.
+    pub sftp_rename_refuses_existing: bool,
 }
 
 impl Default for AuthPolicy {
@@ -109,6 +111,7 @@ impl Default for AuthPolicy {
             max_attempts: None,
             silent_after_key_exchange: false,
             silent_after_answer: false,
+            sftp_rename_refuses_existing: false,
         }
     }
 }
@@ -407,7 +410,7 @@ impl server::Handler for Connection {
             return Ok(());
         }
         session.channel_success(channel)?;
-        let handler = SftpServer::new(self.root.clone());
+        let handler = SftpServer::new(self.root.clone(), self.policy.clone());
         tokio::spawn(russh_sftp::server::run(open.into_stream(), handler));
         Ok(())
     }
@@ -497,15 +500,17 @@ impl server::Handler for Connection {
 /// Serves `root` over SFTP. Enough of the protocol for the client, and no more.
 struct SftpServer {
     root: PathBuf,
+    policy: Arc<AuthPolicy>,
     next_handle: u64,
     files: HashMap<String, std::fs::File>,
     directories: HashMap<String, (PathBuf, bool)>,
 }
 
 impl SftpServer {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, policy: Arc<AuthPolicy>) -> Self {
         Self {
             root,
+            policy,
             next_handle: 0,
             files: HashMap::new(),
             directories: HashMap::new(),
@@ -556,6 +561,17 @@ impl russh_sftp::server::Handler for SftpServer {
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
         let absolute = if path == "." { "/".to_owned() } else { path };
+        // Follows symlinks, as a real server does.
+        let absolute = match (
+            std::fs::canonicalize(self.resolve(&absolute)),
+            std::fs::canonicalize(&self.root),
+        ) {
+            (Ok(resolved), Ok(root)) => match resolved.strip_prefix(root) {
+                Ok(inside) => format!("/{}", inside.display()),
+                Err(_) => absolute,
+            },
+            _ => absolute,
+        };
         Ok(Name {
             id,
             files: vec![File::dummy(absolute)],
@@ -715,7 +731,11 @@ impl russh_sftp::server::Handler for SftpServer {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
-        std::fs::rename(self.resolve(&oldpath), self.resolve(&newpath)).map_err(io_status)?;
+        let target = self.resolve(&newpath);
+        if self.policy.sftp_rename_refuses_existing && target.exists() {
+            return Err(StatusCode::Failure);
+        }
+        std::fs::rename(self.resolve(&oldpath), target).map_err(io_status)?;
         Ok(ok(id))
     }
 }

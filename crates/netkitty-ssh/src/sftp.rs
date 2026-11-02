@@ -1,15 +1,23 @@
 use core::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, FileType};
+use russh::ChannelStream;
+use russh::client::{self, Msg};
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::{RawSftpSession, SftpSession};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::handler::ClientHandler;
 use crate::{CancelToken, Result, Session, SshError};
 
 const CHUNK_SIZE: usize = 32 * 1024;
 /// Bits of `st_mode` that `chmod` may set.
 const MODE_MASK: u32 = 0o7777;
+/// A temporary file holding what will replace an existing one.
+const PRIVATE_MODE: u32 = 0o600;
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -37,6 +45,7 @@ pub type ProgressFn<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
 /// An SFTP subsystem on a [`Session`].
 pub struct SftpClient {
     sftp: SftpSession,
+    handle: Arc<client::Handle<ClientHandler>>,
 }
 
 impl fmt::Debug for SftpClient {
@@ -70,14 +79,144 @@ fn base_name(path: &str) -> String {
         .to_owned()
 }
 
+/// What an upload replaces.
+struct RemoteTarget {
+    path: String,
+    /// `None` for a new file. Otherwise the mode to keep, if the server reported one.
+    existing: Option<Option<u32>>,
+}
+
+/// What a download replaces.
+struct LocalTarget {
+    path: PathBuf,
+    /// The mode to keep. `None` for a new file.
+    existing: Option<std::fs::Permissions>,
+}
+
+fn no_attributes() -> FileAttributes {
+    FileAttributes {
+        size: None,
+        uid: None,
+        user: None,
+        gid: None,
+        group: None,
+        permissions: None,
+        atime: None,
+        mtime: None,
+    }
+}
+
+fn is_not_found(error: &SftpError) -> bool {
+    matches!(error, SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile)
+}
+
+fn temporary_name() -> Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|error| SshError::Sftp(error.to_string()))?;
+    let random = u64::from_be_bytes(bytes);
+    Ok(format!(".netkitty-{random:016x}.tmp"))
+}
+
+/// A free name in the same directory, so that renaming into place stays on one filesystem.
+fn sibling(path: &str) -> Result<String> {
+    let name = temporary_name()?;
+    Ok(match path.rfind('/') {
+        Some(end) => format!("{}/{name}", &path[..end]),
+        None => name,
+    })
+}
+
+fn local_sibling(path: &Path) -> Result<PathBuf> {
+    Ok(path.with_file_name(temporary_name()?))
+}
+
+async fn open_subsystem(handle: &client::Handle<ClientHandler>) -> Result<ChannelStream<Msg>> {
+    let mut channel = handle.channel_open_session().await?;
+    channel.request_subsystem(true, "sftp").await?;
+    crate::shell::await_reply(&mut channel, &mut Vec::new()).await?;
+    Ok(channel.into_stream())
+}
+
+/// Resolves what a download replaces, following a symlink.
+async fn local_target(local: &Path) -> Result<LocalTarget> {
+    let found = match tokio::fs::symlink_metadata(local).await {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalTarget {
+                path: local.to_owned(),
+                existing: None,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let (path, found) = if found.is_symlink() {
+        let path = tokio::fs::canonicalize(local).await?;
+        let found = tokio::fs::metadata(&path).await?;
+        (path, found)
+    } else {
+        (local.to_owned(), found)
+    };
+    if found.is_dir() {
+        return Err(SshError::Sftp(format!("{} is a directory", path.display())));
+    }
+    Ok(LocalTarget {
+        path,
+        existing: Some(found.permissions()),
+    })
+}
+
+/// Writes the download to a new `temporary`. Over an existing file it starts private, since
+/// the target may be, and takes the target's mode at the end.
+async fn receive(
+    source: &mut russh_sftp::client::fs::File,
+    total: Option<u64>,
+    temporary: &Path,
+    existing: Option<std::fs::Permissions>,
+    progress: ProgressFn<'_>,
+    cancel: &CancelToken,
+) -> Result<u64> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if existing.is_some() {
+        options.mode(PRIVATE_MODE);
+    }
+    let mut target = options.open(temporary).await?;
+    let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut done = 0u64;
+    progress(0, total);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SshError::Cancelled);
+        }
+        let read = source
+            .read(&mut buffer)
+            .await
+            .map_err(|error| SshError::Sftp(error.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        target.write_all(&buffer[..read]).await?;
+        done += read as u64;
+        progress(done, total);
+    }
+    target.flush().await?;
+    target.sync_all().await?;
+    if let Some(permissions) = existing {
+        target.set_permissions(permissions).await?;
+    }
+    Ok(done)
+}
+
 impl Session {
     /// Starts the SFTP subsystem.
     pub async fn open_sftp(&self) -> Result<SftpClient> {
-        let mut channel = self.handle.channel_open_session().await?;
-        channel.request_subsystem(true, "sftp").await?;
-        crate::shell::await_reply(&mut channel, &mut Vec::new()).await?;
-        let sftp = SftpSession::new(channel.into_stream()).await?;
-        Ok(SftpClient { sftp })
+        let stream = open_subsystem(&self.handle).await?;
+        let sftp = SftpSession::new(stream).await?;
+        Ok(SftpClient {
+            sftp,
+            handle: self.handle.clone(),
+        })
     }
 }
 
@@ -123,36 +262,16 @@ impl SftpClient {
     }
 
     pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
-        let attributes = FileAttributes {
-            size: None,
-            uid: None,
-            user: None,
-            gid: None,
-            group: None,
-            permissions: Some(mode & MODE_MASK),
-            atime: None,
-            mtime: None,
-        };
+        let mut attributes = no_attributes();
+        attributes.permissions = Some(mode & MODE_MASK);
         Ok(self.sftp.set_metadata(path, attributes).await?)
     }
 
-    /// Uploads a local file. On cancellation or failure the partial remote file is
-    /// removed, so a half-written file is never left under the target name.
+    /// Uploads a local file. It goes to a temporary name in the target's directory and is
+    /// renamed into place once complete, so on cancellation or failure the target is as it
+    /// was and only the temporary file is removed. An existing target keeps its mode, and
+    /// a symlink is written through.
     pub async fn upload(
-        &self,
-        local: &Path,
-        remote: &str,
-        progress: ProgressFn<'_>,
-        cancel: &CancelToken,
-    ) -> Result<u64> {
-        let result = self.upload_inner(local, remote, progress, cancel).await;
-        if result.is_err() {
-            let _ = self.sftp.remove_file(remote).await;
-        }
-        result
-    }
-
-    async fn upload_inner(
         &self,
         local: &Path,
         remote: &str,
@@ -161,50 +280,159 @@ impl SftpClient {
     ) -> Result<u64> {
         let mut source = tokio::fs::File::open(local).await?;
         let total = source.metadata().await?.len();
-        let mut target = self.sftp.create(remote).await?;
+        let target = self.remote_target(remote).await?;
+        let temporary = sibling(&target.path)?;
+        let result = async {
+            let sent = self
+                .send(&mut source, total, &temporary, &target, progress, cancel)
+                .await?;
+            self.replace(&temporary, &target).await?;
+            Ok(sent)
+        }
+        .await;
+        if result.is_err() {
+            let _ = self.sftp.remove_file(&temporary).await;
+        }
+        result
+    }
+
+    /// Resolves what an upload to `remote` replaces. Nothing there is fine, and a directory
+    /// is refused here, before anything is written.
+    async fn remote_target(&self, remote: &str) -> Result<RemoteTarget> {
+        let found = match self.sftp.symlink_metadata(remote).await {
+            Ok(found) => found,
+            Err(error) if is_not_found(&error) => {
+                return Ok(RemoteTarget {
+                    path: remote.to_owned(),
+                    existing: None,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let (path, found) = if found.is_symlink() {
+            let path = self.sftp.canonicalize(remote).await?;
+            let found = self.sftp.metadata(path.as_str()).await?;
+            (path, found)
+        } else {
+            (remote.to_owned(), found)
+        };
+        if found.is_dir() {
+            return Err(SshError::Sftp(format!("{path} is a directory")));
+        }
+        Ok(RemoteTarget {
+            path,
+            existing: Some(found.permissions.map(|mode| mode & MODE_MASK)),
+        })
+    }
+
+    async fn send(
+        &self,
+        source: &mut tokio::fs::File,
+        total: u64,
+        temporary: &str,
+        target: &RemoteTarget,
+        progress: ProgressFn<'_>,
+        cancel: &CancelToken,
+    ) -> Result<u64> {
+        // The target's content must not sit in a file more open than the target.
+        let mut attributes = no_attributes();
+        attributes.permissions = target.existing.map(|_| PRIVATE_MODE);
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        let mut file = self
+            .sftp
+            .open_with_flags_and_attributes(temporary, flags, attributes)
+            .await?;
         let mut buffer = vec![0u8; CHUNK_SIZE];
         let mut done = 0u64;
         progress(0, Some(total));
         loop {
             if cancel.is_cancelled() {
-                let _ = target.shutdown().await;
+                let _ = file.shutdown().await;
                 return Err(SshError::Cancelled);
             }
             let read = source.read(&mut buffer).await?;
             if read == 0 {
                 break;
             }
-            target
-                .write_all(&buffer[..read])
+            file.write_all(&buffer[..read])
                 .await
                 .map_err(|error| SshError::Sftp(error.to_string()))?;
             done += read as u64;
             progress(done, Some(total));
         }
-        target
-            .shutdown()
+        file.shutdown()
             .await
             .map_err(|error| SshError::Sftp(error.to_string()))?;
+        if let Some(Some(mode)) = target.existing {
+            let mut attributes = no_attributes();
+            attributes.permissions = Some(mode);
+            self.sftp.set_metadata(temporary, attributes).await?;
+        }
         Ok(done)
     }
 
-    /// Downloads to a local file. On cancellation or failure the partial local file is
-    /// removed.
-    pub async fn download(
-        &self,
-        remote: &str,
-        local: &Path,
-        progress: ProgressFn<'_>,
-        cancel: &CancelToken,
-    ) -> Result<u64> {
-        let result = self.download_inner(remote, local, progress, cancel).await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(local).await;
+    /// Moves a finished temporary file over the target.
+    async fn replace(&self, temporary: &str, target: &RemoteTarget) -> Result<()> {
+        if target.existing.is_none() {
+            return Ok(self.sftp.rename(temporary, target.path.as_str()).await?);
         }
-        result
+        // Plain SFTP v3 refuses to rename over a file, which is what OpenSSH does too.
+        if self.posix_rename(temporary, &target.path).await? {
+            return Ok(());
+        }
+        if self
+            .sftp
+            .rename(temporary, target.path.as_str())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // The last resort has a moment with no target. The original always exists under
+        // one name or the other.
+        let aside = sibling(&target.path)?;
+        self.sftp
+            .rename(target.path.as_str(), aside.as_str())
+            .await?;
+        if let Err(error) = self.sftp.rename(temporary, target.path.as_str()).await {
+            let _ = self.sftp.rename(aside.as_str(), target.path.as_str()).await;
+            return Err(error.into());
+        }
+        let _ = self.sftp.remove_file(aside).await;
+        Ok(())
     }
 
-    async fn download_inner(
+    /// `posix-rename@openssh.com`, which replaces the target atomically. Returns false when
+    /// the server does not have it. `SftpSession` cannot send extensions, so this takes a
+    /// short-lived raw session on a channel of its own.
+    async fn posix_rename(&self, from: &str, to: &str) -> Result<bool> {
+        let raw = RawSftpSession::new(open_subsystem(&self.handle).await?);
+        let version = raw.init().await?;
+        if version.extensions.get(POSIX_RENAME).map(String::as_str) != Some("1") {
+            let _ = raw.close_session();
+            return Ok(false);
+        }
+        let mut paths = Vec::with_capacity(from.len() + to.len() + 8);
+        for path in [from, to] {
+            let length = u32::try_from(path.len())
+                .map_err(|_| SshError::Sftp("the path is too long".to_owned()))?;
+            paths.extend_from_slice(&length.to_be_bytes());
+            paths.extend_from_slice(path.as_bytes());
+        }
+        let reply = raw.extended(POSIX_RENAME, paths).await?;
+        let _ = raw.close_session();
+        match reply {
+            Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(true),
+            Packet::Status(status) => Err(SshError::Sftp(status.error_message)),
+            _ => Err(SshError::Sftp("unexpected reply to a rename".to_owned())),
+        }
+    }
+
+    /// Downloads to a local file. It goes to a temporary name in the target's directory and
+    /// is renamed into place once complete, so on cancellation or failure the target is as
+    /// it was and only the temporary file is removed. An existing target keeps its mode,
+    /// and a symlink is written through.
+    pub async fn download(
         &self,
         remote: &str,
         local: &Path,
@@ -213,27 +441,26 @@ impl SftpClient {
     ) -> Result<u64> {
         let total = self.sftp.metadata(remote).await?.size;
         let mut source = self.sftp.open(remote).await?;
-        let mut target = tokio::fs::File::create(local).await?;
-        let mut buffer = vec![0u8; CHUNK_SIZE];
-        let mut done = 0u64;
-        progress(0, total);
-        loop {
-            if cancel.is_cancelled() {
-                return Err(SshError::Cancelled);
-            }
-            let read = source
-                .read(&mut buffer)
-                .await
-                .map_err(|error| SshError::Sftp(error.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            target.write_all(&buffer[..read]).await?;
-            done += read as u64;
-            progress(done, total);
+        let target = local_target(local).await?;
+        let temporary = local_sibling(&target.path)?;
+        let result = async {
+            let received = receive(
+                &mut source,
+                total,
+                &temporary,
+                target.existing,
+                progress,
+                cancel,
+            )
+            .await?;
+            tokio::fs::rename(&temporary, &target.path).await?;
+            Ok(received)
         }
-        target.flush().await?;
-        Ok(done)
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        result
     }
 
     pub async fn close(&self) -> Result<()> {
