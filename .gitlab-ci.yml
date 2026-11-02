@@ -1,4 +1,5 @@
-image: rust:1.98
+# Keep this equal to the channel in rust-toolchain.toml.
+image: rust:1.99.1
 
 stages:
   - check
@@ -19,15 +20,13 @@ before_script:
 
 fmt:
   stage: check
-  before_script:
-    - rustup component add rustfmt
+  before_script: []
   script:
     - cargo fmt --all --check
 
 clippy:
   stage: check
   script:
-    - rustup component add clippy
     - cargo clippy --workspace --all-features --all-targets -- -D warnings
 
 test:

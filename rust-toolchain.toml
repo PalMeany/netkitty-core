@@ -1,0 +1,7 @@
+# The compiler changes what ends up in the WASM file and the xcframework, so a reproducible
+# build needs one exact version. Change it here and in .gitlab-ci.yml together.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

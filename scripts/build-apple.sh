@@ -24,12 +24,18 @@ SLICES=(
 )
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/toolchain.sh"
+# What the app targets. It applies to our objects and those of C dependencies, and the
+# toolchain's own standard library has to be built low enough, which rustup's is.
+export MACOSX_DEPLOYMENT_TARGET=14.0
 OUT="$ROOT/build/apple"
 CRATE="netkitty-ffi"
 LIB="libnetkitty_ffi"
 FRAMEWORK="NetKittyCore"
 
 cd "$ROOT"
+# A deployment target change does not rebuild what is already there.
+cargo clean --release --quiet --target aarch64-apple-darwin 2>/dev/null || true
 rm -rf "$OUT"
 mkdir -p "$OUT/swift" "$OUT/headers" "$OUT/slices"
 
