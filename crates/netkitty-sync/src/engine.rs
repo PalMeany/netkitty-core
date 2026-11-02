@@ -46,6 +46,11 @@ pub struct SyncReport {
     pub refused: Vec<RefusedItem>,
     /// Items above `max_item_bytes`, left pending.
     pub oversized: Vec<Uuid>,
+    /// Items the server refused with `400 invalid_request` when sent alone, left pending.
+    /// The rest of their batch went through.
+    pub rejected: Vec<Uuid>,
+    /// The account quota stopped the push. What fit went through, and the rest is pending.
+    pub quota_exceeded: bool,
     /// The server answered `410 resync_required` and the vault was refetched from `0`.
     pub resynced: bool,
     /// Local items the server no longer had after a resync, queued for upload again.
@@ -60,6 +65,8 @@ impl SyncReport {
         self.conflicts_remote_won += other.conflicts_remote_won;
         self.refused.extend(other.refused);
         self.oversized.extend(other.oversized);
+        self.rejected.extend(other.rejected);
+        self.quota_exceeded |= other.quota_exceeded;
         self.resynced |= other.resynced;
         self.reuploaded += other.reuploaded;
     }
@@ -199,6 +206,10 @@ impl<S: SyncStore> SyncEngine<S> {
     }
 
     async fn sync_vault_locked(&self, vault_id: &Uuid) -> Result<SyncReport> {
+        if !self.api.limits_known() {
+            // Best effort: batches split on their own if the defaults turn out too high.
+            let _ = self.api.instance().await;
+        }
         let mut report = SyncReport::default();
         let key = self.store().vault_key(vault_id).map_err(store_error)?;
         self.pull(vault_id, &key, &mut report).await?;
@@ -208,6 +219,7 @@ impl<S: SyncStore> SyncEngine<S> {
 
     async fn pull(&self, vault_id: &Uuid, key: &VaultKey, report: &mut SyncReport) -> Result<()> {
         let mut since = self.store().cursor(vault_id).map_err(store_error)?;
+        let high_water = since.max(self.store().max_seq(vault_id).map_err(store_error)?);
         let mut seen = HashSet::new();
         loop {
             let page = match self.api.changes(vault_id, since, None).await {
@@ -223,6 +235,16 @@ impl<S: SyncStore> SyncEngine<S> {
                 }
                 Err(error) => return Err(error),
             };
+            // A `seq` past the end means the server lost history, as after a database
+            // restore. It answers with an empty page rather than an error, so without this
+            // check the device would silently stop receiving changes. The check covers this
+            // device's own pushes too, since the cursor only moves on a pull.
+            if !report.resynced && page.latest_seq < high_water {
+                report.resynced = true;
+                since = 0;
+                seen.clear();
+                continue;
+            }
             for remote in &page.items {
                 seen.insert(remote.id);
                 self.receive(vault_id, key, remote, report)?;
@@ -374,6 +396,17 @@ impl<S: SyncStore> SyncEngine<S> {
                     report.conflicts_local_won += 1;
                 }
             }
+            // During a resync the server is known to have lost history, so the older version
+            // is still refused, and this device's newer one goes back up on top of it.
+            Verdict::Replay if report.resynced => {
+                store
+                    .mark_for_upload(vault_id, &remote.id)
+                    .map_err(store_error)?;
+                store
+                    .rebase(vault_id, &remote.id, remote.rev, remote.seq)
+                    .map_err(store_error)?;
+                report.reuploaded += 1;
+            }
             Verdict::Replay => report.refused.push(RefusedItem {
                 vault_id: *vault_id,
                 item_id: remote.id,
@@ -396,10 +429,8 @@ impl<S: SyncStore> SyncEngine<S> {
             if skip.contains(&record.id) {
                 continue;
             }
-            // Limits are checked on the base64 size, which holds whichever way a server
-            // measures an item. See `max_item_bytes` in sync-protocol.md.
-            let encoded_len = (record.payload.len() as u64).div_ceil(3) * 4;
-            if limit > 0 && encoded_len > limit {
+            // One oversized item would fail its whole batch, so it stays behind here.
+            if limit > 0 && record.payload.len() as u64 > limit {
                 if !report.oversized.contains(&record.id) {
                     report.oversized.push(record.id);
                 }
@@ -424,9 +455,32 @@ impl<S: SyncStore> SyncEngine<S> {
             if items.is_empty() {
                 return Ok(());
             }
-            for chunk in items.chunks(batch_size) {
-                self.push_chunk(vault_id, key, chunk, &mut skip, report)
-                    .await?;
+            // The server rejects a whole batch for one bad item, before writing anything,
+            // so a rejected batch is split until the item responsible stands alone.
+            let mut work: Vec<&[BatchItem]> = items.chunks(batch_size).rev().collect();
+            while let Some(chunk) = work.pop() {
+                let pushed = self
+                    .push_chunk(vault_id, key, chunk, &mut skip, report)
+                    .await;
+                let Err(error) = pushed else {
+                    continue;
+                };
+                let quota = error.is_code(&ApiCode::QuotaExceeded);
+                if !quota && !error.is_code(&ApiCode::InvalidRequest) {
+                    return Err(error);
+                }
+                if chunk.len() > 1 {
+                    let (first, second) = chunk.split_at(chunk.len() / 2);
+                    work.push(second);
+                    work.push(first);
+                } else if quota {
+                    // Nothing else will fit either, so this is the end of this push.
+                    report.quota_exceeded = true;
+                    return Ok(());
+                } else {
+                    report.rejected.push(chunk[0].id);
+                    skip.insert(chunk[0].id);
+                }
             }
         }
         Err(SyncError::Protocol("push conflicts did not settle"))
@@ -483,8 +537,9 @@ impl<S: SyncStore> SyncEngine<S> {
         report: &mut SyncReport,
     ) -> Result<()> {
         let Some(current) = current else {
-            // The stored item is gone (a collected tombstone), so there is nothing to
-            // lose to. Send it again as a create.
+            // `current: null`: the server no longer holds the item, for example a collected
+            // tombstone. That is not a deletion, and there is nothing to lose to, so it goes
+            // up again as a create.
             self.store()
                 .rebase(vault_id, &sent.id, 0, 0)
                 .map_err(store_error)?;

@@ -134,6 +134,8 @@ fn report_to_js(report: &SyncReport) -> JsValue {
         "tamperedRefused": count(netkitty_sync::RefusalReason::Tampered),
         "refused": refused,
         "oversized": report.oversized.len(),
+        "rejected": report.rejected.len(),
+        "quotaExceeded": report.quota_exceeded,
         "resynced": report.resynced,
         "reuploaded": report.reuploaded,
     });

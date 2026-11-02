@@ -235,23 +235,6 @@ pub struct ApiDevice {
     pub current: bool,
 }
 
-/// `GET /v1/devices` is specified as a "list", so both a bare array and `{ "devices": [] }`
-/// are accepted. See `sync-protocol.md`.
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(crate) enum DevicesResponse {
-    Wrapped { devices: Vec<ApiDevice> },
-    Bare(Vec<ApiDevice>),
-}
-
-impl DevicesResponse {
-    pub fn into_devices(self) -> Vec<ApiDevice> {
-        match self {
-            Self::Wrapped { devices } | Self::Bare(devices) => devices,
-        }
-    }
-}
-
 #[derive(Clone, Deserialize)]
 pub struct VaultSummary {
     pub id: Uuid,

@@ -74,6 +74,10 @@ impl SyncStore for Store {
         Store::set_cursor(self, vault, cursor).map_err(err)
     }
 
+    fn max_seq(&self, vault: &Uuid) -> StoreResult<u64> {
+        Store::max_seq(self, vault).map_err(err)
+    }
+
     fn record(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<ItemRecord>> {
         Store::record(self, vault, item).map_err(err)
     }

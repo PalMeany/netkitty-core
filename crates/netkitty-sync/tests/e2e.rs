@@ -23,12 +23,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::oneshot;
+use netkitty_model::{Hlc, Host, Item, ItemData};
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::testing::FakeServer;
 use netkitty_sync::{
-    HttpTransport, LiveMode, LiveSync, LiveTransport, PasswordChange, SecurityMode, ServerUrl,
-    SyncEngine, SyncError, SyncListener, SyncReport, begin_recovery, change_password,
-    complete_recovery, delete_account,
+    ApiCode, BatchItem, BatchStatus, HttpTransport, LiveMode, LiveSync, LiveTransport,
+    PasswordChange, SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport,
+    begin_recovery, change_password, complete_recovery, delete_account,
 };
 use support::{Device, NEW_PASSWORD, PASSWORD, unique_email};
 
@@ -325,6 +326,113 @@ async fn scenario_live_events(target: &Target) {
     task.await.unwrap();
 }
 
+/// The exact server behaviour the engine depends on, checked directly.
+async fn scenario_server_contract(target: &Target) {
+    let email = unique_email();
+    let first = target.device("first");
+    let secrets = first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    first.sync().await;
+    let vault = first.vault();
+    let api = &first.api;
+    let limits = api.instance().await.unwrap().limits;
+
+    // `base_rev > 0` on an item the server does not hold.
+    let absent = Device::new_item_id();
+    let envelope = first.seal(&absent, &sample_item());
+    let batch = |id, base_rev, payload: Vec<u8>| BatchItem {
+        id,
+        base_rev,
+        deleted: false,
+        payload,
+    };
+    let response = api
+        .push_batch(&vault, &[batch(absent, 5, envelope.clone())])
+        .await
+        .unwrap();
+    assert_eq!(response.results[0].status, BatchStatus::Conflict);
+    assert!(response.results[0].current.is_none());
+
+    // Over the batch limit: rejected as a whole.
+    let many: Vec<BatchItem> = (0..=limits.max_batch_items)
+        .map(|_| batch(Device::new_item_id(), 0, vec![1; 64]))
+        .collect();
+    let error = api.push_batch(&vault, &many).await.unwrap_err();
+    assert!(matches!(&error, SyncError::Api(api) if api.code == ApiCode::InvalidRequest));
+
+    // An oversized item rejects its whole batch, before any write. Size is in decoded bytes.
+    let bad = batch(
+        Device::new_item_id(),
+        0,
+        vec![1; limits.max_item_bytes as usize + 1],
+    );
+    let good_id = Device::new_item_id();
+    let good = batch(good_id, 0, first.seal(&good_id, &sample_item()));
+    let error = api
+        .push_batch(&vault, &[good.clone(), bad])
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, SyncError::Api(api) if api.code == ApiCode::QuotaExceeded));
+    let at_limit_id = Device::new_item_id();
+    let at_limit = batch(at_limit_id, 0, vec![1; limits.max_item_bytes as usize]);
+    let response = api.push_batch(&vault, &[good, at_limit]).await.unwrap();
+    assert!(
+        response
+            .results
+            .iter()
+            .all(|result| result.status == BatchStatus::Ok)
+    );
+
+    // Past the end: an empty page echoing `since`, which is how a restore looks.
+    let page = api.changes(&vault, 1_000_000, None).await.unwrap();
+    assert!(page.items.is_empty());
+    assert_eq!(page.next_since, 1_000_000);
+    assert!(page.latest_seq < 1_000_000);
+
+    // A superseded recovery token, with no attempt to refresh.
+    let superseded = begin_recovery(&first.api, &email, &secrets.recovery_code)
+        .await
+        .unwrap();
+    let current = begin_recovery(&first.api, &email, &secrets.recovery_code)
+        .await
+        .unwrap();
+    let device = first.device.clone();
+    let error = complete_recovery(
+        &first.api,
+        superseded,
+        NEW_PASSWORD,
+        SecurityMode::Password,
+        &device,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(&error, SyncError::Api(api) if api.code == ApiCode::InvalidCredentials));
+    complete_recovery(
+        &first.api,
+        current,
+        NEW_PASSWORD,
+        SecurityMode::Password,
+        &device,
+    )
+    .await
+    .unwrap();
+
+    // Refresh tokens rotate, and the session survives the rotation.
+    api.refresh().await.unwrap();
+    api.refresh().await.unwrap();
+    assert_eq!(api.devices().await.unwrap().len(), 1);
+}
+
+fn sample_item() -> Item {
+    Item::new(
+        &ItemData::Host(Host::new("contract", "192.0.2.1")),
+        Hlc::new(1, 0, "contract-test"),
+    )
+    .unwrap()
+}
+
 async fn run_all(target: &Target) {
     scenario_two_devices(target, SecurityMode::Password).await;
     scenario_two_devices(target, SecurityMode::PasswordAndSecretKey).await;
@@ -333,6 +441,7 @@ async fn run_all(target: &Target) {
     scenario_recovery(target, SecurityMode::Password).await;
     scenario_recovery(target, SecurityMode::PasswordAndSecretKey).await;
     scenario_live_events(target).await;
+    scenario_server_contract(target).await;
 }
 
 #[tokio::test]

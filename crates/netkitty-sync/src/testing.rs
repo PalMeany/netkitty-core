@@ -45,7 +45,7 @@ impl FakeItem {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct FakeVault {
     account_id: String,
     wrapped_vault_key: String,
@@ -110,7 +110,18 @@ struct State {
     fail_next: Vec<(u16, Value, Option<u64>)>,
     log: Vec<LoggedRequest>,
     socket_refused: bool,
-    socket_auth_refused: bool,
+    socket_close_code: Option<u16>,
+    poisoned: Vec<String>,
+    lose_next_response: bool,
+}
+
+/// A vault captured by [`FakeServer::backup_vault`].
+pub struct FakeVaultBackup(FakeVault);
+
+impl core::fmt::Debug for FakeVaultBackup {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FakeVaultBackup").finish_non_exhaustive()
+    }
 }
 
 /// See the module documentation. Clones share one server.
@@ -311,7 +322,7 @@ impl State {
                         })
                     })
                     .collect();
-                Ok(ok(200, json!({ "devices": devices })))
+                Ok(ok(200, Value::Array(devices)))
             }
             (Method::Delete, ["v1", "devices", device_id]) => {
                 let index = self.session_for(bearer)?;
@@ -361,7 +372,7 @@ impl State {
                         ..FakeVault::default()
                     },
                 );
-                Ok(ok(201, json!({})))
+                Ok(ok(201, Value::Null))
             }
             (Method::Get, ["v1", "vaults", vault_id, "changes"]) => {
                 let index = self.session_for(bearer)?;
@@ -383,8 +394,9 @@ impl State {
                 let account_id = self.sessions[index].account_id.clone();
                 let vault_id = vault_id.to_string();
                 let limits = self.instance["limits"].clone();
+                let poisoned = self.poisoned.clone();
                 let vault = self.vault_of(&account_id, &vault_id)?;
-                let reply = batch(vault, body, &limits)?;
+                let reply = batch(vault, body, &limits, &poisoned)?;
                 let latest = vault.seq;
                 if reply.1["results"]
                     .as_array()
@@ -561,6 +573,8 @@ impl State {
             "wrapped_account_key": account.recovery_wrapped_account_key,
         });
         let account_id = account.id.clone();
+        // At most one recovery is in progress per account.
+        self.recoveries.retain(|r| r.account_id != account_id);
         self.recoveries.push(RecoveryRequest { account_id, token });
         Ok(ok(200, response))
     }
@@ -614,23 +628,50 @@ fn changes(vault: &FakeVault, since: u64, limit: usize) -> Reply {
     )
 }
 
-fn batch(vault: &mut FakeVault, body: &Value, limits: &Value) -> Result<Reply, Reply> {
+fn decoded_len(payload: &str) -> Result<u64, Reply> {
+    b64::decode(payload)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|_| fail(400, "invalid_request"))
+}
+
+fn batch(
+    vault: &mut FakeVault,
+    body: &Value,
+    limits: &Value,
+    poisoned: &[String],
+) -> Result<Reply, Reply> {
     let items = body["items"]
         .as_array()
         .ok_or_else(|| fail(400, "invalid_request"))?;
     if items.len() as u64 > limits["max_batch_items"].as_u64().unwrap_or(200) {
         return Err(fail(400, "invalid_request"));
     }
+    // Validation covers the whole batch before anything is written.
+    let mut incoming = 0;
+    for entry in items {
+        let id = field(entry, "id")?;
+        if !is_lower_uuid(id) || poisoned.iter().any(|bad| bad == id) {
+            return Err(fail(400, "invalid_request"));
+        }
+        let size = decoded_len(field(entry, "payload")?)?;
+        if size > limits["max_item_bytes"].as_u64().unwrap_or(65536) {
+            return Err(fail(413, "quota_exceeded"));
+        }
+        incoming += size;
+    }
+    let quota = limits["max_account_bytes"].as_u64().unwrap_or(0);
+    let stored = vault
+        .items
+        .values()
+        .map(|item| decoded_len(&item.payload).unwrap_or(0))
+        .sum::<u64>();
+    if quota > 0 && stored + incoming > quota {
+        return Err(fail(413, "quota_exceeded"));
+    }
     let mut results = Vec::with_capacity(items.len());
     for entry in items {
         let id = field(entry, "id")?.to_owned();
         let payload = field(entry, "payload")?;
-        if !is_lower_uuid(&id) {
-            return Err(fail(400, "invalid_request"));
-        }
-        if payload.len() as u64 > limits["max_item_bytes"].as_u64().unwrap_or(65536) {
-            return Err(fail(413, "quota_exceeded"));
-        }
         let base_rev = entry["base_rev"]
             .as_u64()
             .ok_or_else(|| fail(400, "invalid_request"))?;
@@ -688,7 +729,9 @@ impl FakeServer {
                 fail_next: Vec::new(),
                 log: Vec::new(),
                 socket_refused: false,
-                socket_auth_refused: false,
+                socket_close_code: None,
+                poisoned: Vec::new(),
+                lose_next_response: false,
             })),
         }
     }
@@ -831,9 +874,38 @@ impl FakeServer {
             .horizon = horizon;
     }
 
-    /// Makes every events socket close with `4401`, whatever token it presents.
-    pub fn refuse_socket_auth(&self, refused: bool) {
-        self.state().socket_auth_refused = refused;
+    /// Makes new events sockets close with this code once they authenticate, like `4401`
+    /// or the `1013` of an account over its socket limit.
+    pub fn close_new_sockets_with(&self, code: Option<u16>) {
+        self.state().socket_close_code = code;
+    }
+
+    /// Makes the server reject any batch containing this item, as for a malformed item.
+    pub fn poison_item(&self, item: &Uuid, poisoned: bool) {
+        let id = item.to_string();
+        let mut state = self.state();
+        state.poisoned.retain(|bad| *bad != id);
+        if poisoned {
+            state.poisoned.push(id);
+        }
+    }
+
+    /// Processes the next request, then fails it at the transport, as if the response
+    /// was lost on the way back.
+    pub fn lose_next_response(&self) {
+        self.state().lose_next_response = true;
+    }
+
+    /// Captures a vault as a database backup would.
+    pub fn backup_vault(&self, vault: &Uuid) -> FakeVaultBackup {
+        let state = self.state();
+        FakeVaultBackup(state.vaults.get(&vault.to_string()).expect("vault").clone())
+    }
+
+    /// Puts a vault back as a database restore would: history after the backup is gone.
+    pub fn restore_vault(&self, vault: &Uuid, backup: &FakeVaultBackup) {
+        let mut state = self.state();
+        state.vaults.insert(vault.to_string(), backup.0.clone());
     }
 
     pub fn refuse_sockets(&self, refused: bool) {
@@ -852,9 +924,6 @@ impl FakeServer {
     /// Authenticates an events socket, returning the stream of messages after `ready`.
     pub fn subscribe(&self, access_token: &str) -> Option<mpsc::UnboundedReceiver<String>> {
         let mut state = self.state();
-        if state.socket_auth_refused {
-            return None;
-        }
         let index = state.session_for(Some(access_token)).ok()?;
         let account_id = state.sessions[index].account_id.clone();
         let (sender, receiver) = mpsc::unbounded();
@@ -881,6 +950,9 @@ impl HttpTransport for FakeServer {
         let body = request.body.as_deref().map_or(&[][..], Vec::as_slice);
         let bearer = request.bearer.as_ref().map(|token| token.as_str());
         let (status, bytes, retry_after) = self.handle(request.method, &request.url, bearer, body);
+        if core::mem::take(&mut self.state().lose_next_response) {
+            return Err(TransportError("connection lost".to_owned()));
+        }
         Ok(HttpResponse {
             status,
             retry_after,
@@ -962,6 +1034,11 @@ impl EventConnection for FakeConnection {
         let message: Value =
             serde_json::from_str(&text).map_err(|_| TransportError("not json".to_owned()))?;
         let token = message["access_token"].as_str().unwrap_or_default();
+        let close_code = self.server.state().socket_close_code;
+        if let Some(code) = close_code {
+            self.socket = Socket::Closed(Some(code));
+            return Ok(());
+        }
         self.socket = match (message["type"].as_str(), self.server.subscribe(token)) {
             (Some("auth"), Some(receiver)) => {
                 self.queued.push(json!({ "type": "ready" }).to_string());

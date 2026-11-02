@@ -456,6 +456,11 @@ impl SyncStore for MemoryStore {
         Ok(())
     }
 
+    fn max_seq(&self, vault: &Uuid) -> StoreResult<u64> {
+        let records = self.vault(vault)?.records.values();
+        Ok(records.map(|record| record.seq).max().unwrap_or(0))
+    }
+
     fn record(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<ItemRecord>> {
         Ok(self.vault(vault)?.records.get(item).cloned())
     }

@@ -39,6 +39,8 @@ pub trait SyncStore: MaybeSend {
 
     fn cursor(&self, vault: &Uuid) -> StoreResult<u64>;
     fn set_cursor(&mut self, vault: &Uuid, cursor: u64) -> StoreResult<()>;
+    /// The highest `seq` of any stored item, which includes this device's own pushes.
+    fn max_seq(&self, vault: &Uuid) -> StoreResult<u64>;
 
     fn record(&self, vault: &Uuid, item: &Uuid) -> StoreResult<Option<ItemRecord>>;
     fn item_ids(&self, vault: &Uuid) -> StoreResult<Vec<Uuid>>;

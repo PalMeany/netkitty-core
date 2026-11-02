@@ -450,6 +450,16 @@ impl Store {
         Ok(())
     }
 
+    /// The highest `seq` of any stored item, which includes this device's own pushes.
+    pub fn max_seq(&self, vault_id: &Uuid) -> Result<u64> {
+        let seq: Option<i64> = self.conn.query_row(
+            "SELECT MAX(seq) FROM items WHERE vault_id = ?1",
+            [vault_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(seq.unwrap_or(0) as u64)
+    }
+
     fn load_records(&self, vault_id: &Uuid) -> Result<Vec<ItemRecord>> {
         let mut statement = self.conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM items WHERE vault_id = ?1 ORDER BY id"

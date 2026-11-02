@@ -168,7 +168,12 @@ pub struct SyncSummary {
     pub replays_refused: u64,
     /// Envelopes that did not open. Non-zero means tampering or corruption on the server.
     pub tampered_refused: u64,
+    /// Items above the server's size limit, left pending.
     pub oversized: u64,
+    /// Items the server refused, left pending. The rest of their batch went through.
+    pub rejected: u64,
+    /// The account is full. What fit went through, and the rest is pending.
+    pub quota_exceeded: bool,
     pub resynced: bool,
     pub reuploaded: u64,
 }
@@ -190,6 +195,8 @@ impl From<&SyncReport> for SyncSummary {
             replays_refused: count(netkitty_sync::RefusalReason::Replay),
             tampered_refused: count(netkitty_sync::RefusalReason::Tampered),
             oversized: report.oversized.len() as u64,
+            rejected: report.rejected.len() as u64,
+            quota_exceeded: report.quota_exceeded,
             resynced: report.resynced,
             reuploaded: report.reuploaded as u64,
         }

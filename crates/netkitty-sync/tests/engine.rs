@@ -138,6 +138,91 @@ async fn an_oversized_item_stays_pending_and_blocks_nothing_else() {
 }
 
 #[tokio::test]
+async fn one_rejected_item_does_not_block_the_rest_of_its_batch() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let ids: Vec<Uuid> = (0..6)
+        .map(|i| first.add_host(&format!("host {i}")))
+        .collect();
+    fake.poison_item(&ids[3], true);
+
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 5);
+    assert_eq!(report.rejected, vec![ids[3]]);
+    assert!(
+        first
+            .store()
+            .record(&vault, &ids[3])
+            .unwrap()
+            .unwrap()
+            .dirty
+    );
+    assert!(fake.item(&vault, &ids[3]).is_none());
+    assert!(fake.item(&vault, &ids[5]).is_some());
+
+    fake.poison_item(&ids[3], false);
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 1);
+    assert!(report.rejected.is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_batch_limit_is_survived_by_splitting() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    // The server lowered its limit after this client read it.
+    fake.configure(|instance| instance["limits"]["max_batch_items"] = json!(2));
+    for index in 0..5 {
+        first.add_host(&format!("host {index}"));
+    }
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 5);
+    assert!(report.rejected.is_empty());
+}
+
+#[tokio::test]
+async fn the_account_quota_stops_the_push_without_failing_the_sync() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let envelope_size = 1 + 24 + 256 + 16;
+    fake.configure(|instance| {
+        instance["limits"]["max_account_bytes"] = json!(envelope_size * 3);
+    });
+    for index in 0..5 {
+        first.add_host(&format!("host {index}"));
+    }
+    let report = first.sync().await;
+    assert!(report.quota_exceeded);
+    assert_eq!(report.pushed, 3, "everything that fit went through");
+    assert_eq!(first.store().pending(&vault).unwrap().len(), 2);
+    assert_eq!(fake.item_count(&vault), 3);
+}
+
+#[tokio::test]
+async fn limits_are_read_before_the_first_push() {
+    let (fake, url) = server();
+    fake.configure(|instance| instance["limits"]["max_batch_items"] = json!(2));
+    let device = device("first", &fake, &url);
+    device.start_local();
+    for index in 0..5 {
+        device.add_host(&format!("host {index}"));
+    }
+    device
+        .register(&unique_email(), PASSWORD, SecurityMode::Password)
+        .await;
+    fake.clear_requests();
+    device.sync().await;
+    let batches: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/items/batch"))
+        .collect();
+    assert_eq!(batches.len(), 3, "no batch was over the limit");
+}
+
+#[tokio::test]
 async fn conflict_newer_remote_wins_and_local_goes_to_conflicts() {
     let (fake, url) = server();
     let (first, second) = pair(&fake, &url).await;
@@ -235,6 +320,25 @@ async fn conflict_reported_by_push_is_resolved_both_ways() {
     assert_eq!(first.label(&remote_wins).unwrap(), "newer");
     second.sync().await;
     assert_eq!(second.label(&local_wins).unwrap(), "newer");
+}
+
+/// `base_rev > 0` for an item the server no longer holds gives `current: null`.
+#[tokio::test]
+async fn a_conflict_with_no_stored_item_is_pushed_again_as_a_create() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("collected on the server");
+    first.sync().await;
+    fake.remove_item(&vault, &id);
+
+    first.set_label(&id, "edited here");
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 1);
+    assert!(!first.is_deleted(&id), "absence is not a deletion");
+    assert_eq!(first.label(&id).unwrap(), "edited here");
+    let stored = fake.item(&vault, &id).unwrap();
+    assert_eq!(stored.rev, 1);
 }
 
 #[tokio::test]
@@ -457,6 +561,61 @@ async fn resync_does_not_reupload_a_settled_deletion() {
     assert_eq!(report.pushed, 0);
     assert!(second.is_deleted(&id));
     assert!(fake.item(&vault, &id).is_none());
+}
+
+/// A database restore leaves the cursor past the end, and the server answers with an empty
+/// page, not an error, so the client has to notice by itself.
+#[tokio::test]
+async fn a_server_restored_from_backup_is_detected_and_healed() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let edited = first.add_host("before the backup");
+    let deleted = first.add_host("deleted after the backup");
+    first.sync().await;
+    second.sync().await;
+    let backup = fake.backup_vault(&vault);
+
+    first.set_label(&edited, "after the backup");
+    first.delete(&deleted);
+    let added = first.add_host("added after the backup");
+    first.sync().await;
+    second.sync().await;
+
+    fake.restore_vault(&vault, &backup);
+    let report = first.sync().await;
+    assert!(report.resynced, "the rewound latest_seq was noticed");
+    assert!(
+        report.refused.is_empty(),
+        "a restore is not an attack report"
+    );
+    assert_eq!(report.reuploaded, 3);
+    assert_eq!(report.pushed, 3);
+
+    // Nothing rolled back here, and the server has this device's versions again.
+    assert_eq!(first.label(&edited).unwrap(), "after the backup");
+    assert!(first.is_deleted(&deleted));
+    assert_eq!(first.label(&added).unwrap(), "added after the backup");
+    assert_eq!(fake.item_count(&vault), 3);
+    assert!(fake.item(&vault, &deleted).unwrap().deleted);
+
+    // Another device keeps working, and an edit from it reaches the first.
+    second.sync().await;
+    second.set_label(&edited, "after the restore");
+    second.sync().await;
+    first.sync().await;
+    assert_eq!(first.label(&edited).unwrap(), "after the restore");
+}
+
+#[tokio::test]
+async fn a_cursor_at_the_end_is_not_mistaken_for_a_restore() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    first.add_host("a");
+    first.sync().await;
+    first.sync().await;
+    let report = first.sync().await;
+    assert!(!report.resynced);
 }
 
 #[tokio::test]
@@ -828,6 +987,75 @@ async fn revoked_session_reports_expiry_and_clears_tokens() {
     assert!(matches!(error, SyncError::SessionExpired));
     assert!(!first.api.has_session());
     assert_eq!(sink.0.lock().unwrap().as_slice(), &[None]);
+}
+
+/// Refresh tokens have no grace window: a lost response looks like reuse on the retry.
+#[tokio::test]
+async fn a_lost_refresh_response_means_signing_in_again_and_loses_nothing() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("kept");
+    first.sync().await;
+    let unsynced = first.add_host("not pushed yet");
+    let email = first.store().email().unwrap().unwrap();
+
+    // The server rotates the token, but the response never arrives.
+    fake.expire_access_tokens();
+    fake.lose_next_response();
+    let lost = first.api.refresh().await;
+    assert!(matches!(lost, Err(SyncError::Transport(_))));
+    assert!(
+        first.api.has_session(),
+        "a network failure keeps the session"
+    );
+
+    let error = first.engine.sync_all().await.unwrap_err();
+    assert!(matches!(error, SyncError::SessionExpired), "{error}");
+    assert!(!first.api.has_session());
+    assert_eq!(first.label(&id).unwrap(), "kept");
+    assert_eq!(first.label(&unsynced).unwrap(), "not pushed yet");
+    assert_eq!(first.store().pending(&vault).unwrap().len(), 1);
+
+    // Signing in again resumes with everything intact.
+    first.login(&email, PASSWORD, None).await.unwrap();
+    assert_eq!(first.sync().await.pushed, 1);
+}
+
+#[tokio::test]
+async fn a_superseded_recovery_token_is_not_treated_as_an_expired_session() {
+    let (fake, url) = server();
+    let email = unique_email();
+    let first = device("first", &fake, &url);
+    let secrets = first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    let replacement = device("replacement", &fake, &url);
+    let superseded =
+        netkitty_sync::begin_recovery(&replacement.api, &email, &secrets.recovery_code)
+            .await
+            .unwrap();
+    netkitty_sync::begin_recovery(&replacement.api, &email, &secrets.recovery_code)
+        .await
+        .unwrap();
+    fake.clear_requests();
+    let error = netkitty_sync::complete_recovery(
+        &replacement.api,
+        superseded,
+        NEW_PASSWORD,
+        SecurityMode::Password,
+        &replacement.device,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(&error, SyncError::Api(api) if api.code == ApiCode::InvalidCredentials));
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/auth/refresh"))
+    );
 }
 
 #[tokio::test]
@@ -1354,7 +1582,7 @@ async fn live_refreshes_after_close_code_4401() {
 async fn live_waits_instead_of_spinning_when_a_fresh_token_is_refused() {
     let (fake, url) = server();
     let (_first, second) = pair(&fake, &url).await;
-    fake.refuse_socket_auth(true);
+    fake.close_new_sockets_with(Some(4401));
     fake.clear_requests();
     let live = start_live(second, &fake);
     wait_until(|| !live.transport.sleeps().is_empty()).await;
@@ -1373,7 +1601,39 @@ async fn live_waits_instead_of_spinning_when_a_fresh_token_is_refused() {
         .count();
     assert!(refreshes <= 2, "{refreshes} refreshes");
 
-    fake.refuse_socket_auth(false);
+    fake.close_new_sockets_with(None);
+    live.transport.release_sleep();
+    wait_until(|| {
+        live.listener
+            .modes
+            .lock()
+            .unwrap()
+            .ends_with(&[LiveMode::Connected])
+    })
+    .await;
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn too_many_sockets_backs_off_instead_of_reconnecting() {
+    let (fake, url) = server();
+    let (_first, second) = pair(&fake, &url).await;
+    fake.close_new_sockets_with(Some(1013));
+    fake.clear_requests();
+    let live = start_live(second, &fake);
+    wait_until(|| !live.transport.sleeps().is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(live.transport.sleeps(), vec![POLL_INTERVAL_MS], "one wait");
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/auth/refresh")),
+        "1013 says nothing about the token"
+    );
+
+    fake.close_new_sockets_with(None);
     live.transport.release_sleep();
     wait_until(|| {
         live.listener

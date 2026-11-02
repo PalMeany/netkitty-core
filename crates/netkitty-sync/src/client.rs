@@ -11,8 +11,8 @@ use crate::error::{ApiCode, ApiError};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, MaybeSendSync, Method};
 use crate::wire::{
     AccountInfo, ApiDevice, BatchItem, BatchRequest, BatchResponse, ChangePasswordRequest,
-    ChangesResponse, CreateVaultRequest, DeleteAccountRequest, DeviceInfo, DevicesResponse,
-    InstanceInfo, InstanceLimits, LoginRequest, LoginResponse, PreloginRequest, PreloginResponse,
+    ChangesResponse, CreateVaultRequest, DeleteAccountRequest, DeviceInfo, InstanceInfo,
+    InstanceLimits, LoginRequest, LoginResponse, PreloginRequest, PreloginResponse,
     RecoverCompleteRequest, RecoverRequest, RecoverResponse, RefreshRequest, RegisterResponse,
     Registration, Tokens, TokensResponse, VaultSummary, VaultsResponse, VerifyEmailRequest,
 };
@@ -32,7 +32,8 @@ pub struct ApiClient {
     /// Refresh tokens rotate and reuse revokes the session, so only one refresh may run.
     refresh_gate: AsyncMutex<()>,
     token_sink: Mutex<Option<Arc<dyn TokenSink>>>,
-    limits: Mutex<InstanceLimits>,
+    /// `None` until `GET /v1/instance` has been read.
+    limits: Mutex<Option<InstanceLimits>>,
 }
 
 impl fmt::Debug for ApiClient {
@@ -99,7 +100,7 @@ impl ApiClient {
             tokens: Mutex::new(None),
             refresh_gate: AsyncMutex::new(()),
             token_sink: Mutex::new(None),
-            limits: Mutex::new(InstanceLimits::default()),
+            limits: Mutex::new(None),
         }
     }
 
@@ -146,8 +147,13 @@ impl ApiClient {
         *locked(&self.tokens) = tokens;
     }
 
+    /// The server's limits, or the documented defaults until they have been read.
     pub fn limits(&self) -> InstanceLimits {
-        locked(&self.limits).clone()
+        locked(&self.limits).clone().unwrap_or_default()
+    }
+
+    pub(crate) fn limits_known(&self) -> bool {
+        locked(&self.limits).is_some()
     }
 
     fn request(&self, method: Method, path: &str) -> HttpRequest {
@@ -272,7 +278,7 @@ impl ApiClient {
                 info.api_version
             )));
         }
-        *locked(&self.limits) = info.limits.clone();
+        *locked(&self.limits) = Some(info.limits.clone());
         Ok(info)
     }
 
@@ -386,8 +392,7 @@ impl ApiClient {
 
     /// `GET /v1/devices`.
     pub async fn devices(&self) -> Result<Vec<ApiDevice>> {
-        let response = self.authed(Method::Get, "/v1/devices", None).await?;
-        Ok(parse_json::<DevicesResponse>(&response)?.into_devices())
+        parse_json(&self.authed(Method::Get, "/v1/devices", None).await?)
     }
 
     /// `DELETE /v1/devices/{id}`.

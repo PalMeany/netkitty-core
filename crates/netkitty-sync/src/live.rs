@@ -32,7 +32,10 @@ pub trait SyncListener: MaybeSendSync {
 
 enum SocketEnd {
     Stopped,
+    /// Close code `4401`: the token is bad, the auth timed out, or the session was revoked.
     Unauthorized,
+    /// Any other end, which includes `1013` for too many sockets on the account. All of
+    /// them wait out a poll interval before reconnecting, so none can become a tight loop.
     Down,
 }
 
