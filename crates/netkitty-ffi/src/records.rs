@@ -189,6 +189,10 @@ pub struct SyncSummary {
     pub reuploaded: u64,
     /// This was a vault's periodic pull from the beginning.
     pub reconciled: bool,
+    /// The server asked this client to slow down. Not a failure: what finished is stored,
+    /// and the rest goes with a later sync, no sooner than `retry_after_secs` if set.
+    pub rate_limited: bool,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl From<&SyncReport> for SyncSummary {
@@ -213,6 +217,8 @@ impl From<&SyncReport> for SyncSummary {
             resynced: report.resynced,
             reuploaded: report.reuploaded as u64,
             reconciled: report.reconciled,
+            rate_limited: report.rate_limited,
+            retry_after_secs: report.retry_after_secs,
         }
     }
 }

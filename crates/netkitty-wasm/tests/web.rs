@@ -922,3 +922,21 @@ async fn a_changed_kdf_is_refused_until_the_user_accepts_it() {
     .unwrap();
     assert!(web.is_unlocked());
 }
+
+#[wasm_bindgen_test]
+async fn a_rate_limited_sync_reports_it_without_failing() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "limits@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    fake.fail_next(429, "rate_limited", Some(9));
+    let report = json_of(&web.sync().await.unwrap());
+    assert_eq!(report["rateLimited"], true);
+    assert_eq!(report["retryAfter"], 9);
+}

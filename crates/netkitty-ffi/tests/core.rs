@@ -1002,6 +1002,17 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
     ));
 }
 
+#[tokio::test]
+async fn a_rate_limited_sync_is_a_result_and_not_an_error() {
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    fake.fail_next(429, "rate_limited", Some(9));
+    let summary = app.core.sync_now().await.unwrap();
+    assert!(summary.rate_limited);
+    assert_eq!(summary.retry_after_secs, Some(9));
+    assert!(!app.core.sync_now().await.unwrap().rate_limited);
+}
+
 async fn login(app: &App, email: &str, password: &str) -> Result<(), CoreError> {
     app.core
         .login(email.to_owned(), password.to_owned(), None)

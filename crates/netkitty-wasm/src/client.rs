@@ -153,6 +153,8 @@ fn report_to_js(report: &SyncReport) -> JsValue {
         "resynced": report.resynced,
         "reuploaded": report.reuploaded,
         "reconciled": report.reconciled,
+        "rateLimited": report.rate_limited,
+        "retryAfter": report.retry_after_secs,
     });
     to_js(&value).unwrap_or(JsValue::NULL)
 }

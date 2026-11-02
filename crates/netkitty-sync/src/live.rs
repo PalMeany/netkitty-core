@@ -14,6 +14,8 @@ use crate::{Result, SyncEngine, SyncError, SyncReport};
 pub const POLL_INTERVAL_MS: u64 = 60_000;
 
 const CLOSE_UNAUTHORIZED: u16 = 4401;
+/// A `Retry-After` beyond this is treated as this, so that a server cannot park a client.
+const MAX_RATE_LIMIT_WAIT_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveMode {
@@ -28,6 +30,18 @@ pub trait SyncListener: MaybeSendSync {
     fn synced(&self, report: &SyncReport);
     fn sync_failed(&self, error: &SyncError);
     fn mode_changed(&self, mode: LiveMode);
+}
+
+type Stop = futures::future::Fuse<oneshot::Receiver<()>>;
+
+/// How long to hold off after a sync the server rate limited, if it was. Everything the
+/// sync finished is stored, so this is only a pause.
+fn rate_limit_wait(result: &Result<SyncReport>) -> Option<u64> {
+    let report = result.as_ref().ok().filter(|report| report.rate_limited)?;
+    let wait = report
+        .retry_after_secs
+        .map_or(POLL_INTERVAL_MS, |seconds| seconds.saturating_mul(1000));
+    Some(wait.min(MAX_RATE_LIMIT_WAIT_MS))
 }
 
 enum SocketEnd {
@@ -73,7 +87,7 @@ impl<S: SyncStore> LiveSync<S> {
         // A fresh token that is refused again must wait, or this would spin on the server.
         let mut refused_after_refresh = false;
         loop {
-            if self.sync_once().await {
+            if self.sync_once(&mut stop).await {
                 return;
             }
             match self
@@ -115,9 +129,20 @@ impl<S: SyncStore> LiveSync<S> {
     }
 
     /// Returns true when the loop should end.
-    async fn sync_once(&self) -> bool {
-        let result = self.engine.sync_all().await;
-        self.report(result)
+    async fn sync_once(&self, stop: &mut Stop) -> bool {
+        loop {
+            let result = self.engine.sync_all().await;
+            let wait = rate_limit_wait(&result);
+            if self.report(result) {
+                return true;
+            }
+            let Some(wait) = wait else {
+                return false;
+            };
+            if self.wait(wait, stop).await {
+                return true;
+            }
+        }
     }
 
     fn report(&self, result: Result<SyncReport>) -> bool {
@@ -133,12 +158,13 @@ impl<S: SyncStore> LiveSync<S> {
         }
     }
 
+    async fn wait_poll_interval(&self, stop: &mut Stop) -> bool {
+        self.wait(POLL_INTERVAL_MS, stop).await
+    }
+
     /// Returns true when stopped during the wait.
-    async fn wait_poll_interval(
-        &self,
-        stop: &mut futures::future::Fuse<oneshot::Receiver<()>>,
-    ) -> bool {
-        let mut sleep = std::pin::pin!(self.transport.sleep_ms(POLL_INTERVAL_MS).fuse());
+    async fn wait(&self, milliseconds: u64, stop: &mut Stop) -> bool {
+        let mut sleep = std::pin::pin!(self.transport.sleep_ms(milliseconds).fuse());
         futures::select! {
             _ = sleep => false,
             _ = &mut *stop => true,
@@ -147,7 +173,7 @@ impl<S: SyncStore> LiveSync<S> {
 
     async fn socket_session(
         &self,
-        stop: &mut futures::future::Fuse<oneshot::Receiver<()>>,
+        stop: &mut Stop,
         mode: &mut Option<LiveMode>,
         refused_after_refresh: &mut bool,
     ) -> SocketEnd {
@@ -190,12 +216,12 @@ impl<S: SyncStore> LiveSync<S> {
                         self.announce(mode, LiveMode::Connected);
                         // Anything that changed between the last sync and now would
                         // otherwise wait for the next event.
-                        if self.sync_once().await {
+                        if self.sync_once(stop).await {
                             return SocketEnd::Stopped;
                         }
                     }
                     Ok(ServerEvent::VaultChanged { vault_id, .. }) => {
-                        if self.sync_changed(&vault_id).await {
+                        if self.sync_changed(&vault_id, stop).await {
                             return SocketEnd::Stopped;
                         }
                     }
@@ -206,15 +232,24 @@ impl<S: SyncStore> LiveSync<S> {
         }
     }
 
-    async fn sync_changed(&self, vault_id: &Uuid) -> bool {
+    async fn sync_changed(&self, vault_id: &Uuid, stop: &mut Stop) -> bool {
         let result = self.engine.sync_vault(vault_id).await;
+        let wait = rate_limit_wait(&result);
         // An event for a vault this device has not added yet needs the full sync.
         match result {
-            Err(SyncError::Store(_)) => self.sync_once().await,
+            Err(SyncError::Store(_)) => self.sync_once(stop).await,
             Err(error) if matches!(&error, SyncError::Api(api) if api.code == ApiCode::NotFound) => {
-                self.sync_once().await
+                self.sync_once(stop).await
             }
-            other => self.report(other),
+            other => {
+                if self.report(other) {
+                    return true;
+                }
+                let Some(wait) = wait else {
+                    return false;
+                };
+                self.wait(wait, stop).await || self.sync_once(stop).await
+            }
         }
     }
 }

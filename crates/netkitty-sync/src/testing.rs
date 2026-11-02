@@ -108,6 +108,8 @@ struct State {
     prelogin_override: Option<Value>,
     page_size: usize,
     fail_next: Vec<(u16, Value, Option<u64>)>,
+    /// Like `fail_next`, for the next request whose path ends this way.
+    fail_at: Option<(String, Reply)>,
     log: Vec<LoggedRequest>,
     socket_refused: bool,
     socket_close_code: Option<u16>,
@@ -729,6 +731,7 @@ impl FakeServer {
                 prelogin_override: None,
                 page_size: 500,
                 fail_next: Vec::new(),
+                fail_at: None,
                 log: Vec::new(),
                 socket_refused: false,
                 socket_close_code: None,
@@ -766,7 +769,14 @@ impl FakeServer {
             path,
             body: String::from_utf8_lossy(body).into_owned(),
         });
-        let reply = if state.fail_next.is_empty() {
+        let matches_fail_at = state
+            .fail_at
+            .as_ref()
+            .is_some_and(|(suffix, _)| parsed.path().ends_with(suffix.as_str()));
+        let reply = if matches_fail_at {
+            let (_, reply) = state.fail_at.take().expect("just checked");
+            reply
+        } else if state.fail_next.is_empty() {
             let json = serde_json::from_slice(body).unwrap_or(Value::Null);
             state.route(method, &parsed, bearer, &json)
         } else {
@@ -802,6 +812,12 @@ impl FakeServer {
     pub fn fail_next(&self, status: u16, code: &str, retry_after: Option<u64>) {
         let (status, body, _) = fail(status, code);
         self.state().fail_next.push((status, body, retry_after));
+    }
+
+    /// Fails the next request whose path ends with `suffix`, whatever comes before it.
+    pub fn fail_next_at(&self, suffix: &str, status: u16, code: &str, retry_after: Option<u64>) {
+        let (status, body, _) = fail(status, code);
+        self.state().fail_at = Some((suffix.to_owned(), (status, body, retry_after)));
     }
 
     pub fn expire_access_tokens(&self) {

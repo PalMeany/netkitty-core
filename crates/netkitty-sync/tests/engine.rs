@@ -2372,3 +2372,73 @@ async fn the_daily_pull_sends_back_what_the_server_lost_and_deletes_nothing() {
     assert_eq!(second.label(&id).unwrap(), "kept by devices");
     assert!(fake.item(&vault, &id).is_some(), "it went back up");
 }
+
+#[tokio::test]
+async fn a_rate_limit_stops_a_sync_without_failing_it() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let id = first.add_host("sent later");
+    fake.fail_next(429, "rate_limited", Some(12));
+
+    let report = first.sync().await;
+    assert!(report.rate_limited);
+    assert_eq!(report.retry_after_secs, Some(12));
+    let vault = first.vault();
+    assert_eq!(first.store().pending(&vault).unwrap().len(), 1);
+
+    let report = first.sync().await;
+    assert!(!report.rate_limited);
+    assert_eq!(report.pushed, 1);
+    second.sync().await;
+    assert_eq!(second.label(&id).unwrap(), "sent later");
+}
+
+#[tokio::test]
+async fn a_rate_limited_push_keeps_what_the_pull_stored() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let id = first.add_host("pulled");
+    first.sync().await;
+    second.add_host("not pushed yet");
+    fake.fail_next_at("/items/batch", 429, "rate_limited", Some(5));
+
+    let report = second.sync().await;
+    assert!(report.rate_limited);
+    assert_eq!(report.pulled, 1);
+    assert_eq!(second.label(&id).unwrap(), "pulled");
+}
+
+#[tokio::test]
+async fn live_sync_waits_out_a_rate_limit_and_reports_no_failure() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let id = first.add_host("after the wait");
+    first.sync().await;
+    fake.fail_next(429, "rate_limited", Some(7));
+
+    let live = start_live(second, &fake);
+    wait_until(|| live.transport.sleeps() == vec![7000]).await;
+    assert!(live.listener.errors.lock().unwrap().is_empty());
+    assert!(
+        live.device.label(&id).is_none(),
+        "nothing until the wait ends"
+    );
+
+    live.transport.release_sleep();
+    wait_until(|| live.device.label(&id).is_some()).await;
+    assert!(live.listener.errors.lock().unwrap().is_empty());
+
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_huge_retry_after_cannot_park_live_sync() {
+    let (fake, url) = server();
+    let (_first, second) = pair(&fake, &url).await;
+    fake.fail_next(429, "rate_limited", Some(u64::MAX));
+    let live = start_live(second, &fake);
+    wait_until(|| live.transport.sleeps() == vec![60 * 60 * 1000]).await;
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}

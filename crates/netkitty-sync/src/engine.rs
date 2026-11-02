@@ -61,6 +61,11 @@ pub struct SyncReport {
     pub reuploaded: usize,
     /// This was the vault's periodic pull from `0`.
     pub reconciled: bool,
+    /// The server answered `429 rate_limited`. This is not a failure: what finished is
+    /// stored, the rest is still pending, and a later sync carries on.
+    pub rate_limited: bool,
+    /// The server's `Retry-After`, in seconds, when it sent one.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl SyncReport {
@@ -76,6 +81,20 @@ impl SyncReport {
         self.resynced |= other.resynced;
         self.reuploaded += other.reuploaded;
         self.reconciled |= other.reconciled;
+        self.rate_limited |= other.rate_limited;
+        self.retry_after_secs = self.retry_after_secs.max(other.retry_after_secs);
+    }
+
+    /// Records a rate limit, and hands any other error back.
+    fn stopped_by(&mut self, error: SyncError) -> Result<()> {
+        match error {
+            SyncError::Api(api) if api.code == ApiCode::RateLimited => {
+                self.rate_limited = true;
+                self.retry_after_secs = api.retry_after;
+                Ok(())
+            }
+            other => Err(other),
+        }
     }
 }
 
@@ -144,10 +163,19 @@ impl<S: SyncStore> SyncEngine<S> {
     /// lacks, adds vaults this device lacks, then pulls and pushes each one.
     pub async fn sync_all(&self) -> Result<SyncReport> {
         let _running = self.running.lock().await;
-        let vault_ids = self.reconcile_vaults().await?;
         let mut report = SyncReport::default();
+        let vault_ids = match self.reconcile_vaults().await {
+            Ok(vault_ids) => vault_ids,
+            Err(error) => {
+                report.stopped_by(error)?;
+                return Ok(report);
+            }
+        };
         for vault_id in vault_ids {
             report.absorb(self.sync_vault_locked(&vault_id).await?);
+            if report.rate_limited {
+                break;
+            }
         }
         Ok(report)
     }
@@ -219,8 +247,13 @@ impl<S: SyncStore> SyncEngine<S> {
         }
         let mut report = SyncReport::default();
         let key = self.store().vault_key(vault_id).map_err(store_error)?;
-        self.pull(vault_id, &key, &mut report).await?;
-        self.push(vault_id, &key, &mut report).await?;
+        let synced = match self.pull(vault_id, &key, &mut report).await {
+            Ok(()) => self.push(vault_id, &key, &mut report).await,
+            failed => failed,
+        };
+        if let Err(error) = synced {
+            report.stopped_by(error)?;
+        }
         Ok(report)
     }
 
