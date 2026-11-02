@@ -112,7 +112,7 @@ pub(crate) struct PreloginResponse {
     pub kdf: KdfParams,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct RecoveryBlob {
     pub auth: Zeroizing<String>,
     #[serde(with = "b64::serde_bytes")]

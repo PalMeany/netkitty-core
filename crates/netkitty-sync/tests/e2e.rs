@@ -28,10 +28,13 @@ use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::testing::FakeServer;
 use netkitty_sync::{
     ApiCode, BatchItem, BatchStatus, HttpTransport, LiveMode, LiveSync, LiveTransport,
-    PasswordChange, SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport,
-    begin_recovery, change_password, complete_recovery, delete_account,
+    SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport, begin_recovery,
+    commit_password_change, commit_recovery, delete_account, prepare_recovery,
 };
-use support::{Device, NEW_PASSWORD, PASSWORD, unique_email};
+use support::{
+    Change, Device, NEW_PASSWORD, PASSWORD, change_password, complete_recovery, prepare_change,
+    unique_email,
+};
 
 /// Connects scenarios to a server.
 #[derive(Clone)]
@@ -157,16 +160,12 @@ async fn scenario_change_password(target: &Target) {
     second.login(&email, PASSWORD, None).await.unwrap();
     second.sync().await;
 
-    let account_id = first.store().account_id().unwrap().unwrap();
-    let account_key = first.store().account_key().unwrap();
     change_password(
-        &first.api,
-        PasswordChange {
+        &first,
+        Change {
             email: &email,
             current_password: PASSWORD,
             held_secret_key: None,
-            account_id: &account_id,
-            account_key: &account_key,
             new_password: NEW_PASSWORD,
             new_mode: SecurityMode::Password,
         },
@@ -193,13 +192,11 @@ async fn scenario_change_password(target: &Target) {
 
     // Switching mode goes through the same endpoint.
     let new_secret = change_password(
-        &third.api,
-        PasswordChange {
+        &third,
+        Change {
             email: &email,
             current_password: NEW_PASSWORD,
             held_secret_key: None,
-            account_id: &account_id,
-            account_key: &account_key,
             new_password: PASSWORD,
             new_mode: SecurityMode::PasswordAndSecretKey,
         },
@@ -211,6 +208,71 @@ async fn scenario_change_password(target: &Target) {
     let fourth = target.device("fourth");
     fourth
         .login(&email, PASSWORD, Some(&new_secret))
+        .await
+        .unwrap();
+}
+
+/// What makes repeating a commit safe needs no client trick, only that the real server
+/// refuses a second copy. This is the retry of an applied commit whose answer was lost.
+async fn scenario_repeating_a_commit_is_refused(target: &Target, mode: SecurityMode) {
+    let email = unique_email();
+    let first = target.device("first");
+    let secrets = first.register(&email, PASSWORD, mode).await;
+
+    let replacement = target.device("replacement");
+    let ticket = begin_recovery(&replacement.api, &email, &secrets.recovery_code)
+        .await
+        .unwrap();
+    let mut prepared = prepare_recovery(&ticket, NEW_PASSWORD, mode).unwrap();
+    let device = replacement.device.clone();
+    let outcome = commit_recovery(&replacement.api, &ticket, &mut prepared, &device)
+        .await
+        .unwrap();
+    replacement
+        .store()
+        .adopt_account(outcome.account_id, &outcome.account_key)
+        .unwrap();
+    let repeat = commit_recovery(&replacement.api, &ticket, &mut prepared, &device)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&repeat, SyncError::Api(api) if api.code == ApiCode::InvalidCredentials),
+        "{repeat}"
+    );
+    let fresh = target.device("fresh");
+    let saved = prepared.issued();
+    fresh
+        .login(&email, NEW_PASSWORD, saved.secret_key.as_ref())
+        .await
+        .unwrap();
+
+    let mut change = prepare_change(
+        &replacement,
+        Change {
+            email: &email,
+            current_password: NEW_PASSWORD,
+            held_secret_key: saved.secret_key.as_ref(),
+            new_password: PASSWORD,
+            new_mode: mode,
+        },
+    )
+    .await
+    .unwrap();
+    commit_password_change(&replacement.api, &mut change)
+        .await
+        .unwrap();
+    let repeat = commit_password_change(&replacement.api, &mut change)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&repeat, SyncError::Api(api) if api.code == ApiCode::InvalidCredentials),
+        "{repeat}"
+    );
+    target
+        .device("after")
+        .login(&email, PASSWORD, change.secret_key())
         .await
         .unwrap();
 }
@@ -227,15 +289,9 @@ async fn scenario_recovery(target: &Target, mode: SecurityMode) {
     let ticket = begin_recovery(&replacement.api, &email, &secrets.recovery_code)
         .await
         .unwrap();
-    let (outcome, issued) = complete_recovery(
-        &replacement.api,
-        ticket,
-        NEW_PASSWORD,
-        mode,
-        &replacement.device,
-    )
-    .await
-    .unwrap();
+    let (outcome, issued) = complete_recovery(&replacement, ticket, NEW_PASSWORD, mode)
+        .await
+        .unwrap();
     assert_eq!(
         issued.secret_key.is_some(),
         mode == SecurityMode::PasswordAndSecretKey
@@ -397,27 +453,14 @@ async fn scenario_server_contract(target: &Target) {
     let current = begin_recovery(&first.api, &email, &secrets.recovery_code)
         .await
         .unwrap();
-    let device = first.device.clone();
-    let error = complete_recovery(
-        &first.api,
-        superseded,
-        NEW_PASSWORD,
-        SecurityMode::Password,
-        &device,
-    )
-    .await
-    .err()
-    .unwrap();
+    let error = complete_recovery(&first, superseded, NEW_PASSWORD, SecurityMode::Password)
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(&error, SyncError::Api(api) if api.code == ApiCode::InvalidCredentials));
-    complete_recovery(
-        &first.api,
-        current,
-        NEW_PASSWORD,
-        SecurityMode::Password,
-        &device,
-    )
-    .await
-    .unwrap();
+    complete_recovery(&first, current, NEW_PASSWORD, SecurityMode::Password)
+        .await
+        .unwrap();
 
     // Refresh tokens rotate, and the session survives the rotation.
     api.refresh().await.unwrap();
@@ -438,6 +481,8 @@ async fn run_all(target: &Target) {
     scenario_two_devices(target, SecurityMode::PasswordAndSecretKey).await;
     scenario_conflict(target).await;
     scenario_change_password(target).await;
+    scenario_repeating_a_commit_is_refused(target, SecurityMode::Password).await;
+    scenario_repeating_a_commit_is_refused(target, SecurityMode::PasswordAndSecretKey).await;
     scenario_recovery(target, SecurityMode::Password).await;
     scenario_recovery(target, SecurityMode::PasswordAndSecretKey).await;
     scenario_live_events(target).await;

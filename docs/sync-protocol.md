@@ -164,7 +164,7 @@ Auth required. Revokes the current device session. Response `204`.
 
 Auth required. Request `{ "current_auth_key", "new_auth_key", "kdf", "wrapped_account_key" }`.
 Revokes every other device session. Response `204`. Switching security mode uses this
-endpoint with a new `kdf`.
+endpoint with a new `kdf`. Clients follow [Rotating credentials](#rotating-credentials).
 
 ### `POST /v1/auth/recover`
 
@@ -178,6 +178,34 @@ minutes. At most one recovery is in progress per account, so a new one replaces 
 Request `{ "recovery_token", "new_auth_key", "kdf", "wrapped_account_key", "recovery", "device" }`.
 The new `recovery` object replaces the old code. Revokes all sessions and returns
 `{ "tokens" }`. A bad, expired or used `recovery_token` returns `401 invalid_credentials`.
+
+### Rotating credentials
+
+`change-password` and `recover/complete` put credentials in force that exist nowhere but
+on the client, and the response can be lost. So clients make the new credentials first,
+and send them second:
+
+1. Before the user chooses anything, stop if this device cannot take the account. After
+   `recover`, the returned `account_id` must match any local vault on the device, and a
+   vault that was never synced counts as a different account.
+2. Derive everything locally, and generate any new recovery code and secret key. Show them
+   and have the user confirm that they are saved. Nothing has been sent, so stopping here
+   changes nothing.
+3. Check step 1 again, and send the request.
+4. A `4xx` means nothing changed, and the user starts over, except that after `429` the
+   client can wait and go to step 3 again. Anything else, such as no response, a `5xx` or
+   an unreadable body, means the outcome is unknown.
+5. After an unknown outcome, the client repeats step 3 with exactly the same prepared
+   material, and must never generate new secrets, because the ones the user saved may be
+   in force. No server support is needed for this to settle. If the server never saw the
+   request, the token and `current_auth_key` are still good, and it succeeds. If the
+   server applied it, it refuses with `401 invalid_credentials`, because the token is gone
+   or `current_auth_key` no longer matches. An expired token gets the same refusal, so
+   after an unknown outcome a refusal proves nothing either: the user signs in with the
+   credentials they saved, and if that is refused, starts over with the old ones.
+6. On success, the device holds the secret key the account uses now, and no other. A
+   held key is always mixed in at sign-in, so one left over from secret key mode has to
+   be deleted.
 
 ## Account and devices
 

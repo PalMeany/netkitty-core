@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::wire::{
     ChangePasswordRequest, RecoverCompleteRequest, RecoverRequest, RecoveryBlob, Registration,
 };
-use crate::{ApiClient, DeviceInfo, Result, SyncError};
+use crate::{ApiClient, ApiCode, DeviceInfo, Result, SyncError};
 
 /// The security modes of `crypto.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +170,37 @@ pub async fn login(
     }
 }
 
+/// How the commit of prepared credentials stands. A commit that may have reached the
+/// server can only be repeated, never prepared again: if it was applied, the credentials
+/// the user saved are the live ones.
+#[derive(Default)]
+struct CommitState {
+    outcome_unknown: bool,
+    retryable: bool,
+}
+
+impl CommitState {
+    /// Sorts a failed commit. Only an answer from the application proves anything: a lost
+    /// response, a gateway's 5xx or a body that makes no sense all come from a request the
+    /// server may have finished. Once that has happened, a refusal proves nothing either,
+    /// because a repeat of an applied commit is refused too.
+    fn failed(&mut self, error: SyncError) -> SyncError {
+        let rate_limited = error.is_code(&ApiCode::RateLimited);
+        let answered = matches!(
+            &error,
+            SyncError::Api(api) if api.status < 500
+        ) || matches!(error, SyncError::NotSignedIn | SyncError::SessionExpired);
+        self.retryable = rate_limited || !answered;
+        self.outcome_unknown |= !answered;
+        if rate_limited || !self.outcome_unknown {
+            return error;
+        }
+        SyncError::CredentialChangeUnknown {
+            may_retry: self.retryable,
+        }
+    }
+}
+
 /// What a password change needs.
 #[allow(missing_debug_implementations)]
 pub struct PasswordChange<'a> {
@@ -184,14 +215,42 @@ pub struct PasswordChange<'a> {
     pub new_mode: SecurityMode,
 }
 
-/// Re-wraps `account_key` under a new password. No item changes.
+/// A password change that only exists on this device so far. Keep it until the commit has
+/// succeeded or it stops being [`retryable`](Self::retryable).
+#[allow(missing_debug_implementations)]
+pub struct PreparedPasswordChange {
+    request: ChangePasswordRequest,
+    secret_key: Option<SecretKey>,
+    generated: bool,
+    commit: CommitState,
+}
+
+impl PreparedPasswordChange {
+    /// A key made for this change. The user must have it before the commit.
+    pub fn generated_secret_key(&self) -> Option<&SecretKey> {
+        self.secret_key.as_ref().filter(|_| self.generated)
+    }
+
+    /// The secret key the account uses once this is in force.
+    pub fn secret_key(&self) -> Option<&SecretKey> {
+        self.secret_key.as_ref()
+    }
+
+    /// After a failed commit, whether committing again makes sense.
+    pub fn retryable(&self) -> bool {
+        self.commit.retryable
+    }
+}
+
+/// First step of a password change, which changes nothing on the server.
 ///
 /// Moving to secret key mode reuses `held_secret_key` when there is one, and otherwise
-/// generates a key that is returned for the user to save.
-pub async fn change_password(
+/// generates a key for the user to save. See [`prepare_recovery`] for why this is two
+/// steps. No item changes, because this only re-wraps `account_key`.
+pub async fn prepare_password_change(
     api: &ApiClient,
     change: PasswordChange<'_>,
-) -> Result<Option<SecretKey>> {
+) -> Result<PreparedPasswordChange> {
     let PasswordChange {
         email,
         current_password,
@@ -205,27 +264,39 @@ pub async fn change_password(
     let current_kdf = api.prelogin(email.trim()).await?;
     let current = derive_login_keys(current_password, &current_kdf, held_secret_key)?;
 
-    let (new_secret, generated) = match (new_mode, held_secret_key) {
-        (SecurityMode::Password, _) => (None, None),
-        (SecurityMode::PasswordAndSecretKey, Some(held)) => (Some(held.duplicate()), None),
-        (SecurityMode::PasswordAndSecretKey, None) => {
-            let fresh = SecretKey::generate()?;
-            (Some(fresh.duplicate()), Some(fresh))
-        }
+    let (secret_key, generated) = match (new_mode, held_secret_key) {
+        (SecurityMode::Password, _) => (None, false),
+        (SecurityMode::PasswordAndSecretKey, Some(held)) => (Some(held.duplicate()), false),
+        (SecurityMode::PasswordAndSecretKey, None) => (Some(SecretKey::generate()?), true),
     };
-    let kdf = KdfParams::generate(new_secret.is_some())?;
+    let kdf = KdfParams::generate(secret_key.is_some())?;
     let stretched = stretch_password(new_password, &kdf)?;
-    let master = derive_master_key(&stretched, new_secret.as_ref())?;
-    api.change_password(&ChangePasswordRequest {
-        current_auth_key: current.auth_key()?.to_b64(),
-        new_auth_key: master.auth_key()?.to_b64(),
-        kdf,
-        wrapped_account_key: master
-            .wrap_key()?
-            .wrap_account_key(account_id, account_key)?,
+    let master = derive_master_key(&stretched, secret_key.as_ref())?;
+    Ok(PreparedPasswordChange {
+        request: ChangePasswordRequest {
+            current_auth_key: current.auth_key()?.to_b64(),
+            new_auth_key: master.auth_key()?.to_b64(),
+            kdf,
+            wrapped_account_key: master
+                .wrap_key()?
+                .wrap_account_key(account_id, account_key)?,
+        },
+        secret_key,
+        generated,
+        commit: CommitState::default(),
     })
-    .await?;
-    Ok(generated)
+}
+
+/// Second step: sends the change exactly as prepared, however often it is repeated.
+///
+/// Fails with [`SyncError::CredentialChangeUnknown`] if the server may have applied it.
+pub async fn commit_password_change(
+    api: &ApiClient,
+    prepared: &mut PreparedPasswordChange,
+) -> Result<()> {
+    api.change_password(&prepared.request)
+        .await
+        .map_err(|error| prepared.commit.failed(error))
 }
 
 /// Deletes the account and all its data on the server.
@@ -267,16 +338,47 @@ pub async fn begin_recovery(
     })
 }
 
-/// Second recovery step: sets a new password and a new recovery code, and in secret key
-/// mode a new secret key. All other sessions end. The account key stays the same, so no
-/// item changes.
-pub async fn complete_recovery(
-    api: &ApiClient,
-    ticket: RecoveryTicket,
+/// New credentials for a recovery, which only exist on this device so far. Keep them until
+/// the commit has succeeded or they stop being [`retryable`](Self::retryable).
+#[allow(missing_debug_implementations)]
+pub struct PreparedRecovery {
+    new_auth_key: Zeroizing<String>,
+    kdf: KdfParams,
+    wrapped_account_key: Vec<u8>,
+    recovery: RecoveryBlob,
+    issued: IssuedSecrets,
+    commit: CommitState,
+}
+
+impl PreparedRecovery {
+    /// What to show the user, who must have saved it before the commit.
+    pub fn issued(&self) -> &IssuedSecrets {
+        &self.issued
+    }
+
+    /// After a failed commit, whether committing again makes sense.
+    pub fn retryable(&self) -> bool {
+        self.commit.retryable
+    }
+
+    /// Whether a commit may have reached the server. From then on these credentials may
+    /// be the live ones, so nothing may replace them.
+    pub fn outcome_unknown(&self) -> bool {
+        self.commit.outcome_unknown
+    }
+}
+
+/// Second recovery step: makes the new credentials, and sends nothing.
+///
+/// This is separate from [`commit_recovery`] because the server's answer can be lost. If
+/// the new recovery code and secret key were only handed over after that answer, a lost
+/// one would leave an account that nobody holds the credentials for. So the user gets
+/// them first, and the commit can only fail in a way they can act on.
+pub fn prepare_recovery(
+    ticket: &RecoveryTicket,
     new_password: &str,
     new_mode: SecurityMode,
-    device: &DeviceInfo,
-) -> Result<(LoginOutcome, IssuedSecrets)> {
+) -> Result<PreparedRecovery> {
     check_strength(new_password, new_mode)?;
     let secret_key = match new_mode {
         SecurityMode::Password => None,
@@ -286,25 +388,49 @@ pub async fn complete_recovery(
     let kdf = KdfParams::generate(secret_key.is_some())?;
     let stretched = stretch_password(new_password, &kdf)?;
     let master = derive_master_key(&stretched, secret_key.as_ref())?;
-    api.recover_complete(&RecoverCompleteRequest {
-        recovery_token: &ticket.recovery_token,
+    Ok(PreparedRecovery {
         new_auth_key: master.auth_key()?.to_b64(),
         kdf,
         wrapped_account_key: master
             .wrap_key()?
             .wrap_account_key(&ticket.account_id, &ticket.account_key)?,
         recovery: recovery_blob(&recovery_code, &ticket.account_id, &ticket.account_key)?,
-        device,
-    })
-    .await?;
-    Ok((
-        LoginOutcome {
-            account_id: ticket.account_id,
-            account_key: ticket.account_key.duplicate(),
-        },
-        IssuedSecrets {
+        issued: IssuedSecrets {
             recovery_code,
             secret_key,
         },
-    ))
+        commit: CommitState::default(),
+    })
+}
+
+/// Last recovery step: sets the new password, recovery code and secret key, which ends all
+/// other sessions. The account key stays the same, so no item changes.
+///
+/// This sends exactly what was prepared, however often it is repeated, which is what makes
+/// repeating safe with a single use token. If the server applied an earlier attempt, it
+/// refuses this one and the saved credentials are in force. If it never saw one, the token
+/// is still good and this one goes through.
+///
+/// Fails with [`SyncError::CredentialChangeUnknown`] if the server may have applied it.
+pub async fn commit_recovery(
+    api: &ApiClient,
+    ticket: &RecoveryTicket,
+    prepared: &mut PreparedRecovery,
+    device: &DeviceInfo,
+) -> Result<LoginOutcome> {
+    let request = RecoverCompleteRequest {
+        recovery_token: &ticket.recovery_token,
+        new_auth_key: prepared.new_auth_key.clone(),
+        kdf: prepared.kdf.clone(),
+        wrapped_account_key: prepared.wrapped_account_key.clone(),
+        recovery: prepared.recovery.clone(),
+        device,
+    };
+    api.recover_complete(&request)
+        .await
+        .map_err(|error| prepared.commit.failed(error))?;
+    Ok(LoginOutcome {
+        account_id: ticket.account_id,
+        account_key: ticket.account_key.duplicate(),
+    })
 }

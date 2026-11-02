@@ -291,6 +291,17 @@ struct Smoke {
         check(inPrompter.wasCancelled, "the Swift task behind AuthPrompter was cancelled")
         check(inVerifier.wasCancelled, "the Swift task behind HostKeyVerifier was cancelled")
 
+        // The two-step credential flows, which need a server to run. This proves that
+        // they exist with these shapes.
+        let _: (PendingRecovery, String, AccountSecurity) async throws -> IssuedCredentials =
+            core.prepareRecovery
+        let _: (PendingRecovery) async throws -> Void = core.completeRecovery
+        let _: (String, String, AccountSecurity) async throws -> PendingPasswordChange =
+            core.preparePasswordChange
+        let _: (PendingPasswordChange) async throws -> Void = core.completePasswordChange
+        let _: (PendingPasswordChange) -> () -> String? = PendingPasswordChange.newSecretKey
+        let _: CoreError = .CredentialChangeUnknown(mayRetry: true)
+
         // A closed port.
         do {
             _ = try await core.connectDirect(

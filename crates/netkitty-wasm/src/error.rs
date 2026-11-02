@@ -12,6 +12,17 @@ pub(crate) fn coded(code: &str, message: &str) -> JsValue {
     value
 }
 
+/// The server may have taken new credentials. With `mayRetry`, repeat the same call. Either
+/// way the user keeps what they saved, and signing in with it settles the question.
+pub(crate) fn change_unknown(may_retry: bool) -> JsValue {
+    let error = coded(
+        "credential_change_unknown",
+        "the server may or may not have applied the change",
+    );
+    let _ = Reflect::set(&error, &"mayRetry".into(), &may_retry.into());
+    error
+}
+
 fn crypto_code(error: &CryptoError) -> &'static str {
     match error {
         CryptoError::SecretKeyRequired => "secret_key_required",
@@ -78,6 +89,7 @@ pub(crate) fn from_sync(error: SyncError) -> JsValue {
             coded("wrong_credentials", "the password or secret key is wrong")
         }
         SyncError::WrongRecoveryCode => coded("wrong_recovery_code", "the recovery code is wrong"),
+        SyncError::CredentialChangeUnknown { may_retry } => change_unknown(may_retry),
         SyncError::Crypto(crypto) => from_crypto(crypto),
         SyncError::Model(model) => from_model(model),
         SyncError::Store(reason) => coded("store", &reason),

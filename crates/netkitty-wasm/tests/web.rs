@@ -416,11 +416,15 @@ async fn recovery_flow() {
     second.begin_recovery(email.to_owned(), code).await.unwrap();
     let issued = json_of(
         &second
-            .complete_recovery("a brand new passphrase".to_owned(), "password".to_owned())
-            .await
+            .prepare_recovery("a brand new passphrase".to_owned(), "password".to_owned())
             .unwrap(),
     );
     assert!(issued["recoveryCode"].is_string());
+    second.complete_recovery().await.unwrap();
+    assert_eq!(
+        code_of(&second.complete_recovery().await.unwrap_err()),
+        "invalid_input"
+    );
     second.sync().await.unwrap();
     assert_eq!(second.items(Some("group".to_owned())).unwrap().length(), 1);
 }
@@ -457,4 +461,265 @@ async fn registering_after_sign_out_makes_a_new_account() {
     web.logout().await.unwrap();
     let second = json_of(&create("second@example.com").await.unwrap());
     assert_ne!(first["accountId"], second["accountId"]);
+}
+
+async fn account(fake: &FakeServer, email: &str, mode: &str) -> Value {
+    let created = client(fake, "owner")
+        .register(email.to_owned(), PASSWORD.to_owned(), mode.to_owned(), None)
+        .await
+        .unwrap();
+    json_of(&created)
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+fn may_retry(error: &JsValue) -> bool {
+    js_sys::Reflect::get(error, &"mayRetry".into())
+        .unwrap()
+        .is_truthy()
+}
+
+const BOTH_MODES: [&str; 2] = ["password", "password_and_secret_key"];
+const NEW: &str = "a brand new passphrase";
+
+#[wasm_bindgen_test]
+async fn a_lost_recovery_answer_then_a_refused_retry_leaves_what_was_shown_in_force() {
+    for mode in BOTH_MODES {
+        let fake = FakeServer::new();
+        let email = "lost@example.com";
+        let created = account(&fake, email, mode).await;
+
+        let web = client(&fake, "recovering");
+        web.begin_recovery(email.to_owned(), text(&created["recoveryCode"]).unwrap())
+            .await
+            .unwrap();
+        let shown = json_of(
+            &web.prepare_recovery(NEW.to_owned(), mode.to_owned())
+                .unwrap(),
+        );
+        fake.clear_requests();
+        fake.lose_response_to("/v1/auth/recover/complete");
+
+        let error = web.complete_recovery().await.unwrap_err();
+        assert_eq!(code_of(&error), "credential_change_unknown");
+        assert!(may_retry(&error));
+        assert!(!web.is_unlocked());
+        let error = web
+            .prepare_recovery("other".to_owned(), mode.to_owned())
+            .unwrap_err();
+        assert_eq!(code_of(&error), "credential_change_unknown");
+
+        let error = web.complete_recovery().await.unwrap_err();
+        assert_eq!(code_of(&error), "credential_change_unknown");
+        assert!(!may_retry(&error));
+        let bodies: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/v1/auth/recover/complete"))
+            .map(|request| request.body)
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+
+        web.login(
+            email.to_owned(),
+            NEW.to_owned(),
+            text(&shown["secretKey"]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(web.is_unlocked());
+        client(&fake, "later")
+            .begin_recovery(email.to_owned(), text(&shown["recoveryCode"]).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+#[wasm_bindgen_test]
+async fn a_recovery_that_never_arrived_goes_through_on_the_retry_with_the_same_secrets() {
+    for mode in BOTH_MODES {
+        let fake = FakeServer::new();
+        let email = "never@example.com";
+        let created = account(&fake, email, mode).await;
+
+        let web = client(&fake, "recovering");
+        web.begin_recovery(email.to_owned(), text(&created["recoveryCode"]).unwrap())
+            .await
+            .unwrap();
+        let shown = json_of(
+            &web.prepare_recovery(NEW.to_owned(), mode.to_owned())
+                .unwrap(),
+        );
+        fake.lose_request_to("/v1/auth/recover/complete");
+
+        let error = web.complete_recovery().await.unwrap_err();
+        assert_eq!(code_of(&error), "credential_change_unknown");
+        assert!(may_retry(&error));
+        web.complete_recovery().await.unwrap();
+        assert!(web.is_unlocked());
+
+        client(&fake, "fresh")
+            .login(
+                email.to_owned(),
+                NEW.to_owned(),
+                text(&shown["secretKey"]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[wasm_bindgen_test]
+async fn preparing_a_recovery_sends_nothing() {
+    let fake = FakeServer::new();
+    let email = "prepared@example.com";
+    let created = account(&fake, email, "password").await;
+    let code = text(&created["recoveryCode"]).unwrap();
+
+    let web = client(&fake, "recovering");
+    web.begin_recovery(email.to_owned(), code.clone())
+        .await
+        .unwrap();
+    fake.clear_requests();
+    web.prepare_recovery("a brand new passphrase".to_owned(), "password".to_owned())
+        .unwrap();
+    assert!(fake.requests().is_empty());
+    client(&fake, "again")
+        .begin_recovery(email.to_owned(), code)
+        .await
+        .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn recovering_another_account_stops_while_a_session_is_open() {
+    let fake = FakeServer::new();
+    let owner = "owner@example.com";
+    let created = account(&fake, owner, "password").await;
+    let web = client(&fake, "signed in");
+    web.register(
+        "other@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    let code = text(&created["recoveryCode"]).unwrap();
+
+    let error = web
+        .begin_recovery(owner.to_owned(), code.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&error), "local_vault_exists");
+
+    web.lock();
+    web.begin_recovery(owner.to_owned(), code).await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn a_lost_answer_to_a_password_change_then_a_refused_retry_keeps_the_new_key() {
+    let fake = FakeServer::new();
+    let email = "change@example.com";
+    let web = client(&fake, "one");
+    web.register(
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let shown = web
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            None,
+            NEW.to_owned(),
+            "password_and_secret_key".to_owned(),
+        )
+        .await
+        .unwrap()
+        .expect("a new key, before anything was sent");
+    client(&fake, "unchanged")
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None)
+        .await
+        .expect("preparing changes nothing");
+
+    fake.lose_response_to("/v1/auth/change-password");
+    let error = web.complete_password_change().await.unwrap_err();
+    assert_eq!(code_of(&error), "credential_change_unknown");
+    assert!(may_retry(&error));
+    let error = web.complete_password_change().await.unwrap_err();
+    assert_eq!(code_of(&error), "credential_change_unknown");
+    assert!(!may_retry(&error));
+
+    client(&fake, "two")
+        .login(email.to_owned(), NEW.to_owned(), Some(shown), None)
+        .await
+        .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn a_password_change_that_never_arrived_goes_through_on_the_retry() {
+    let fake = FakeServer::new();
+    let email = "never-changed@example.com";
+    let web = client(&fake, "one");
+    web.register(
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    let shown = web
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            None,
+            NEW.to_owned(),
+            "password_and_secret_key".to_owned(),
+        )
+        .await
+        .unwrap()
+        .expect("a new key");
+
+    fake.lose_request_to("/v1/auth/change-password");
+    let error = web.complete_password_change().await.unwrap_err();
+    assert!(may_retry(&error));
+    web.complete_password_change().await.unwrap();
+
+    client(&fake, "two")
+        .login(email.to_owned(), NEW.to_owned(), Some(shown), None)
+        .await
+        .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn a_wrong_current_password_is_a_plain_failure() {
+    let fake = FakeServer::new();
+    let email = "wrong@example.com";
+    let web = client(&fake, "one");
+    web.register(
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    web.prepare_password_change(
+        "not the password".to_owned(),
+        None,
+        "a brand new passphrase".to_owned(),
+        "password".to_owned(),
+    )
+    .await
+    .unwrap();
+    let error = web.complete_password_change().await.unwrap_err();
+    assert_eq!(code_of(&error), "invalid_credentials");
 }

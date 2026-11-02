@@ -9,14 +9,15 @@ use netkitty_model::{Item, ItemData, Visibility};
 use netkitty_sync::{
     ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LiveMode, LiveSync, LiveTransport,
     LoginOutcome, MemoryStore, MemoryStoreState, NewAccount, PasswordChange, Platform,
-    RecoveryTicket, SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport,
-    SyncStore, begin_recovery, change_password, complete_recovery, delete_account, login, register,
+    PreparedPasswordChange, PreparedRecovery, RecoveryTicket, SecurityMode, ServerUrl, SyncEngine,
+    SyncError, SyncListener, SyncReport, SyncStore, begin_recovery, commit_password_change,
+    commit_recovery, delete_account, login, prepare_password_change, prepare_recovery, register,
 };
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::error::{coded, from_crypto, from_model, from_sync, invalid};
+use crate::error::{change_unknown, coded, from_crypto, from_model, from_sync, invalid};
 use crate::primitives::{from_js, parse_uuid, to_js};
 use crate::transport::{BrowserLive, FetchTransport};
 
@@ -58,6 +59,9 @@ impl Session {
 struct RecoveryInProgress {
     email: String,
     ticket: RecoveryTicket,
+    /// Part of what a commit sends, so it has to stay the same across retries.
+    device: DeviceInfo,
+    prepared: Option<PreparedRecovery>,
 }
 
 struct Shared {
@@ -66,6 +70,7 @@ struct Shared {
     device_name: String,
     session: RefCell<Option<Rc<Session>>>,
     recovery: RefCell<Option<RecoveryInProgress>>,
+    password_change: RefCell<Option<PreparedPasswordChange>>,
     live_stop: RefCell<Option<oneshot::Sender<()>>>,
 }
 
@@ -177,6 +182,7 @@ impl NetKittyClient {
                 device_name,
                 session: RefCell::new(None),
                 recovery: RefCell::new(None),
+                password_change: RefCell::new(None),
                 live_stop: RefCell::new(None),
             }),
         }
@@ -218,6 +224,18 @@ impl NetKittyClient {
             engine,
         }));
         Ok(())
+    }
+
+    /// An open session holds decrypted items and unsynced edits, so recovering another
+    /// account must not replace it unnoticed.
+    fn check_session_allows(&self, account_id: Uuid) -> Result<(), JsValue> {
+        match self.shared.session.borrow().as_ref() {
+            Some(session) if session.account_id != account_id => Err(coded(
+                "local_vault_exists",
+                "this client is signed in to another account",
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn device(&self, device_id: Option<String>) -> Result<DeviceInfo, JsValue> {
@@ -375,6 +393,7 @@ impl NetKittyClient {
         self.shared.api.forget_tokens();
         *self.shared.session.borrow_mut() = None;
         *self.shared.recovery.borrow_mut() = None;
+        *self.shared.password_change.borrow_mut() = None;
     }
 
     #[wasm_bindgen(js_name = isUnlocked)]
@@ -389,10 +408,12 @@ impl NetKittyClient {
         serde_json::to_string(&state).map_err(|_| invalid("could not encode the state"))
     }
 
-    /// Changes the password, and the security mode when `mode` differs. Returns a newly
+    /// First step of changing the password, and the security mode when `mode` differs.
+    /// Nothing changes on the server until `completePasswordChange`. Returns a newly
     /// generated `NK1-…` key when moving to secret key mode made one, otherwise `null`.
-    #[wasm_bindgen(js_name = changePassword)]
-    pub async fn change_password(
+    /// The user must save it before completing. Calling this again replaces the last one.
+    #[wasm_bindgen(js_name = preparePasswordChange)]
+    pub async fn prepare_password_change(
         &self,
         current_password: String,
         secret_key: Option<String>,
@@ -406,7 +427,7 @@ impl NetKittyClient {
             .transpose()
             .map_err(from_crypto)?;
         let account_key = session.store().account_key_copy();
-        let generated = change_password(
+        let prepared = prepare_password_change(
             &self.shared.api,
             PasswordChange {
                 email: &session.email,
@@ -420,10 +441,35 @@ impl NetKittyClient {
         )
         .await
         .map_err(from_sync)?;
-        Ok(generated.map(|key| key.to_display_string().to_string()))
+        let shown = prepared
+            .generated_secret_key()
+            .map(|key| key.to_display_string().to_string());
+        *self.shared.password_change.borrow_mut() = Some(prepared);
+        Ok(shown)
     }
 
-    /// First recovery step: checks the code with the server.
+    /// Sends the prepared password change. Any failure but one with code
+    /// `credential_change_unknown` means nothing changed. When that error has `mayRetry`,
+    /// or after a rate limit, call this again: it resends exactly the same thing.
+    #[wasm_bindgen(js_name = completePasswordChange)]
+    pub async fn complete_password_change(&self) -> Result<(), JsValue> {
+        let session = self.session()?;
+        let mut prepared = self
+            .shared
+            .password_change
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| invalid("call preparePasswordChange first"))?;
+        let committed = commit_password_change(&self.shared.api, &mut prepared).await;
+        if committed.is_err() && prepared.retryable() {
+            *self.shared.password_change.borrow_mut() = Some(prepared);
+        }
+        committed.map_err(from_sync)
+    }
+
+    /// First recovery step: checks the code with the server. Throws with code
+    /// `local_vault_exists` while signed in to another account, so that the user can
+    /// `lock` first, before they choose a new password.
     #[wasm_bindgen(js_name = beginRecovery)]
     pub async fn begin_recovery(
         &self,
@@ -434,36 +480,87 @@ impl NetKittyClient {
         let ticket = begin_recovery(&self.shared.api, &email, &code)
             .await
             .map_err(from_sync)?;
-        *self.shared.recovery.borrow_mut() = Some(RecoveryInProgress { email, ticket });
+        self.check_session_allows(ticket.account_id)?;
+        let device = self.device(None)?;
+        *self.shared.recovery.borrow_mut() = Some(RecoveryInProgress {
+            email,
+            ticket,
+            device,
+            prepared: None,
+        });
         Ok(())
     }
 
-    /// Second recovery step. Signs in and returns `{ recoveryCode, secretKey }`.
-    #[wasm_bindgen(js_name = completeRecovery)]
-    pub async fn complete_recovery(
-        &self,
-        new_password: String,
-        mode: String,
-    ) -> Result<JsValue, JsValue> {
+    /// Second recovery step: makes the new credentials and returns
+    /// `{ recoveryCode, secretKey }`. It sends nothing. Show them, have the user confirm
+    /// that they are saved, and only then call `completeRecovery`. Calling this again
+    /// replaces them, so only the latest result counts, until a commit may have reached
+    /// the server: from then on this throws `credential_change_unknown`, because what the
+    /// user saved may be in force.
+    #[wasm_bindgen(js_name = prepareRecovery)]
+    pub fn prepare_recovery(&self, new_password: String, mode: String) -> Result<JsValue, JsValue> {
         let mode = parse_mode(&mode)?;
-        let in_progress = self
-            .shared
-            .recovery
-            .borrow_mut()
-            .take()
+        let mut recovery = self.shared.recovery.borrow_mut();
+        let in_progress = recovery
+            .as_mut()
             .ok_or_else(|| invalid("call beginRecovery first"))?;
-        let device = self.device(None)?;
-        let (outcome, issued) = complete_recovery(
-            &self.shared.api,
-            in_progress.ticket,
-            &new_password,
-            mode,
-            &device,
-        )
-        .await
-        .map_err(from_sync)?;
-        self.start_session(&in_progress.email, device, outcome, None)?;
-        Ok(credentials(&issued))
+        if in_progress
+            .prepared
+            .as_ref()
+            .is_some_and(PreparedRecovery::outcome_unknown)
+        {
+            return Err(change_unknown(true));
+        }
+        let prepared =
+            prepare_recovery(&in_progress.ticket, &new_password, mode).map_err(from_sync)?;
+        let shown = credentials(prepared.issued());
+        in_progress.prepared = Some(prepared);
+        Ok(shown)
+    }
+
+    /// Last recovery step: puts the prepared credentials in force and signs in. Any failure
+    /// but one with code `credential_change_unknown` means nothing changed, and the user
+    /// can start over with the old recovery code. When that error has `mayRetry`, or after
+    /// a rate limit, call this again: it resends exactly the same thing, and never makes
+    /// new secrets.
+    #[wasm_bindgen(js_name = completeRecovery)]
+    pub async fn complete_recovery(&self) -> Result<(), JsValue> {
+        let (email, ticket, device, mut prepared) = {
+            let mut recovery = self.shared.recovery.borrow_mut();
+            let in_progress = recovery
+                .as_ref()
+                .ok_or_else(|| invalid("call beginRecovery first"))?;
+            if in_progress.prepared.is_none() {
+                return Err(invalid("call prepareRecovery first"));
+            }
+            self.check_session_allows(in_progress.ticket.account_id)?;
+            match recovery.take() {
+                Some(RecoveryInProgress {
+                    email,
+                    ticket,
+                    device,
+                    prepared: Some(prepared),
+                }) => (email, ticket, device, prepared),
+                _ => return Err(invalid("call beginRecovery first")),
+            }
+        };
+        let committed = commit_recovery(&self.shared.api, &ticket, &mut prepared, &device).await;
+        let outcome = match committed {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if prepared.retryable() {
+                    *self.shared.recovery.borrow_mut() = Some(RecoveryInProgress {
+                        email,
+                        ticket,
+                        device,
+                        prepared: Some(prepared),
+                    });
+                }
+                return Err(from_sync(error));
+            }
+        };
+        self.start_session(&email, device, outcome, None)
+            .map_err(|_| change_unknown(false))
     }
 
     /// `GET /v1/account`.

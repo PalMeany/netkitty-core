@@ -10,11 +10,14 @@ use netkitty_model::{Hlc, Host, Item, ItemData};
 use netkitty_sync::testing::{FakeLive, FakeServer};
 use netkitty_sync::{
     ApiClient, ApiCode, BatchItem, HttpTransport, LiveMode, LiveSync, MemoryStore,
-    POLL_INTERVAL_MS, PasswordChange, RefusalReason, SecurityMode, ServerUrl, SyncEngine,
-    SyncError, SyncListener, SyncReport, TokenSink, Tokens,
+    POLL_INTERVAL_MS, RefusalReason, SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener,
+    SyncReport, TokenSink, Tokens,
 };
 use serde_json::json;
-use support::{Device, NEW_PASSWORD, PASSWORD, unique_email};
+use support::{
+    Change, Device, NEW_PASSWORD, PASSWORD, change_password, complete_recovery, prepare_change,
+    unique_email,
+};
 use uuid::Uuid;
 
 fn server() -> (FakeServer, ServerUrl) {
@@ -1039,12 +1042,11 @@ async fn a_superseded_recovery_token_is_not_treated_as_an_expired_session() {
         .await
         .unwrap();
     fake.clear_requests();
-    let error = netkitty_sync::complete_recovery(
-        &replacement.api,
+    let error = complete_recovery(
+        &replacement,
         superseded,
         NEW_PASSWORD,
         SecurityMode::Password,
-        &replacement.device,
     )
     .await
     .err()
@@ -1206,16 +1208,12 @@ async fn change_password_rewraps_without_touching_items() {
     let before = fake.item(&vault, &id).unwrap().payload;
 
     let email = first.store().email().unwrap().unwrap();
-    let account_id = first.store().account_id().unwrap().unwrap();
-    let account_key = first.store().account_key().unwrap();
-    let generated = netkitty_sync::change_password(
-        &first.api,
-        PasswordChange {
+    let generated = change_password(
+        &first,
+        Change {
             email: &email,
             current_password: PASSWORD,
             held_secret_key: None,
-            account_id: &account_id,
-            account_key: &account_key,
             new_password: NEW_PASSWORD,
             new_mode: SecurityMode::Password,
         },
@@ -1245,17 +1243,13 @@ async fn switching_security_mode_is_a_password_change() {
     let (fake, url) = server();
     let (first, _) = pair(&fake, &url).await;
     let email = first.store().email().unwrap().unwrap();
-    let account_id = first.store().account_id().unwrap().unwrap();
-    let account_key = first.store().account_key().unwrap();
 
-    let generated = netkitty_sync::change_password(
-        &first.api,
-        PasswordChange {
+    let generated = change_password(
+        &first,
+        Change {
             email: &email,
             current_password: PASSWORD,
             held_secret_key: None,
-            account_id: &account_id,
-            account_key: &account_key,
             new_password: NEW_PASSWORD,
             new_mode: SecurityMode::PasswordAndSecretKey,
         },
@@ -1273,14 +1267,12 @@ async fn switching_security_mode_is_a_password_change() {
         .unwrap();
 
     // And back to password mode, using the held key to prove the current credentials.
-    netkitty_sync::change_password(
-        &first.api,
-        PasswordChange {
+    change_password(
+        &first,
+        Change {
             email: &email,
             current_password: NEW_PASSWORD,
             held_secret_key: Some(&generated),
-            account_id: &account_id,
-            account_key: &account_key,
             new_password: PASSWORD,
             new_mode: SecurityMode::Password,
         },
@@ -1325,12 +1317,11 @@ async fn recovery_in_secret_key_mode_rotates_everything() {
         ticket.account_key.expose_secret(),
         original_key.expose_secret()
     );
-    let (outcome, issued) = netkitty_sync::complete_recovery(
-        &lost.api,
+    let (outcome, issued) = complete_recovery(
+        &lost,
         ticket,
         NEW_PASSWORD,
         SecurityMode::PasswordAndSecretKey,
-        &lost.device,
     )
     .await
     .unwrap();
@@ -1798,4 +1789,337 @@ async fn engine_observes_remote_hlcs_for_later_local_writes() {
     let hlc = second.item(&local).unwrap().hlc.clone();
     assert_eq!((hlc.wall_ms, hlc.counter), (4_000_000_000_000, 10));
     let _: Uuid = local;
+}
+
+const MODES: [SecurityMode; 2] = [SecurityMode::Password, SecurityMode::PasswordAndSecretKey];
+
+fn commit_bodies(fake: &FakeServer, path: &str) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with(path))
+        .map(|request| request.body)
+        .collect()
+}
+
+/// An account with one host, and a device that holds a recovery ticket for it.
+async fn recovery_underway(
+    mode: SecurityMode,
+) -> (
+    FakeServer,
+    ServerUrl,
+    String,
+    Device,
+    netkitty_sync::RecoveryTicket,
+    Uuid,
+) {
+    let (fake, url) = server();
+    let email = unique_email();
+    let first = device("first", &fake, &url);
+    let secrets = first.register(&email, PASSWORD, mode).await;
+    let id = first.add_host("survives");
+    first.sync().await;
+    let replacement = device("replacement", &fake, &url);
+    let ticket = netkitty_sync::begin_recovery(&replacement.api, &email, &secrets.recovery_code)
+        .await
+        .unwrap();
+    (fake, url, email, replacement, ticket, id)
+}
+
+const RECOVER_COMPLETE: &str = "/v1/auth/recover/complete";
+const CHANGE_PASSWORD: &str = "/v1/auth/change-password";
+
+/// The server applied it and the answer never came, which is the case that used to take
+/// the new credentials with it. The repeat is refused, and what was saved is in force.
+#[tokio::test]
+async fn a_lost_answer_to_a_recovery_then_a_refused_retry_leaves_the_saved_credentials() {
+    for mode in MODES {
+        let (fake, url, email, replacement, ticket, id) = recovery_underway(mode).await;
+        let device_info = replacement.device.clone();
+        let mut prepared = netkitty_sync::prepare_recovery(&ticket, NEW_PASSWORD, mode).unwrap();
+        fake.clear_requests();
+        fake.lose_response_to(RECOVER_COMPLETE);
+
+        let error =
+            netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+                .await
+                .err()
+                .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: true }
+            ),
+            "{error}"
+        );
+        assert!(prepared.retryable() && prepared.outcome_unknown());
+
+        let error =
+            netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+                .await
+                .err()
+                .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: false }
+            ),
+            "a refused repeat proves nothing, so it must not look like nothing changed: {error}"
+        );
+        assert!(!prepared.retryable());
+
+        let bodies = commit_bodies(&fake, RECOVER_COMPLETE);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+
+        let saved = prepared.issued();
+        let fresh = device("fresh", &fake, &url);
+        fresh
+            .login(&email, NEW_PASSWORD, saved.secret_key.as_ref())
+            .await
+            .unwrap();
+        fresh.sync().await;
+        assert_eq!(fresh.label(&id).unwrap(), "survives");
+        assert!(
+            netkitty_sync::begin_recovery(&fresh.api, &email, &saved.recovery_code)
+                .await
+                .is_ok(),
+            "the saved code is the live one, so the retry rotated nothing"
+        );
+    }
+}
+
+/// The server never saw it, so the token is still good and the repeat goes through.
+#[tokio::test]
+async fn a_recovery_that_never_arrived_goes_through_on_the_retry_with_the_same_secrets() {
+    for mode in MODES {
+        let (fake, url, email, replacement, ticket, id) = recovery_underway(mode).await;
+        let device_info = replacement.device.clone();
+        let mut prepared = netkitty_sync::prepare_recovery(&ticket, NEW_PASSWORD, mode).unwrap();
+        fake.lose_request_to(RECOVER_COMPLETE);
+
+        let error =
+            netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+                .await
+                .err()
+                .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: true }
+            ),
+            "{error}"
+        );
+        netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+            .await
+            .unwrap();
+
+        let saved = prepared.issued();
+        let fresh = device("fresh", &fake, &url);
+        fresh
+            .login(&email, NEW_PASSWORD, saved.secret_key.as_ref())
+            .await
+            .unwrap();
+        fresh.sync().await;
+        assert_eq!(fresh.label(&id).unwrap(), "survives");
+        assert!(
+            netkitty_sync::begin_recovery(&fresh.api, &email, &saved.recovery_code)
+                .await
+                .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
+async fn preparing_a_recovery_sends_nothing() {
+    let (fake, url, email, _replacement, ticket, _) =
+        recovery_underway(SecurityMode::Password).await;
+    fake.clear_requests();
+
+    netkitty_sync::prepare_recovery(&ticket, NEW_PASSWORD, SecurityMode::PasswordAndSecretKey)
+        .unwrap();
+
+    assert!(fake.requests().is_empty());
+    device("still", &fake, &url)
+        .login(&email, PASSWORD, None)
+        .await
+        .unwrap();
+}
+
+/// A gateway's 5xx says nothing about the server behind it, here one that did not apply it.
+#[tokio::test]
+async fn a_server_error_during_a_commit_is_unknown_and_can_be_retried() {
+    let (fake, url, email, replacement, ticket, _) =
+        recovery_underway(SecurityMode::Password).await;
+    let device_info = replacement.device.clone();
+    let mut prepared =
+        netkitty_sync::prepare_recovery(&ticket, NEW_PASSWORD, SecurityMode::Password).unwrap();
+    fake.fail_next(502, "internal", None);
+    let error =
+        netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+            .await
+            .err()
+            .unwrap();
+    assert!(
+        matches!(
+            error,
+            SyncError::CredentialChangeUnknown { may_retry: true }
+        ),
+        "{error}"
+    );
+    netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+        .await
+        .unwrap();
+    device("fresh", &fake, &url)
+        .login(&email, NEW_PASSWORD, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_not_an_unknown_outcome_and_can_be_retried() {
+    let (fake, _url, _email, replacement, ticket, _) =
+        recovery_underway(SecurityMode::Password).await;
+    let device_info = replacement.device.clone();
+    let mut prepared =
+        netkitty_sync::prepare_recovery(&ticket, NEW_PASSWORD, SecurityMode::Password).unwrap();
+    fake.fail_next(429, "rate_limited", Some(1));
+    let error =
+        netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+            .await
+            .err()
+            .unwrap();
+    assert!(
+        matches!(&error, SyncError::Api(api) if api.status == 429),
+        "{error}"
+    );
+    assert!(prepared.retryable() && !prepared.outcome_unknown());
+    netkitty_sync::commit_recovery(&replacement.api, &ticket, &mut prepared, &device_info)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_commit_is_a_plain_failure() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    let email = first.store().email().unwrap().unwrap();
+
+    let error = change_password(
+        &first,
+        Change {
+            email: &email,
+            current_password: "not the password",
+            held_secret_key: None,
+            new_password: NEW_PASSWORD,
+            new_mode: SecurityMode::Password,
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, SyncError::Api(api) if api.status == 401),
+        "{error}"
+    );
+}
+
+async fn change_underway(
+    fake: &FakeServer,
+    url: &ServerUrl,
+    mode: SecurityMode,
+) -> (Device, String, netkitty_sync::PreparedPasswordChange) {
+    let (first, _) = pair(fake, url).await;
+    let email = first.store().email().unwrap().unwrap();
+    let prepared = prepare_change(
+        &first,
+        Change {
+            email: &email,
+            current_password: PASSWORD,
+            held_secret_key: None,
+            new_password: NEW_PASSWORD,
+            new_mode: mode,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        prepared.generated_secret_key().is_some(),
+        mode == SecurityMode::PasswordAndSecretKey,
+        "a new key exists before anything is sent"
+    );
+    assert!(
+        !first.api.prelogin(&email).await.unwrap().secret_key,
+        "preparing changes nothing"
+    );
+    (first, email, prepared)
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_a_password_change_then_a_refused_retry_leaves_the_saved_key() {
+    for mode in MODES {
+        let (fake, url) = server();
+        let (first, email, mut prepared) = change_underway(&fake, &url, mode).await;
+        fake.clear_requests();
+        fake.lose_response_to(CHANGE_PASSWORD);
+
+        let error = netkitty_sync::commit_password_change(&first.api, &mut prepared)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: true }
+            ),
+            "{error}"
+        );
+        let error = netkitty_sync::commit_password_change(&first.api, &mut prepared)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: false }
+            ),
+            "{error}"
+        );
+        let bodies = commit_bodies(&fake, CHANGE_PASSWORD);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+
+        device("second", &fake, &url)
+            .login(&email, NEW_PASSWORD, prepared.secret_key())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_password_change_that_never_arrived_goes_through_on_the_retry() {
+    for mode in MODES {
+        let (fake, url) = server();
+        let (first, email, mut prepared) = change_underway(&fake, &url, mode).await;
+        fake.lose_request_to(CHANGE_PASSWORD);
+
+        let error = netkitty_sync::commit_password_change(&first.api, &mut prepared)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: true }
+            ),
+            "{error}"
+        );
+        netkitty_sync::commit_password_change(&first.api, &mut prepared)
+            .await
+            .unwrap();
+
+        device("second", &fake, &url)
+            .login(&email, NEW_PASSWORD, prepared.secret_key())
+            .await
+            .unwrap();
+    }
 }

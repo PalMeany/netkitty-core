@@ -23,6 +23,15 @@ pub enum CoreError {
     WrongCredentials,
     #[error("the recovery code is wrong")]
     WrongRecoveryCode,
+    /// `complete_recovery` or `complete_password_change` sent the new credentials and no
+    /// clear answer came back, or the server took them and this device could not finish.
+    /// This is not a plain failure, because they may be in force, so the user must keep
+    /// what they saved. With `may_retry`, call the same function again with the same
+    /// object, which resends exactly the same thing and settles it. Otherwise tell the user
+    /// to sign in with the new credentials. If that is refused, nothing changed, and they
+    /// can start over with the old ones.
+    #[error("the server may or may not have applied the change")]
+    CredentialChangeUnknown { may_retry: bool },
     #[error("the password is too weak: {reason}")]
     WeakPassword { reason: String },
     /// The server offered KDF parameters outside the accepted bounds. Show this error
@@ -52,8 +61,9 @@ pub enum CoreError {
     NotFound,
     #[error("invalid input: {reason}")]
     InvalidInput { reason: String },
-    /// From signing in to another account, or registering on a device whose vault already
-    /// belongs to an account. Vaults do not merge: after the user agrees, call
+    /// From signing in to another account, recovering another account, or registering on a
+    /// device whose vault already belongs to an account. A vault that was never synced
+    /// counts. Vaults do not merge: after the user agrees, call
     /// [`crate::NetKittyCore::remove_vault_from_device`] and try again.
     #[error("this device has a local vault under another account")]
     LocalVaultExists,
@@ -204,6 +214,9 @@ impl From<SyncError> for CoreError {
             },
             SyncError::WrongCredentials => Self::WrongCredentials,
             SyncError::WrongRecoveryCode => Self::WrongRecoveryCode,
+            SyncError::CredentialChangeUnknown { may_retry } => {
+                Self::CredentialChangeUnknown { may_retry }
+            }
             SyncError::Crypto(crypto) => crypto.into(),
             SyncError::Model(model) => model.into(),
             SyncError::Store(reason) => Self::Internal { reason },

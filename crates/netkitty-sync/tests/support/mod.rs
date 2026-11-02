@@ -7,8 +7,10 @@ use netkitty_crypto::{AccountKey, SecretKey, random_uuid};
 use netkitty_model::{Host, Item, ItemData, Visibility, seal_item};
 use netkitty_store::Store;
 use netkitty_sync::{
-    ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, NewAccount, Platform, Result,
-    SecurityMode, ServerUrl, SyncEngine, SyncReport, login, register,
+    ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LoginOutcome, NewAccount, PasswordChange,
+    Platform, PreparedPasswordChange, RecoveryTicket, Result, SecurityMode, ServerUrl, SyncEngine,
+    SyncReport, commit_password_change, commit_recovery, login, prepare_password_change,
+    prepare_recovery, register,
 };
 use uuid::Uuid;
 
@@ -183,4 +185,64 @@ impl Device {
 /// A unique address, so that runs against a real server do not collide.
 pub fn unique_email() -> String {
     format!("user-{}@example.com", random_uuid().unwrap())
+}
+
+/// A password change, with the account taken from the device.
+pub struct Change<'a> {
+    pub email: &'a str,
+    pub current_password: &'a str,
+    pub held_secret_key: Option<&'a SecretKey>,
+    pub new_password: &'a str,
+    pub new_mode: SecurityMode,
+}
+
+/// Prepares a password change on `device`, which sends nothing but a prelogin.
+pub async fn prepare_change(
+    device: &Device,
+    change: Change<'_>,
+) -> netkitty_sync::Result<PreparedPasswordChange> {
+    let account_id = device.store().account_id().unwrap().unwrap();
+    let account_key = device.store().account_key().unwrap();
+    prepare_password_change(
+        &device.api,
+        PasswordChange {
+            email: change.email,
+            current_password: change.current_password,
+            held_secret_key: change.held_secret_key,
+            account_id: &account_id,
+            account_key: &account_key,
+            new_password: change.new_password,
+            new_mode: change.new_mode,
+        },
+    )
+    .await
+}
+
+/// A password change from start to finish, returning any generated key.
+pub async fn change_password(
+    device: &Device,
+    change: Change<'_>,
+) -> netkitty_sync::Result<Option<SecretKey>> {
+    let mut prepared = prepare_change(device, change).await?;
+    commit_password_change(&device.api, &mut prepared).await?;
+    Ok(prepared.generated_secret_key().map(SecretKey::duplicate))
+}
+
+/// The last two recovery steps, returning what the user was shown.
+pub async fn complete_recovery(
+    device: &Device,
+    ticket: RecoveryTicket,
+    new_password: &str,
+    mode: SecurityMode,
+) -> netkitty_sync::Result<(LoginOutcome, IssuedSecrets)> {
+    let mut prepared = prepare_recovery(&ticket, new_password, mode)?;
+    let outcome = commit_recovery(&device.api, &ticket, &mut prepared, &device.device).await?;
+    Ok((outcome, copy_of(prepared.issued())))
+}
+
+pub fn copy_of(issued: &IssuedSecrets) -> IssuedSecrets {
+    IssuedSecrets {
+        recovery_code: issued.recovery_code.duplicate(),
+        secret_key: issued.secret_key.as_ref().map(SecretKey::duplicate),
+    }
 }

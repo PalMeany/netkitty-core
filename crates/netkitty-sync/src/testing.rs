@@ -113,6 +113,8 @@ struct State {
     socket_close_code: Option<u16>,
     poisoned: Vec<String>,
     lose_next_response: bool,
+    lose_response_to: Option<String>,
+    lose_request_to: Option<String>,
 }
 
 /// A vault captured by [`FakeServer::backup_vault`].
@@ -732,6 +734,8 @@ impl FakeServer {
                 socket_close_code: None,
                 poisoned: Vec::new(),
                 lose_next_response: false,
+                lose_response_to: None,
+                lose_request_to: None,
             })),
         }
     }
@@ -896,6 +900,17 @@ impl FakeServer {
         self.state().lose_next_response = true;
     }
 
+    /// Like [`Self::lose_next_response`], for the next request whose URL ends in `path`.
+    pub fn lose_response_to(&self, path: &str) {
+        self.state().lose_response_to = Some(path.to_owned());
+    }
+
+    /// Fails the next request whose URL ends in `path` at the transport, before the server
+    /// sees it. To the client this looks the same as [`Self::lose_response_to`].
+    pub fn lose_request_to(&self, path: &str) {
+        self.state().lose_request_to = Some(path.to_owned());
+    }
+
     /// Captures a vault as a database backup would.
     pub fn backup_vault(&self, vault: &Uuid) -> FakeVaultBackup {
         let state = self.state();
@@ -947,10 +962,35 @@ impl FakeServer {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl HttpTransport for FakeServer {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let never_arrived = {
+            let mut state = self.state();
+            let matched = state
+                .lose_request_to
+                .as_deref()
+                .is_some_and(|path| request.url.ends_with(path));
+            if matched {
+                state.lose_request_to = None;
+            }
+            matched
+        };
+        if never_arrived {
+            return Err(TransportError("connection lost".to_owned()));
+        }
         let body = request.body.as_deref().map_or(&[][..], Vec::as_slice);
         let bearer = request.bearer.as_ref().map(|token| token.as_str());
         let (status, bytes, retry_after) = self.handle(request.method, &request.url, bearer, body);
-        if core::mem::take(&mut self.state().lose_next_response) {
+        let lose = {
+            let mut state = self.state();
+            let by_path = match &state.lose_response_to {
+                Some(path) => request.url.ends_with(path.as_str()),
+                None => false,
+            };
+            if by_path {
+                state.lose_response_to = None;
+            }
+            core::mem::take(&mut state.lose_next_response) || by_path
+        };
+        if lose {
             return Err(TransportError("connection lost".to_owned()));
         }
         Ok(HttpResponse {

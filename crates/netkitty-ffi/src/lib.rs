@@ -23,8 +23,8 @@ mod runtime;
 mod ssh;
 
 pub use crate::core::{
-    NetKittyCore, PendingRecovery, check_new_password, default_server_url, inspect_ssh_key,
-    is_valid_recovery_code, is_valid_secret_key, validate_server,
+    NetKittyCore, PendingPasswordChange, PendingRecovery, check_new_password, default_server_url,
+    inspect_ssh_key, is_valid_recovery_code, is_valid_secret_key, validate_server,
 };
 pub use error::CoreError;
 pub use foreign::{

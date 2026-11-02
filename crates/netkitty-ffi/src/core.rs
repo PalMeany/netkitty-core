@@ -12,9 +12,10 @@ use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::{
     ApiClient, DEFAULT_SERVER_URL, DeviceInfo, HttpTransport, IssuedSecrets, LiveSync,
-    LiveTransport, NewAccount, PasswordChange, Platform, RecoveryTicket, SecurityMode, ServerUrl,
-    SyncEngine, Tokens, begin_recovery, change_password, complete_recovery, delete_account, login,
-    register,
+    LiveTransport, NewAccount, PasswordChange, Platform, PreparedPasswordChange, PreparedRecovery,
+    RecoveryTicket, SecurityMode, ServerUrl, SyncEngine, Tokens, begin_recovery,
+    commit_password_change, commit_recovery, delete_account, login, prepare_password_change,
+    prepare_recovery, register,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -55,17 +56,61 @@ pub struct NetKittyCore {
     inner: Arc<Inner>,
 }
 
-/// A recovery that has passed its first step. Complete it with a new password, or drop it.
+struct RecoveryState {
+    ticket: RecoveryTicket,
+    prepared: Option<PreparedRecovery>,
+}
+
+/// A recovery that has passed its first step. Prepare it, complete it, or drop it to
+/// abandon it. After an unknown outcome, keep it: the same object is how to retry.
 #[derive(uniffi::Object)]
 pub struct PendingRecovery {
     email: String,
-    ticket: Mutex<Option<RecoveryTicket>>,
+    state: Mutex<Option<RecoveryState>>,
+}
+
+/// A password change that exists only on this device. Show [`Self::new_secret_key`], and
+/// then pass it to `complete_password_change`, or drop it to abandon it. After an unknown
+/// outcome, keep it: the same object is how to retry.
+#[derive(uniffi::Object)]
+pub struct PendingPasswordChange {
+    email: String,
+    prepared: Mutex<Option<PreparedPasswordChange>>,
+}
+
+#[uniffi::export]
+impl PendingPasswordChange {
+    /// A key made for this change, which only the user can keep. They must save it before
+    /// `complete_password_change`. `None` means the change makes no new key.
+    pub fn new_secret_key(&self) -> Option<String> {
+        locked(&self.prepared)
+            .as_ref()?
+            .generated_secret_key()
+            .map(|key| key.to_display_string().to_string())
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn used_already() -> CoreError {
+    CoreError::InvalidInput {
+        reason: "this has already been used".to_owned(),
+    }
+}
+
+fn shown_credentials(issued: &IssuedSecrets, pending: bool) -> IssuedCredentials {
+    IssuedCredentials {
+        recovery_code: issued.recovery_code.to_display_string().to_string(),
+        secret_key: issued
+            .secret_key
+            .as_ref()
+            .map(|key| key.to_display_string().to_string()),
+        verification_pending: pending,
+    }
 }
 
 fn utf8(bytes: Vec<u8>) -> Result<String, CoreError> {
@@ -115,6 +160,15 @@ impl Inner {
     fn store_secret_key(&self, email: &str, key: &SecretKey) -> Result<(), CoreError> {
         self.secrets
             .set(secret_key_name(email), key.expose_secret().to_vec())
+    }
+
+    /// Makes this device hold what the account uses now. A key left over from secret key
+    /// mode has to go, because sign-in always mixes in a held key.
+    fn keep_secret_key(&self, email: &str, key: Option<&SecretKey>) -> Result<(), CoreError> {
+        match key {
+            Some(key) => self.store_secret_key(email, key),
+            None => self.secrets.delete(secret_key_name(email)),
+        }
     }
 
     fn account_email(&self) -> Result<String, CoreError> {
@@ -170,14 +224,7 @@ impl Inner {
         if let Some(key) = &issued.secret_key {
             self.store_secret_key(email, key)?;
         }
-        Ok(IssuedCredentials {
-            recovery_code: issued.recovery_code.to_display_string().to_string(),
-            secret_key: issued
-                .secret_key
-                .as_ref()
-                .map(|key| key.to_display_string().to_string()),
-            verification_pending: pending,
-        })
+        Ok(shown_credentials(&issued, pending))
     }
 
     fn stop_live(&self) {
@@ -695,14 +742,15 @@ impl NetKittyCore {
         .await
     }
 
-    /// Changes the password, and switches security mode when `security` differs. Returns
-    /// a newly generated secret key to show once, if moving to secret key mode made one.
-    pub async fn change_password(
+    /// First step of changing the password, and the security mode when `security`
+    /// differs. Nothing changes on the server until `complete_password_change`, so the
+    /// user can save any new secret key first, whatever then happens to the connection.
+    pub async fn prepare_password_change(
         &self,
         current_password: String,
         new_password: String,
         security: AccountSecurity,
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<Arc<PendingPasswordChange>, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
             let current_password = Zeroizing::new(current_password);
@@ -714,7 +762,7 @@ impl NetKittyCore {
                 let id = store.account_id()?.ok_or(CoreError::NotInitialized)?;
                 (id, store.account_key()?)
             };
-            let generated = change_password(
+            let prepared = prepare_password_change(
                 &inner.remote().api,
                 PasswordChange {
                     email: &email,
@@ -727,16 +775,45 @@ impl NetKittyCore {
                 },
             )
             .await?;
-            if let Some(key) = &generated {
-                inner.store_secret_key(&email, key)?;
+            Ok(Arc::new(PendingPasswordChange {
+                email,
+                prepared: Mutex::new(Some(prepared)),
+            }))
+        })
+        .await
+    }
+
+    /// Sends a prepared password change. Any failure but
+    /// [`CoreError::CredentialChangeUnknown`] means nothing changed, and the user can start
+    /// over with the old password. After a `may_retry` failure or a rate limit, call this
+    /// again with the same object: it resends exactly the same thing.
+    pub async fn complete_password_change(
+        &self,
+        pending: Arc<PendingPasswordChange>,
+    ) -> Result<(), CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            let mut prepared = locked(&pending.prepared).take().ok_or_else(used_already)?;
+            let api = inner.remote().api.clone();
+            if let Err(error) = commit_password_change(&api, &mut prepared).await {
+                if prepared.retryable() {
+                    *locked(&pending.prepared) = Some(prepared);
+                }
+                return Err(error.into());
             }
-            Ok(generated.map(|key| key.to_display_string().to_string()))
+            inner
+                .keep_secret_key(&pending.email, prepared.secret_key())
+                .map_err(|_| CoreError::CredentialChangeUnknown { may_retry: false })
         })
         .await
     }
 
     /// First recovery step: checks the code with the server. The account key opens here,
     /// so nothing is lost if the user stops at this point.
+    ///
+    /// A device whose vault belongs to another account fails with
+    /// [`CoreError::LocalVaultExists`], which includes a vault that was never synced. The
+    /// user decides what to do about it here, before they choose a new password.
     pub async fn begin_recovery(
         &self,
         email: String,
@@ -746,41 +823,96 @@ impl NetKittyCore {
         on_runtime(async move {
             let code = RecoveryCode::parse(&Zeroizing::new(recovery_code))?;
             let ticket = begin_recovery(&inner.remote().api, &email, &code).await?;
+            inner.store().check_can_adopt(ticket.account_id)?;
             Ok(Arc::new(PendingRecovery {
                 email,
-                ticket: Mutex::new(Some(ticket)),
+                state: Mutex::new(Some(RecoveryState {
+                    ticket,
+                    prepared: None,
+                })),
             }))
         })
         .await
     }
 
-    /// Second recovery step: sets a new password and a new recovery code, and in secret
-    /// key mode a new secret key. Signs this device in and ends every other session.
-    pub async fn complete_recovery(
+    /// Second recovery step: makes a new recovery code, and in secret key mode a new secret
+    /// key, for a new password. It sends nothing. Show them, have the user confirm that
+    /// they are saved, and only then call `complete_recovery`. Calling this again replaces
+    /// them, so only the latest result counts, until a commit may have reached the server:
+    /// from then on this fails with [`CoreError::CredentialChangeUnknown`], because what
+    /// the user saved may be in force.
+    pub async fn prepare_recovery(
         &self,
         recovery: Arc<PendingRecovery>,
         new_password: String,
         security: AccountSecurity,
     ) -> Result<IssuedCredentials, CoreError> {
-        let inner = self.inner.clone();
         on_runtime(async move {
             let new_password = Zeroizing::new(new_password);
-            let ticket = locked(&recovery.ticket)
-                .take()
-                .ok_or(CoreError::InvalidInput {
-                    reason: "this recovery has already been used".to_owned(),
-                })?;
+            let mut guard = locked(&recovery.state);
+            let state = guard.as_mut().ok_or_else(used_already)?;
+            if state
+                .prepared
+                .as_ref()
+                .is_some_and(PreparedRecovery::outcome_unknown)
+            {
+                return Err(CoreError::CredentialChangeUnknown { may_retry: true });
+            }
+            let prepared = prepare_recovery(&state.ticket, &new_password, security.into())?;
+            let shown = shown_credentials(prepared.issued(), false);
+            state.prepared = Some(prepared);
+            Ok(shown)
+        })
+        .await
+    }
+
+    /// Last recovery step: puts the prepared credentials in force, signs this device in and
+    /// ends every other session. Any failure but [`CoreError::CredentialChangeUnknown`]
+    /// means nothing changed, and the user can start over with `begin_recovery` and the old
+    /// recovery code. After a `may_retry` failure or a rate limit, call this again with the
+    /// same object: it resends exactly the same thing, and never makes new secrets.
+    pub async fn complete_recovery(&self, recovery: Arc<PendingRecovery>) -> Result<(), CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            let RecoveryState { ticket, prepared } = {
+                let mut state = locked(&recovery.state);
+                let current = state.as_ref().ok_or_else(used_already)?;
+                if current.prepared.is_none() {
+                    return Err(CoreError::InvalidInput {
+                        reason: "prepare this recovery first".to_owned(),
+                    });
+                }
+                // Things may have changed since `begin_recovery`, such as a local vault
+                // created in the meantime.
+                inner.store().check_can_adopt(current.ticket.account_id)?;
+                state.take().ok_or_else(used_already)?
+            };
+            let mut prepared = prepared.ok_or_else(used_already)?;
             let remote = inner.remote();
-            let (outcome, issued) = complete_recovery(
-                &remote.api,
-                ticket,
-                &new_password,
-                security.into(),
-                &inner.device,
-            )
-            .await?;
-            inner.adopt(&recovery.email, outcome.account_id, &outcome.account_key)?;
-            inner.deliver(&recovery.email, issued, false)
+            let committed =
+                commit_recovery(&remote.api, &ticket, &mut prepared, &inner.device).await;
+            let outcome = match committed {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if prepared.retryable() {
+                        *locked(&recovery.state) = Some(RecoveryState {
+                            ticket,
+                            prepared: Some(prepared),
+                        });
+                    }
+                    return Err(error.into());
+                }
+            };
+            // The server has it now and the user holds the credentials, so whatever fails
+            // from here on is fixed by signing in.
+            let key = prepared.issued().secret_key.as_ref();
+            let finished = inner
+                .adopt(&recovery.email, outcome.account_id, &outcome.account_key)
+                .and_then(|()| inner.keep_secret_key(&recovery.email, key));
+            finished.map_err(|_| {
+                remote.api.clear_session();
+                CoreError::CredentialChangeUnknown { may_retry: false }
+            })
         })
         .await
     }

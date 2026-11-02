@@ -304,9 +304,13 @@ async fn recovery_replaces_credentials_and_signs_in() {
         .begin_recovery(address.clone(), issued.recovery_code.clone())
         .await
         .unwrap();
+    assert!(matches!(
+        second.core.complete_recovery(pending.clone()).await,
+        Err(CoreError::InvalidInput { .. })
+    ));
     let renewed = second
         .core
-        .complete_recovery(
+        .prepare_recovery(
             pending.clone(),
             "a brand new passphrase".to_owned(),
             AccountSecurity::PasswordAndSecretKey,
@@ -316,10 +320,19 @@ async fn recovery_replaces_credentials_and_signs_in() {
     assert_ne!(renewed.recovery_code, issued.recovery_code);
     assert_ne!(renewed.secret_key, issued.secret_key);
     assert!(renewed.secret_key.is_some());
+    second
+        .core
+        .complete_recovery(pending.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        second.core.complete_recovery(pending.clone()).await,
+        Err(CoreError::InvalidInput { .. })
+    ));
     assert!(matches!(
         second
             .core
-            .complete_recovery(pending, "again".to_owned(), AccountSecurity::Password)
+            .prepare_recovery(pending, "again".to_owned(), AccountSecurity::Password)
             .await,
         Err(CoreError::InvalidInput { .. })
     ));
@@ -342,16 +355,25 @@ async fn change_password_and_mode_through_the_surface() {
         )
         .await
         .unwrap();
-    let generated = first
+    let pending = first
         .core
-        .change_password(
+        .prepare_password_change(
             PASSWORD.to_owned(),
             "a new long passphrase".to_owned(),
             AccountSecurity::PasswordAndSecretKey,
         )
         .await
         .unwrap();
-    assert!(generated.unwrap().starts_with("NK1-"));
+    assert!(pending.new_secret_key().unwrap().starts_with("NK1-"));
+    first
+        .core
+        .complete_password_change(pending.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        first.core.complete_password_change(pending).await,
+        Err(CoreError::InvalidInput { .. })
+    ));
     assert_eq!(first.core.account().await.unwrap().email, address);
     assert_eq!(first.core.devices().await.unwrap().len(), 1);
 }
@@ -1568,4 +1590,550 @@ async fn cancelling_after_the_connect_returned_changes_nothing() {
     assert!(!connection.is_closed());
     connection.open_sftp().await.unwrap();
     connection.close().await.unwrap();
+}
+
+const NEW_PASSWORD: &str = "a brand new passphrase";
+
+async fn registered(
+    fake: &FakeServer,
+    security: AccountSecurity,
+) -> (App, String, IssuedCredentials) {
+    let first = app(fake);
+    let address = email();
+    let issued = first
+        .core
+        .register(address.clone(), PASSWORD.to_owned(), security, None)
+        .await
+        .unwrap();
+    first.core.save_host(new_host("kept", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    (first, address, issued)
+}
+
+/// A new Mac: a local vault from the first run, and then "forgot password".
+#[tokio::test]
+async fn recovering_on_a_device_with_a_local_vault_stops_before_anything_changes() {
+    let fake = FakeServer::new();
+    let (_first, address, issued) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let new_mac = app(&fake);
+    new_mac.core.create_local_vault().await.unwrap();
+    new_mac.core.save_host(new_host("local", "h", 22)).unwrap();
+
+    assert!(matches!(
+        new_mac
+            .core
+            .begin_recovery(address.clone(), issued.recovery_code.clone())
+            .await,
+        Err(CoreError::LocalVaultExists)
+    ));
+    assert_eq!(
+        new_mac.core.list_hosts().unwrap().len(),
+        1,
+        "nothing changed"
+    );
+
+    new_mac.core.remove_vault_from_device().await.unwrap();
+    let pending = new_mac
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .expect("the old code still works");
+    let renewed = new_mac
+        .core
+        .prepare_recovery(
+            pending.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    new_mac.core.complete_recovery(pending).await.unwrap();
+    new_mac.core.sync_now().await.unwrap();
+    assert_eq!(new_mac.core.list_hosts().unwrap()[0].label, "kept");
+
+    // A third device gets in with what was shown, end to end.
+    let third = app(&fake);
+    third
+        .core
+        .login(address, NEW_PASSWORD.to_owned(), renewed.secret_key)
+        .await
+        .unwrap();
+    third.core.sync_now().await.unwrap();
+    assert_eq!(third.core.list_hosts().unwrap()[0].label, "kept");
+}
+
+#[tokio::test]
+async fn a_local_vault_appearing_after_the_first_step_still_stops_the_commit() {
+    let fake = FakeServer::new();
+    let (_first, address, issued) = registered(&fake, AccountSecurity::Password).await;
+    let new_mac = app(&fake);
+    let pending = new_mac
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+    new_mac
+        .core
+        .prepare_recovery(
+            pending.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    new_mac.core.create_local_vault().await.unwrap();
+    fake.clear_requests();
+
+    assert!(matches!(
+        new_mac.core.complete_recovery(pending.clone()).await,
+        Err(CoreError::LocalVaultExists)
+    ));
+    assert!(fake.requests().is_empty(), "nothing reached the server");
+
+    // The recovery survives, for the user to clear the way and go on.
+    new_mac.core.remove_vault_from_device().await.unwrap();
+    new_mac.core.complete_recovery(pending).await.unwrap();
+    assert!(new_mac.core.status().unwrap().signed_in);
+}
+
+const BOTH_MODES: [AccountSecurity; 2] = [
+    AccountSecurity::Password,
+    AccountSecurity::PasswordAndSecretKey,
+];
+
+fn commit_bodies(fake: &FakeServer, path: &str) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with(path))
+        .map(|request| request.body)
+        .collect()
+}
+
+const RECOVER_COMPLETE: &str = "/v1/auth/recover/complete";
+const CHANGE_PASSWORD: &str = "/v1/auth/change-password";
+
+/// The server applied it and the answer was lost.
+#[tokio::test]
+async fn a_lost_recovery_answer_then_a_refused_retry_leaves_what_was_shown_in_force() {
+    for security in BOTH_MODES {
+        let fake = FakeServer::new();
+        let (_first, address, issued) = registered(&fake, security).await;
+        let new_mac = app(&fake);
+        let pending = new_mac
+            .core
+            .begin_recovery(address.clone(), issued.recovery_code.clone())
+            .await
+            .unwrap();
+        let renewed = new_mac
+            .core
+            .prepare_recovery(pending.clone(), NEW_PASSWORD.to_owned(), security)
+            .await
+            .unwrap();
+        fake.clear_requests();
+        fake.lose_response_to(RECOVER_COMPLETE);
+
+        assert!(matches!(
+            new_mac.core.complete_recovery(pending.clone()).await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: true })
+        ));
+        assert!(!new_mac.core.status().unwrap().signed_in);
+
+        // New secrets now could replace the ones in force, so this has to refuse.
+        assert!(matches!(
+            new_mac
+                .core
+                .prepare_recovery(pending.clone(), "other".to_owned(), security)
+                .await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: true })
+        ));
+
+        assert!(matches!(
+            new_mac.core.complete_recovery(pending.clone()).await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: false })
+        ));
+        let bodies = commit_bodies(&fake, RECOVER_COMPLETE);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+        assert!(matches!(
+            new_mac.core.complete_recovery(pending).await,
+            Err(CoreError::InvalidInput { .. })
+        ));
+
+        // Exactly what the error tells the UI to do.
+        new_mac
+            .core
+            .login(address.clone(), NEW_PASSWORD.to_owned(), renewed.secret_key)
+            .await
+            .unwrap();
+        new_mac.core.sync_now().await.unwrap();
+        assert_eq!(new_mac.core.list_hosts().unwrap()[0].label, "kept");
+
+        // And the code that was shown is the live one, so nothing rotated twice.
+        let later = app(&fake);
+        later
+            .core
+            .begin_recovery(address, renewed.recovery_code)
+            .await
+            .unwrap();
+    }
+}
+
+/// The server never saw it, so the single use token is still good.
+#[tokio::test]
+async fn a_recovery_that_never_arrived_goes_through_on_the_retry_with_the_same_secrets() {
+    for security in BOTH_MODES {
+        let fake = FakeServer::new();
+        let (_first, address, issued) = registered(&fake, security).await;
+        let new_mac = app(&fake);
+        let pending = new_mac
+            .core
+            .begin_recovery(address.clone(), issued.recovery_code.clone())
+            .await
+            .unwrap();
+        let renewed = new_mac
+            .core
+            .prepare_recovery(pending.clone(), NEW_PASSWORD.to_owned(), security)
+            .await
+            .unwrap();
+        fake.lose_request_to(RECOVER_COMPLETE);
+
+        assert!(matches!(
+            new_mac.core.complete_recovery(pending.clone()).await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: true })
+        ));
+        new_mac.core.complete_recovery(pending).await.unwrap();
+        assert!(new_mac.core.status().unwrap().signed_in);
+        new_mac.core.sync_now().await.unwrap();
+        assert_eq!(new_mac.core.list_hosts().unwrap()[0].label, "kept");
+
+        let third = app(&fake);
+        third
+            .core
+            .login(address.clone(), NEW_PASSWORD.to_owned(), renewed.secret_key)
+            .await
+            .unwrap();
+        let later = app(&fake);
+        later
+            .core
+            .begin_recovery(address, renewed.recovery_code)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_commit_the_server_refused_changes_nothing_and_the_user_can_start_over() {
+    let fake = FakeServer::new();
+    let (_first, address, issued) = registered(&fake, AccountSecurity::Password).await;
+    let device = app(&fake);
+    let stale = device
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+    device
+        .core
+        .prepare_recovery(
+            stale.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    // A second recovery replaces the first token.
+    let current = device
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        device.core.complete_recovery(stale).await,
+        Err(CoreError::WrongCredentials)
+    ));
+    device
+        .core
+        .prepare_recovery(
+            current.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    device.core.complete_recovery(current).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_latest_prepared_credentials_count() {
+    let fake = FakeServer::new();
+    let (_first, address, issued) = registered(&fake, AccountSecurity::Password).await;
+    let device = app(&fake);
+    let pending = device
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code)
+        .await
+        .unwrap();
+    let replaced = device
+        .core
+        .prepare_recovery(
+            pending.clone(),
+            "a passphrase changed in time".to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    let latest = device
+        .core
+        .prepare_recovery(
+            pending.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    assert_ne!(replaced.recovery_code, latest.recovery_code);
+    device.core.complete_recovery(pending).await.unwrap();
+
+    let later = app(&fake);
+    assert!(
+        later
+            .core
+            .begin_recovery(address.clone(), replaced.recovery_code)
+            .await
+            .is_err()
+    );
+    later
+        .core
+        .begin_recovery(address, latest.recovery_code)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_a_password_change_then_a_refused_retry_keeps_the_new_key() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let pending = first
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    let shown = pending.new_secret_key().expect("shown before any commit");
+    fake.clear_requests();
+    fake.lose_response_to(CHANGE_PASSWORD);
+
+    assert!(matches!(
+        first.core.complete_password_change(pending.clone()).await,
+        Err(CoreError::CredentialChangeUnknown { may_retry: true })
+    ));
+    assert_eq!(pending.new_secret_key().as_ref(), Some(&shown));
+    assert!(matches!(
+        first.core.complete_password_change(pending).await,
+        Err(CoreError::CredentialChangeUnknown { may_retry: false })
+    ));
+    let bodies = commit_bodies(&fake, CHANGE_PASSWORD);
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+
+    let second = app(&fake);
+    second
+        .core
+        .login(address, NEW_PASSWORD.to_owned(), Some(shown))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_password_change_that_never_arrived_goes_through_on_the_retry_with_the_same_key() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let pending = first
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    let shown = pending.new_secret_key().expect("shown before any commit");
+    fake.lose_request_to(CHANGE_PASSWORD);
+
+    assert!(matches!(
+        first.core.complete_password_change(pending.clone()).await,
+        Err(CoreError::CredentialChangeUnknown { may_retry: true })
+    ));
+    first.core.complete_password_change(pending).await.unwrap();
+
+    // This device now holds the key, and so does anyone who saved what was shown.
+    first.core.logout().await.unwrap();
+    first
+        .core
+        .login(address.clone(), NEW_PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+    let second = app(&fake);
+    second
+        .core
+        .login(address, NEW_PASSWORD.to_owned(), Some(shown))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preparing_a_password_change_changes_nothing_until_it_completes() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let pending = first
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.new_secret_key(), None);
+
+    let second = app(&fake);
+    second
+        .core
+        .login(address.clone(), PASSWORD.to_owned(), None)
+        .await
+        .expect("the old password still works");
+    second.core.logout().await.unwrap();
+
+    first.core.complete_password_change(pending).await.unwrap();
+    assert!(matches!(
+        second.core.login(address, PASSWORD.to_owned(), None).await,
+        Err(CoreError::WrongCredentials)
+    ));
+}
+
+#[tokio::test]
+async fn a_wrong_current_password_is_a_plain_failure_and_changes_nothing() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let pending = first
+        .core
+        .prepare_password_change(
+            "not the password".to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        first.core.complete_password_change(pending).await,
+        Err(CoreError::WrongCredentials)
+    ));
+    let second = app(&fake);
+    second
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+}
+
+/// Sign-in always mixes in a held key, so one left behind would lock this device out.
+#[tokio::test]
+async fn leaving_secret_key_mode_by_password_change_drops_the_held_key() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let pending = first
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    first.core.complete_password_change(pending).await.unwrap();
+    first.core.logout().await.unwrap();
+
+    first
+        .core
+        .login(address, NEW_PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn leaving_secret_key_mode_by_recovery_drops_the_held_key() {
+    let fake = FakeServer::new();
+    let (first, address, issued) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let pending = first
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code)
+        .await
+        .unwrap();
+    first
+        .core
+        .prepare_recovery(
+            pending.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    first.core.complete_recovery(pending).await.unwrap();
+    first.core.logout().await.unwrap();
+
+    first
+        .core
+        .login(address, NEW_PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+}
+
+/// `register` stays one step, and this pins down what that costs: the email, and in secret
+/// key mode the account, but no vault data.
+#[tokio::test]
+async fn a_lost_answer_to_register_keeps_the_local_vault() {
+    for security in [
+        AccountSecurity::Password,
+        AccountSecurity::PasswordAndSecretKey,
+    ] {
+        let fake = FakeServer::new();
+        let device = app(&fake);
+        device.core.create_local_vault().await.unwrap();
+        device.core.save_host(new_host("mine", "h", 22)).unwrap();
+        let address = email();
+        fake.lose_response_to("/v1/auth/register");
+
+        assert!(matches!(
+            device
+                .core
+                .register(address.clone(), PASSWORD.to_owned(), security, None)
+                .await,
+            Err(CoreError::Network { .. })
+        ));
+        assert_eq!(device.core.list_hosts().unwrap().len(), 1);
+        assert!(matches!(
+            device
+                .core
+                .register(address.clone(), PASSWORD.to_owned(), security, None)
+                .await,
+            Err(CoreError::Server { status: 409, .. })
+        ));
+        assert_eq!(device.core.list_hosts().unwrap().len(), 1);
+
+        let signing_in = device.core.login(address, PASSWORD.to_owned(), None).await;
+        match security {
+            AccountSecurity::Password => {
+                signing_in.unwrap();
+                assert_eq!(device.core.sync_now().await.unwrap().pushed, 1);
+            }
+            AccountSecurity::PasswordAndSecretKey => {
+                assert!(matches!(signing_in, Err(CoreError::SecretKeyRequired)));
+                assert_eq!(device.core.list_hosts().unwrap().len(), 1);
+            }
+        }
+    }
 }

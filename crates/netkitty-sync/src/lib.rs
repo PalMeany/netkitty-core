@@ -25,9 +25,10 @@ mod sqlite;
 pub mod testing;
 
 pub use account::{
-    IssuedSecrets, LoginOutcome, NewAccount, PasswordChange, RecoveryTicket, RegisterOutcome,
-    SecurityMode, begin_recovery, change_password, complete_recovery, delete_account, login,
-    register,
+    IssuedSecrets, LoginOutcome, NewAccount, PasswordChange, PreparedPasswordChange,
+    PreparedRecovery, RecoveryTicket, RegisterOutcome, SecurityMode, begin_recovery,
+    commit_password_change, commit_recovery, delete_account, login, prepare_password_change,
+    prepare_recovery, register,
 };
 pub use client::{ApiClient, TokenSink};
 pub use engine::{RefusalReason, RefusedItem, SyncEngine, SyncReport};

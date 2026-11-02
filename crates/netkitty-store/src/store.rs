@@ -288,12 +288,21 @@ impl Store {
     /// local-only vault under a different account refuses, since accepting would orphan
     /// that vault; the caller has to resolve that with the user first.
     pub fn adopt_account(&mut self, account_id: Uuid, account_key: &AccountKey) -> Result<()> {
-        match self.account_id()? {
-            Some(existing) if existing != account_id => return Err(StoreError::LocalVaultExists),
-            Some(_) => {}
-            None => self.meta_set(KEY_ACCOUNT, &account_id.to_string())?,
+        self.check_can_adopt(account_id)?;
+        if self.account_id()?.is_none() {
+            self.meta_set(KEY_ACCOUNT, &account_id.to_string())?;
         }
         self.unlock(account_key)
+    }
+
+    /// What [`Self::adopt_account`] would refuse, for flows that must know before they
+    /// change anything on the server. A vault that never left this device still has its
+    /// own account ID, so it counts as another account.
+    pub fn check_can_adopt(&self, account_id: Uuid) -> Result<()> {
+        match self.account_id()? {
+            Some(existing) if existing != account_id => Err(StoreError::LocalVaultExists),
+            _ => Ok(()),
+        }
     }
 
     /// Unlocks with the `account_key` from the `SecretStore`, decrypting every item into
