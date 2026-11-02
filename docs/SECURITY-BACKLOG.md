@@ -3,6 +3,36 @@
 What is known and left open on purpose, with the reason. Anything here is a decision rather
 than an oversight, and each entry says what would end it.
 
+## Deferred
+
+### F5: rollback manifest
+
+A fresh device accepts an old version of an item, and an edit there seals it again under a new
+HLC (see `crypto.md`, Threat model). Closing that needs a signed manifest of versions that a
+new device can check. Until then, rollback protection holds only on devices that saw the
+newer version.
+
+### F6: key rotation
+
+A password change, recovery, mode switch or device revocation leaves `account_key` and
+`vault_key` as they are. **Required before M4 team revocation**, since removing a member means
+nothing unless the keys they held stop opening new data.
+
+### F23: change-password keeping the caller's tokens
+
+A password change ends other sessions and leaves the caller's in place, so the device making
+the change keeps tokens issued under the old password.
+
+## Server residual risks
+
+- **F10.** Memory is bounded per account and not globally, so many accounts can add up. A
+  global budget is the next step.
+- **F11.** A distributed attacker can still reach the per-email cap, which also blocks the
+  owner of that address.
+- All rate limits except the mail throttles are per process, so N instances allow N times the
+  rate.
+- `register` timing with verification on is not equalized.
+
 ## Accepted advisories
 
 ### RUSTSEC-2023-0071: `rsa` timing side channel (Marvin)

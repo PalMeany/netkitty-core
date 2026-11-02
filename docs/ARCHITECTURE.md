@@ -81,6 +81,35 @@ feeds a platform terminal widget. Terminal emulation is not in the core.
 Platform capabilities reach the core through foreign traits rather than direct calls:
 `SecretStore`, `HostKeyVerifier`, `AuthPrompter`, and `TerminalDelegate`.
 
+## Client surface
+
+The surface lives in `crates/netkitty-ffi/src/core.rs` and `crates/netkitty-wasm/src/client.rs`.
+These calls are easy to miss, because each exists for a situation a client has to recognise.
+
+| Situation | FFI | WASM |
+| --- | --- | --- |
+| The server offered KDF settings the device does not know (`KdfChanged`, `kdf_changed`). Ask whether the user changed their password elsewhere | `accept_kdf_change()`, then sign in again | `login(…, savedState, true)` |
+| The account left secret key mode on another device and this one still holds a key | `clear_secret_key()` | Nothing is held between sign-ins |
+| The vault is stranded: mistyped address, lapsed verification, account deleted elsewhere | `detach_from_server()`, then register | Not needed: no vault exists before an account |
+| The verification mail is lost | `resend_verification(email)` | `resendVerification(email)` |
+| A picker in change-password or recovery needs a default | `status().security` | `accountSecurity()` |
+| Abandoning a registration | Drop the object, which leaves nothing behind | Do nothing |
+| A terminal or SFTP open should stop | Pass a `CancelHandle` and cancel it | Not applicable |
+| Secrets for one item are needed | Always in the record | `getItem(id, true)` |
+| Locking with writes neither pushed nor exported (`unsynced_writes`) | Not applicable: SQLite keeps them | Sync or `exportState`, or `lock(true)` |
+
+While live sync runs, local writes go up on their own, two seconds after they stop. A sync the
+server rate limited is a report with `rate_limited`, not a failure. A failed live sync carries
+a stable `code` next to its message.
+
+An account usually has one vault, and has two when a second device signed in before the first
+had uploaded. Reads cover every vault. New items go to the lowest ID among the vaults the
+account owns, so every device picks the same one. Vaults do not merge, since each item is
+bound to its vault and another device may still be writing to the old one.
+
+The web client cannot reach a server on IPv6 loopback: `http://[::1]` cannot be written as a
+CSP source. Use `http://127.0.0.1` or `http://localhost`.
+
 ## Public instance
 
 | Host | Serves |

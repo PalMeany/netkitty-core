@@ -1,8 +1,9 @@
 # Cryptography (normative)
 
-The server must never be able to read vault contents, even if it is fully compromised
-or actively malicious. This spec defines how. Do not add a primitive or change a
-format without updating this file.
+The API server must never be able to read vault contents, even if it is fully compromised
+or actively malicious. That holds for native clients. The web client is weaker, because
+it runs code from a server: see [Threat model](#threat-model). This spec defines how. Do not
+add a primitive or change a format without updating this file.
 
 ## Primitives
 
@@ -239,7 +240,7 @@ them back if the server's response is lost. See "Issuing credentials" in
 
 ## Threat model
 
-Protected against: a server or database compromise reading vault contents, a TLS proxy
+Protected against: an API server or database compromise reading vault contents, a TLS proxy
 reading vault contents, KDF downgrade, ciphertext swapping, item rollback on a device
 that has seen a newer version, forged deletions.
 
@@ -247,6 +248,22 @@ Not protected against, in v1:
 
 - **A compromised client device.** Malware with access to an unlocked app can read
   everything.
+- **Whoever serves the web client.** "Fully compromised server" above means the API server,
+  seen from a native client. Whoever controls the hosting of the web vault, its CDN or its
+  deploy pipeline can serve code that captures the password and everything it opens, and no
+  client-side measure stops that.
+- **Rollback on a device that saw nothing newer.** Replay protection compares with the
+  version a device holds. A fresh device has nothing to compare with, so it accepts an old
+  version, and an edit there seals that version again under a new HLC, which then reaches the
+  other devices as the newest. Protection holds only on devices that saw the newer version.
+- **Old key material.** Nothing rotates keys. A password change, recovery, mode switch or
+  device revocation leaves `account_key` and `vault_key` as they are. So moving to secret key
+  mode does not protect against a server that kept the old wrapped key, because guessing
+  the old password against it still opens the same `account_key`. A revoked device that kept
+  its keys can still read anything it can get.
+- **A TLS proxy that guesses.** A proxy cannot read the vault, but it sees `auth_key`,
+  `recovery_auth` and tokens, so it can use a session, and in password mode it can guess
+  against `auth_key` offline just as a server can.
 - **Weak passwords in password mode.** A stolen database permits offline guessing against
   `wrapped_account_key`. Argon2id slows this down but cannot stop it for a weak password,
   so clients must enforce a strength check at registration. Secret key mode closes this. The
@@ -255,9 +272,21 @@ Not protected against, in v1:
   binary, so nothing is looked up over the network. It adds about 2.6 MB to the WASM file,
   0.9 MB gzipped.
 - **Server omission.** The server can withhold updates or show different devices
-  different states. There is no signed log in v1.
+  different states. There is no signed log in v1. Withholding can also put security state
+  back, not only hide it: leaving out a newer `known_host`, or an identity or key change,
+  keeps a device on the older one, and leaving out a tombstone keeps a deleted key alive.
 - **Metadata.** The server sees the email, device names and platforms, IP addresses,
-  item counts, padded sizes and sync timing.
+  item counts, padded sizes and sync timing, plus each item's `rev`, `deleted` flag and
+  `updated_at`.
+
+What is left open on purpose is listed in [SECURITY-BACKLOG.md](SECURITY-BACKLOG.md).
+
+### Locking
+
+Locking drops decrypted items, keys, tokens and any registration, recovery or password
+change in progress. It does not close open SSH sessions or forwards, because an idle
+auto-lock must not kill running jobs, and the UI hides them until unlocked. Their keys are in
+memory inside the session, so an open session is outside what a lock protects.
 
 ## Implementation requirements
 

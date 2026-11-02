@@ -133,6 +133,23 @@ itself, and the server hashes it before storing it. Clients follow
 With verification on, the mail links to `{NETKITTY_WEB_URL}/verify-email#token=…`, and
 accounts still unverified after 24 hours are deleted.
 
+An email must be a plain `local@domain`. The server refuses quoted local parts, domain
+literals and anything else a mail library could read as more than one address.
+
+### `POST /v1/auth/resend-verification`
+
+No authentication. Request `{ "email": "…" }`.
+
+- `204` with an empty body for any well-formed email, whether the account is pending,
+  verified, unknown or throttled, with verification on or off, so this reveals nothing.
+- `400 invalid_request` for a malformed body or email.
+- `413 quota_exceeded` over 64 KiB.
+- `429 rate_limited`, sharing the `register` class.
+
+Only a pending account gets mail, at most 6 per pending account including the first, and at
+least 60 seconds apart. Earlier links keep working. Links expire with the account, 24 hours
+after it was created, and a resend does not extend that.
+
 ### `POST /v1/auth/verify-email`
 
 Request `{ "token": "…" }`. Response `204`. A bad token returns `400 invalid_request`.
@@ -272,7 +289,20 @@ clamped to 1000.
 Only the newest revision of each item is returned, ordered by `seq`. A client repeats
 the call with `next_since` until `has_more` is false, then stores the cursor.
 
-An empty page returns `next_since = since`.
+An empty page returns `next_since = since`. A page is also capped at 4 MiB of payload, so it
+can hold fewer items than `limit` with `has_more: true`, and it always holds at least one
+item. That limit, `max_page_bytes`, is not published in `/v1/instance`.
+
+A client reads the rows of a page one at a time. A row with a payload that does not decode,
+or with a field that does not parse, costs that item and nothing else: the client refuses it
+as tampered, by its `id` if that can be read, and the cursor moves past it. The fields around
+the rows have to parse. The same goes for the results of a batch and the rows of
+`GET /v1/vaults`. A vault that cannot be read is not a reason to create another one.
+
+A `seq` reused after a database restore can land below a device's cursor, and a server cannot
+always tell that it was restored. So a client also pulls each vault from `0` at most once a
+day, on launch if that is due, and reconciles as below. One such pull moves every item in the
+vault, so it costs about 6 KB per item per device per day.
 
 Tombstones are kept for 90 days. A `since` older than that horizon returns
 `410 resync_required`, and the client refetches from `0` and reconciles. `410` fires only
@@ -393,5 +423,8 @@ reconnects in a tight loop: after any drop it waits out the polling interval fir
 
 The server rejects oversized bodies before parsing them, and rate limits by IP and by
 account. `prelogin`, `login`, `register` and `recover` have stricter limits than sync.
+Each account has 16 in-flight request slots and a pull or push costs 4, so a client sending
+too much at once gets `429 rate_limited`. A client treats that as a pause and not as a failed
+sync: what finished stays, and it waits out `Retry-After` before trying again.
 `register`, `login` and `recover` also cost server CPU through Argon2id, so concurrency
 on them is bounded.
