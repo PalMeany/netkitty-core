@@ -123,6 +123,7 @@ impl SyncError {
     pub fn code(&self) -> &str {
         match self {
             Self::Api(api) => api.code.as_str(),
+            Self::Transport(error) if error.is_timeout() => "timeout",
             Self::Transport(_) => "network",
             Self::SessionExpired => "session_expired",
             Self::NotSignedIn => "not_signed_in",

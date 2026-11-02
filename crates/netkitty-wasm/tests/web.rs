@@ -1101,3 +1101,136 @@ async fn the_security_mode_and_a_resent_mail() {
             .any(|request| request.path == "/v1/auth/resend-verification")
     );
 }
+
+#[wasm_bindgen_test]
+async fn secrets_stay_out_of_listings_and_survive_an_edit() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "secrets@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let data = js(json!({
+        "label": "laptop", "algorithm": "ed25519", "public_openssh": "ssh-ed25519 AAAA",
+        "private_openssh": "PRIVATE", "passphrase": "PHRASE", "fingerprint_sha256": "SHA256:x",
+    }));
+    let id = web.create_item("ssh_key".to_owned(), data).unwrap();
+
+    let listed = web.items(None, None).unwrap();
+    let text = String::from(JSON::stringify(&listed).unwrap());
+    assert!(!text.contains("PRIVATE") && !text.contains("PHRASE"));
+    let plain = json_of(&web.get_item(id.clone(), None).unwrap());
+    assert_eq!(plain["data"].get("private_openssh"), None);
+
+    let mut edited = plain["data"].clone();
+    edited["label"] = json!("renamed");
+    web.update_item(id.clone(), js(edited)).unwrap();
+    let full = json_of(&web.get_item(id.clone(), Some(true)).unwrap());
+    assert_eq!(full["data"]["label"], "renamed");
+    assert_eq!(full["data"]["private_openssh"], "PRIVATE");
+    assert_eq!(full["data"]["passphrase"], "PHRASE");
+
+    let mut cleared = full["data"].clone();
+    cleared["passphrase"] = Value::Null;
+    web.update_item(id.clone(), js(cleared)).unwrap();
+    let full = json_of(&web.get_item(id, Some(true)).unwrap());
+    assert_eq!(
+        full["data"]
+            .get("passphrase")
+            .cloned()
+            .unwrap_or(Value::Null),
+        Value::Null
+    );
+}
+
+#[wasm_bindgen_test]
+async fn a_write_blocks_lock_until_it_is_exported_or_pushed() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "pending@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let host = js(json!({ "label": "unsynced", "address": "h" }));
+    web.create_item("host".to_owned(), host).unwrap();
+
+    let error = web.lock(None).unwrap_err();
+    assert_eq!(code_of(&error), "unsynced_writes");
+    assert_eq!(
+        Reflect::get(&error, &"pendingCount".into())
+            .unwrap()
+            .as_f64(),
+        Some(1.0)
+    );
+    assert!(web.is_unlocked());
+
+    web.export_state().unwrap();
+    web.lock(None).unwrap();
+    assert!(!web.is_unlocked());
+}
+
+/// Stands in for a server that takes a request and never answers.
+fn silent_fetch() -> JsValue {
+    let global = js_sys::global();
+    let original = Reflect::get(&global, &"fetch".into()).unwrap();
+    let silent = js_sys::Function::new_with_args(
+        "request",
+        "return new Promise((_, reject) => request.signal.addEventListener('abort', \
+         () => reject(new Error('aborted'))));",
+    );
+    Reflect::set(&global, &"fetch".into(), &silent).unwrap();
+    original
+}
+
+fn restore_fetch(original: &JsValue) {
+    Reflect::set(&js_sys::global(), &"fetch".into(), original).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn a_silent_server_times_out_with_a_code() {
+    let original = silent_fetch();
+    let url = ServerUrl::parse("https://silent.test").unwrap();
+    let web = NetKittyClient::with_request_timeout(url, 20);
+    let error = web
+        .login(
+            "a@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    restore_fetch(&original);
+    assert_eq!(code_of(&error), "timeout");
+}
+
+/// A server that never answered may still have acted, so nothing can be said to be unchanged.
+#[wasm_bindgen_test]
+async fn a_timeout_during_a_commit_is_an_unknown_outcome() {
+    let original = silent_fetch();
+    let url = ServerUrl::parse("https://silent.test").unwrap();
+    let web = NetKittyClient::with_request_timeout(url, 20);
+    web.prepare_registration(
+        "commit@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    let error = web.complete_registration().await.err().unwrap();
+    restore_fetch(&original);
+    assert_eq!(code_of(&error), "credential_change_unknown");
+    assert!(may_retry(&error));
+}

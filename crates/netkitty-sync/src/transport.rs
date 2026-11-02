@@ -82,6 +82,19 @@ impl fmt::Debug for HttpResponse {
 #[error("{0}")]
 pub struct TransportError(pub String);
 
+const TIMED_OUT: &str = "the request timed out";
+
+impl TransportError {
+    /// The server took too long. It may have acted on the request all the same.
+    pub fn timed_out() -> Self {
+        Self(TIMED_OUT.to_owned())
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.0 == TIMED_OUT
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait HttpTransport: MaybeSendSync {

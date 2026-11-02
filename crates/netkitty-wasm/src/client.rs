@@ -233,6 +233,17 @@ impl NetKittyClient {
         }
     }
 
+    /// Builds a client on the real `fetch`, with a short request timeout, for tests.
+    #[doc(hidden)]
+    pub fn with_request_timeout(server: ServerUrl, timeout_ms: i32) -> Self {
+        Self::with_transports(
+            server,
+            Arc::new(FetchTransport::with_timeout(timeout_ms)),
+            Arc::new(BrowserLive),
+            "test".to_owned(),
+        )
+    }
+
     /// The vault ID, for tests that act as the server.
     #[doc(hidden)]
     pub fn vault_id_for_tests(&self) -> Result<Uuid, JsValue> {
@@ -321,7 +332,7 @@ impl NetKittyClient {
         };
         Ok(Self::with_transports(
             server,
-            Arc::new(FetchTransport),
+            Arc::new(FetchTransport::default()),
             Arc::new(BrowserLive),
             device_name,
         ))

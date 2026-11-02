@@ -21,12 +21,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 96 * 1024 * 1024;
 
 fn describe(error: &reqwest::Error) -> TransportError {
+    if error.is_timeout() {
+        return TransportError::timed_out();
+    }
     // `without_url` keeps query strings out of messages. They hold no secrets today, but
     // nothing here should depend on that.
     let phase = if error.is_connect() {
         "could not connect"
-    } else if error.is_timeout() {
-        "timed out"
     } else {
         "request failed"
     };

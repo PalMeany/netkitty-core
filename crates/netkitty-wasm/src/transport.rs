@@ -1,6 +1,6 @@
 //! `fetch` and `WebSocket`, as globals so that this works in pages, workers and Node.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use async_trait::async_trait;
@@ -15,7 +15,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    CloseEvent, MessageEvent, Request, RequestInit, RequestRedirect, Response, WebSocket,
+    AbortController, CloseEvent, MessageEvent, Request, RequestInit, RequestRedirect, Response,
+    WebSocket,
 };
 use zeroize::Zeroizing;
 
@@ -26,15 +27,75 @@ extern "C" {
 
     #[wasm_bindgen(js_name = setTimeout)]
     fn set_timeout(callback: &Function, milliseconds: i32) -> JsValue;
+
+    #[wasm_bindgen(js_name = clearTimeout)]
+    fn clear_timeout(timer: &JsValue);
 }
+
+/// As for native HTTP. Without one, a server that accepts a request and never answers would
+/// hang the caller for ever.
+const REQUEST_TIMEOUT_MS: i32 = 60_000;
 
 fn failed(what: &str) -> TransportError {
     TransportError(what.to_owned())
 }
 
 /// HTTP over the global `fetch`.
-#[derive(Debug, Default)]
-pub(crate) struct FetchTransport;
+#[derive(Debug)]
+pub(crate) struct FetchTransport {
+    timeout_ms: i32,
+}
+
+impl Default for FetchTransport {
+    fn default() -> Self {
+        Self::with_timeout(REQUEST_TIMEOUT_MS)
+    }
+}
+
+impl FetchTransport {
+    pub(crate) fn with_timeout(timeout_ms: i32) -> Self {
+        Self { timeout_ms }
+    }
+}
+
+/// Aborts a request once its time is up, unless dropped first.
+struct AbortTimer {
+    timer: JsValue,
+    expired: Rc<Cell<bool>>,
+    _callback: Closure<dyn FnMut()>,
+}
+
+impl AbortTimer {
+    fn start(controller: AbortController, milliseconds: i32) -> Self {
+        let expired = Rc::new(Cell::new(false));
+        let fired = expired.clone();
+        let callback = Closure::new(move || {
+            fired.set(true);
+            controller.abort();
+        });
+        let timer = set_timeout(callback.as_ref().unchecked_ref(), milliseconds);
+        Self {
+            timer,
+            expired,
+            _callback: callback,
+        }
+    }
+
+    /// The error for a failed step, which is a timeout if this is what stopped it.
+    fn failure(&self, otherwise: &str) -> TransportError {
+        if self.expired.get() {
+            TransportError::timed_out()
+        } else {
+            failed(otherwise)
+        }
+    }
+}
+
+impl Drop for AbortTimer {
+    fn drop(&mut self) {
+        clear_timeout(&self.timer);
+    }
+}
 
 #[async_trait(?Send)]
 impl HttpTransport for FetchTransport {
@@ -43,6 +104,10 @@ impl HttpTransport for FetchTransport {
         init.set_method(request.method.as_str());
         // A 307 or 308 repeats the body, so a login must not follow one.
         init.set_redirect(RequestRedirect::Error);
+        let controller =
+            AbortController::new().map_err(|_| failed("could not start the request"))?;
+        init.set_signal(Some(&controller.signal()));
+        let timer = AbortTimer::start(controller, self.timeout_ms);
         if let Some(body) = &request.body {
             let bytes = Uint8Array::from(body.as_slice());
             init.set_body(&bytes);
@@ -62,7 +127,7 @@ impl HttpTransport for FetchTransport {
         }
         let response: Response = JsFuture::from(global_fetch(&js_request))
             .await
-            .map_err(|_| failed("could not reach the server"))?
+            .map_err(|_| timer.failure("could not reach the server"))?
             .unchecked_into();
         let status = response.status();
         let retry_after = response
@@ -76,7 +141,7 @@ impl HttpTransport for FetchTransport {
             .map_err(|_| failed("could not read the response"))?;
         let buffer = JsFuture::from(buffer)
             .await
-            .map_err(|_| failed("could not read the response"))?;
+            .map_err(|_| timer.failure("could not read the response"))?;
         Ok(HttpResponse {
             status,
             retry_after,
