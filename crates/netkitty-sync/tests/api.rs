@@ -6,6 +6,7 @@ mod support;
 #[path = "support/bridge.rs"]
 mod bridge;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -15,10 +16,13 @@ use futures::channel::oneshot;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::testing::FakeServer;
 use netkitty_sync::{
-    ApiClient, ApiCode, HttpTransport, LiveMode, LiveSync, LiveTransport, SecurityMode, ServerUrl,
-    SyncEngine, SyncError, SyncListener, SyncReport,
+    ApiClient, ApiCode, HttpRequest, HttpTransport, LiveMode, LiveSync, LiveTransport, Method,
+    SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport,
 };
 use support::{Device, PASSWORD, unique_email};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
 fn http() -> Arc<dyn HttpTransport> {
     Arc::new(ReqwestTransport::new().unwrap())
@@ -168,4 +172,54 @@ async fn tungstenite_sees_close_code_4401() {
         netkitty_sync::EventFrame::Closed(Some(4401)),
         "a closed socket keeps saying so"
     );
+}
+
+/// Answers every connection with `reply`, and returns the port and what it was sent.
+async fn one_reply_server(reply: Vec<u8>) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, Ordering::SeqCst);
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (port, connections)
+}
+
+fn post(port: u16) -> HttpRequest {
+    HttpRequest {
+        method: Method::Post,
+        url: format!("http://127.0.0.1:{port}/v1/auth/login"),
+        bearer: None,
+        body: Some(Zeroizing::new(br#"{"auth_key":"secret"}"#.to_vec())),
+    }
+}
+
+/// A 307 re-sends the body, so following one hands the login to whoever `Location` names,
+/// past the check that the server URL is https.
+#[tokio::test]
+async fn a_redirect_is_an_error_and_is_not_followed() {
+    let (other, reached) =
+        one_reply_server(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec()).await;
+    let reply = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{other}/collect\r\n\
+         content-length: 0\r\n\r\n"
+    );
+    let (origin, _) = one_reply_server(reply.into_bytes()).await;
+
+    let transport = ReqwestTransport::new().unwrap();
+    assert!(transport.send(post(origin)).await.is_err());
+    assert_eq!(reached.load(Ordering::SeqCst), 0, "not followed");
 }

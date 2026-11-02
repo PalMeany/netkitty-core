@@ -29,6 +29,7 @@ web-sys = { version = "0.3.107", features = [
     "MessageEvent",
     "Request",
     "RequestInit",
+    "RequestRedirect",
     "Response",
     "WebSocket",
 ] }

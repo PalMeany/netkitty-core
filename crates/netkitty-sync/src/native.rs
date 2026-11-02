@@ -46,6 +46,9 @@ impl ReqwestTransport {
     pub fn new() -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            // A 307 or 308 repeats the body, so following one sends a login to whatever
+            // `Location` names, past the check that the server URL is https.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("netkitty-core/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| describe(&error))?;
@@ -71,6 +74,11 @@ impl HttpTransport for ReqwestTransport {
                 .body(body.to_vec());
         }
         let response = builder.send().await.map_err(|error| describe(&error))?;
+        if response.status().is_redirection() {
+            return Err(TransportError(
+                "the server answered with a redirect".to_owned(),
+            ));
+        }
         let status = response.status().as_u16();
         let retry_after = response
             .headers()

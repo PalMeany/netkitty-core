@@ -14,7 +14,9 @@ use netkitty_sync::{
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{CloseEvent, MessageEvent, Request, RequestInit, Response, WebSocket};
+use web_sys::{
+    CloseEvent, MessageEvent, Request, RequestInit, RequestRedirect, Response, WebSocket,
+};
 use zeroize::Zeroizing;
 
 #[wasm_bindgen]
@@ -39,6 +41,8 @@ impl HttpTransport for FetchTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let init = RequestInit::new();
         init.set_method(request.method.as_str());
+        // A 307 or 308 repeats the body, so a login must not follow one.
+        init.set_redirect(RequestRedirect::Error);
         if let Some(body) = &request.body {
             let bytes = Uint8Array::from(body.as_slice());
             init.set_body(&bytes);
