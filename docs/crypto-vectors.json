@@ -1,0 +1,315 @@
+{
+  "aad": {
+    "expected": {
+      "account_key": "netkitty/v1/account-key|11111111-2222-4333-8444-555555555555",
+      "item": "netkitty/v1/item|66666666-7777-4888-9999-aaaaaaaaaaaa|bbbbbbbb-cccc-4ddd-aeee-ffffffffffff",
+      "recovery_wrap": "netkitty/v1/recovery-wrap|11111111-2222-4333-8444-555555555555",
+      "vault_key": "netkitty/v1/vault-key|11111111-2222-4333-8444-555555555555|66666666-7777-4888-9999-aaaaaaaaaaaa",
+      "vault_meta": "netkitty/v1/vault-meta|66666666-7777-4888-9999-aaaaaaaaaaaa",
+      "x25519": "netkitty/v1/x25519|11111111-2222-4333-8444-555555555555"
+    },
+    "ids": {
+      "account_id": "11111111-2222-4333-8444-555555555555",
+      "item_id": "bbbbbbbb-cccc-4ddd-aeee-ffffffffffff",
+      "vault_id": "66666666-7777-4888-9999-aaaaaaaaaaaa"
+    }
+  },
+  "description": "Fixed inputs and expected outputs for docs/crypto.md. Any implementation must reproduce every `expected` value. Hex fields end in _hex, base64url fields in _b64 or are named as on the wire. Envelope vectors use fixed nonces for reproducibility only; real encryption must use a fresh random nonce.",
+  "envelope": [
+    {
+      "aad": "netkitty/v1/vault-meta|66666666-7777-4888-9999-aaaaaaaaaaaa",
+      "expected": {
+        "envelope_b64": "AQABAgMEBQYHCAkKCwwNDg8QERITFBUWF369aEYQ0kiBA2f8iEddQr4",
+        "envelope_hex": "01000102030405060708090a0b0c0d0e0f10111213141516177ebd684610d248810367fc88475d42be"
+      },
+      "key_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "name": "empty plaintext",
+      "nonce_hex": "000102030405060708090a0b0c0d0e0f1011121314151617",
+      "plaintext_hex": ""
+    },
+    {
+      "aad": "netkitty/v1/item|66666666-7777-4888-9999-aaaaaaaaaaaa|bbbbbbbb-cccc-4ddd-aeee-ffffffffffff",
+      "expected": {
+        "envelope_b64": "ARcWFRQTEhEQAPDg0MCwoJCAcGBQQDAgEKN1pS2XUn9RRbanozA8Mcxq4CkkFh5aeB47S67Asg",
+        "envelope_hex": "01171615141312111000f0e0d0c0b0a0908070605040302010a375a52d97527f5145b6a7a3303c31cc6ae02924161e5a781e3b4baec0b2"
+      },
+      "key_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "name": "short plaintext with item aad",
+      "nonce_hex": "171615141312111000f0e0d0c0b0a0908070605040302010",
+      "plaintext_hex": "68656c6c6f206e65746b69747479"
+    },
+    {
+      "aad": "netkitty/v1/account-key|11111111-2222-4333-8444-555555555555",
+      "expected": {
+        "envelope_b64": "Aaurq6urq6urq6urq6urq6urq6urq6urq4KF8jrxb4gxFtm4uu7047z0NIIRYUwLP9dKHR0REoPtRDS2NwyhcDIV3ad0vU65dA",
+        "envelope_hex": "01abababababababababababababababababababababababab8285f23af16f883116d9b8baeef4e3bcf4348211614c0b3fd74a1d1d111283ed4434b6370ca1703215dda774bd4eb974"
+      },
+      "key_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+      "name": "32-byte key wrap",
+      "nonce_hex": "abababababababababababababababababababababababab",
+      "plaintext_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    }
+  ],
+  "hierarchy": {
+    "account_key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "description": "One account, end to end, with fixed nonces. master_key to wrap_key to account_key to vault_key to one item.",
+    "item_envelope": "AQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBTcoLLpqeV1w9_1tBi0i6ZHFzjae5jjU6oqTKfjyex5APbmNJNZltJ_adEh09Tsv3CGTOalstUnUQvz78Moc-HSyvAAkvK5g1YsLsp2L9IfR6xRJFO6MtiHh3BHC-qIce1h7ohnWPfIlRlGe5I7bQKCPZnTBFS4_UHVBy4NjCeQm1iHvjQPNeSS24P4gYCVSj_Mmt3Zeth_vxp1EtsmjblQ6mVqGlCgJpFZ_z2eChIebPn8tnG_Z0UAx2jJqjCP3uDjTLJW0kbFVkKZhdJAw0yLuEp9MxI2oMg41lS5fU7xS1rSLPxDMfCctMaMZvNoaJuJIwMxLHR06AtTNxVshffWIqjJjbI28Yv3FbXh_UE3h",
+    "item_plaintext": "{\"schema\":1,\"kind\":\"host\",\"hlc\":{\"wall_ms\":1793620800000,\"counter\":0,\"device\":\"11111111-2222-4333-8444-555555555555\"},\"deleted\":false,\"data\":{\"label\":\"example\",\"address\":\"192.0.2.1\",\"port\":22}}",
+    "master_key_hex": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+    "meta_envelope": "AQYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBjKBw9jWwFLF6-LWZBtDwyK9lBqh7W1Nxff-PCfbsRv7zqVemkcmS_J-EfRUJwg",
+    "meta_plaintext": "{\"schema\":1,\"name\":\"Personal\"}",
+    "public_key_hex": "c687135f1e118c6f85eaefea7e4a840fc1f73614d16a39b2b02674ab022cc131",
+    "recovery_code_hex": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "recovery_wrapped_account_key": "AQICAgICAgICAgICAgICAgICAgICAgICAlL4flxsCTkmTtOz4NROkvkvEIovMG7vxamIlQd3Ary-Fbmi8lNji832BIVsx-LNSg",
+    "vault_key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "wrapped_account_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAVIpikWf7wWwuc-ls1Vy_3x3LaMNL0qWjavq6JSl2MSh3714op7l97tCWkkx3ZGJtw",
+    "wrapped_private_key": "AQQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBIjuypo9m6vTCpajTACiJpNS6z_uuQ-OMkZ7qb3_ggacz7LIhdCkGiDqHElJJqKV5g",
+    "wrapped_vault_key": "AQMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA3hfPocET5nbB3rODhlvMRMaXZME9okJvrfRsg4gVF2uCy1pL3VayymkoFCwll96JQ",
+    "x25519_private_key_hex": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+  },
+  "kdf": [
+    {
+      "expected": {
+        "stretched_key_hex": "0d1a3c6523c8f06e4e0af9c515aa5b5448cfebd6838f2d52c3d8b6ef8ddc3c2e"
+      },
+      "m_kib": 65536,
+      "name": "defaults, ascii password",
+      "p": 1,
+      "password": "correct horse battery staple",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "t": 3
+    },
+    {
+      "expected": {
+        "stretched_key_hex": "a3eaeba89d069458afff8b7d965ea12de292418ded91b305cb494aa56d361b50"
+      },
+      "m_kib": 32768,
+      "name": "minimum bounds",
+      "p": 1,
+      "password": "correct horse battery staple",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "t": 2
+    },
+    {
+      "expected": {
+        "stretched_key_hex": "e79aa0f1f52113b64d3a5c767fcb8612fbbfa8ba4c8ced81fff2545296be148b"
+      },
+      "m_kib": 32768,
+      "name": "parallelism 2, 32-byte salt",
+      "p": 2,
+      "password": "correct horse battery staple",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "t": 2
+    },
+    {
+      "expected": {
+        "stretched_key_hex": "cac781484fb81afd56b2e4fba5cd12a902198db7ee4cdb65c90841fc21a11416"
+      },
+      "m_kib": 32768,
+      "name": "NFKC: ligature U+FB01 stretches like fi",
+      "p": 1,
+      "password": "ﬁsh and chips",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "t": 2
+    },
+    {
+      "expected": {
+        "stretched_key_hex": "cac781484fb81afd56b2e4fba5cd12a902198db7ee4cdb65c90841fc21a11416"
+      },
+      "m_kib": 32768,
+      "name": "NFKC: plain fi, same result as the previous vector",
+      "p": 1,
+      "password": "fish and chips",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "t": 2
+    },
+    {
+      "expected": {
+        "stretched_key_hex": "240e0e3de2e3287f19ab0fe75c981830f54bfe51939f429adcaaa6fe9b11557c"
+      },
+      "m_kib": 32768,
+      "name": "NFKC: composed and decomposed e-acute agree",
+      "p": 1,
+      "password": "café au lait",
+      "salt_hex": "ffeeddccbbaa99887766554433221100",
+      "t": 2
+    },
+    {
+      "expected": {
+        "stretched_key_hex": "62b8ee0c777173f36fe4bb1f0f6bac913ae2683449e9d8701f5c53fdff058baf"
+      },
+      "m_kib": 32768,
+      "name": "non-ascii password",
+      "p": 1,
+      "password": "пароль-кошка-猫",
+      "salt_hex": "ffeeddccbbaa99887766554433221100",
+      "t": 2
+    }
+  ],
+  "padding": [
+    {
+      "expected": {
+        "marker_offset": 0,
+        "padded_len": 256,
+        "padded_sha256_hex": "84cd11fd4d28f21c91b609d25791cf1d47658bcde950faefdcf9b00d2ce89e43"
+      },
+      "fill_byte": 65,
+      "name": "empty",
+      "plaintext_len": 0
+    },
+    {
+      "expected": {
+        "marker_offset": 1,
+        "padded_len": 256,
+        "padded_sha256_hex": "9816980325e4676865421ecbf5581520ecbda8852518adbd95fd13be824ce76d"
+      },
+      "fill_byte": 65,
+      "name": "one byte",
+      "plaintext_len": 1
+    },
+    {
+      "expected": {
+        "marker_offset": 255,
+        "padded_len": 256,
+        "padded_sha256_hex": "4c3b8f5f15e144258af331a69df79c9e79983c0b47489082c91146888b329775"
+      },
+      "fill_byte": 65,
+      "name": "one short of a block",
+      "plaintext_len": 255
+    },
+    {
+      "expected": {
+        "marker_offset": 256,
+        "padded_len": 512,
+        "padded_sha256_hex": "ac4424229739c4a7b3ace505de0c380858422245d3ef10e979e12987ddf78a19"
+      },
+      "fill_byte": 65,
+      "name": "exact block grows by a block",
+      "plaintext_len": 256
+    },
+    {
+      "expected": {
+        "marker_offset": 257,
+        "padded_len": 512,
+        "padded_sha256_hex": "60fe895c006074003b386adfa692d9f06f257bea3ddd79958b70524e50936e48"
+      },
+      "fill_byte": 65,
+      "name": "one over a block",
+      "plaintext_len": 257
+    },
+    {
+      "expected": {
+        "marker_offset": 100,
+        "padded_len": 256,
+        "padded_sha256_hex": "4a549ae74eb1a40f6ea6db76b82e192b9a639234b84e304a6b56f493866174ec"
+      },
+      "fill_byte": 0,
+      "name": "zero fill keeps the marker unambiguous",
+      "plaintext_len": 100
+    }
+  ],
+  "padding_invalid": [
+    {
+      "name": "empty",
+      "padded_hex": ""
+    },
+    {
+      "name": "not a multiple of 256",
+      "padded_hex": "800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "all zero",
+      "padded_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "wrong marker",
+      "padded_hex": "41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141810000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "padding longer than one block",
+      "padded_hex": "4141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141418000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "recovery": [
+    {
+      "expected": {
+        "display": "B9D5M-PJTB9-D5MPJ-TB9D5-MPJTB-9D5MP-JTB9D-5MPJT-B9D5M-PJTB9-D0",
+        "recovery_auth_b64": "vbBQQt4XUIc5PxMM4S5H995x1Ur2YTlMNA3TTPfoMoo",
+        "recovery_auth_hex": "bdb05042de175087393f130ce12e47f7de71d54af661394c340dd34cf7e8328a",
+        "recovery_auth_sha256_hex": "8dc001d193fdc0599084593944dc537f7c68e2a79e2d39237f1edb3002b7eac5",
+        "recovery_key_hex": "89671b6d4a2fc23c1c4b9e722d2d97bb075e9c67bce2c0c621dece0be83a2d85"
+      },
+      "name": "fixed code",
+      "recovery_code_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    },
+    {
+      "expected": {
+        "display": "000G4-0R40M-30E20-9185G-R38E1-W8124-GK2GA-HC5RR-34D1P-70X3R-FG",
+        "recovery_auth_b64": "_aOlM-ZsUAEVVUHy88kw3pZYlWODP1fckd52PuPSXHg",
+        "recovery_auth_hex": "fda3a533e66c5001155541f2f3c930de96589563833f57dc91de763ee3d25c78",
+        "recovery_auth_sha256_hex": "261314714d43ca3e8c475dc1c7d94e8bf3471880c280da116711f7d78e288995",
+        "recovery_key_hex": "c5e0a3cbd97bde8c2313371f92566b6e79c00eacf231ad39b09722ce01a01501"
+      },
+      "name": "counting code",
+      "recovery_code_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    }
+  ],
+  "security_modes": [
+    {
+      "expected": {
+        "auth_key_b64": "xajtaWJQgy1jQu4gchwePcenJTowbN-ihoB7f8K_oSQ",
+        "auth_key_hex": "c5a8ed696250832d6342ee20721c1e3dc7a7253a306cdfa286807b7fc2bfa124",
+        "master_key_hex": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+        "wrap_key_hex": "43aa64083c81e2c2e46ff1665aff1454472884b33374685843cb97844ceb2a44"
+      },
+      "name": "password mode",
+      "stretched_key_hex": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+    },
+    {
+      "expected": {
+        "auth_key_b64": "0Q3mHEQcR3Ir8QX4rzzK921FNICTlFUBseK4oio6t3c",
+        "auth_key_hex": "d10de61c441c47722bf105f8af3ccaf76d45348093945501b1e2b8a22a3ab777",
+        "master_key_hex": "3ff478fb049933fb0119086c0e77a03c720dab7d153c2d09e2f40dcf33481184",
+        "secret_key_display": "NK1-008J4-CT4AN-K7F24-SNAXW-SQFEZ-W0128-HK8HA-PCXW8-K6NBQ-K6XXV-ZG",
+        "wrap_key_hex": "4ceb7784b15c964c6f2110059e674abc97c16fc8b1699fe2015415e655a2ac77"
+      },
+      "name": "password and secret key mode",
+      "secret_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "stretched_key_hex": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+    },
+    {
+      "expected": {
+        "auth_key_b64": "gmGUv9KK93AM2ciUzb7WqiIKkJpOhduzW3zGbJ4WMlA",
+        "auth_key_hex": "826194bfd28af7700cd9c894cdbed6aa220a909a4e85dbb35b7cc66c9e163250",
+        "master_key_hex": "46b9560ba12fd3d047856c77fc3e114c7d88df37ce90cb7e11c76600fb2f06e6",
+        "secret_key_display": "NK1-00000-00000-00000-00000-00000-00000-00000-00000-00000-00000-00",
+        "wrap_key_hex": "de44c273ebc9068e457114a43d3bbfcd48d4b46f701f48b52661064175b9e6af"
+      },
+      "name": "secret key display, all zero",
+      "secret_key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "stretched_key_hex": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+    },
+    {
+      "expected": {
+        "auth_key_b64": "Fy_2FH4hCYs8fwzmjBwWYxHHeO-JDQ3y5Y1y6r3pJtY",
+        "auth_key_hex": "172ff6147e21098b3c7f0ce68c1c166311c778ef890d0df2e58d72eabde926d6",
+        "master_key_hex": "7759a0893264505c129e43e6de07e432146c7f1febe8adc887489888b27b1493",
+        "secret_key_display": "NK1-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZG",
+        "wrap_key_hex": "5a30fc82ea3cf213a6b7d33adc90242aff97210dcf65d81ae50aba02f28dcc22"
+      },
+      "name": "secret key display, all ones",
+      "secret_key_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "stretched_key_hex": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+    }
+  ],
+  "version": 1,
+  "x25519": [
+    {
+      "expected": {
+        "public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+      },
+      "name": "RFC 7748 alice",
+      "private_key_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    }
+  ]
+}

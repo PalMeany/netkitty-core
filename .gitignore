@@ -1,0 +1,4 @@
+/target
+/build
+*.xcframework
+.DS_Store

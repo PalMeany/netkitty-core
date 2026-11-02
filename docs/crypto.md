@@ -63,6 +63,12 @@ the key to every new device.
 to the server. It is displayed as Crockford base32 in groups of five with the prefix
 `NK1-`, and entered by hand or by QR code on a new device.
 
+The Crockford form encodes most significant bit first, so 32 bytes give 52 symbols with
+four zero padding bits at the end, and the last group has two symbols. There is no check
+symbol. Display is uppercase. Parsers ignore case, hyphens and whitespace, read `O` as
+`0` and `I` or `L` as `1`, reject `U`, and reject non-zero padding bits. The `NK1-` prefix
+is optional on input.
+
 Switching mode is a password change: re-derive `master_key` and re-wrap `account_key`.
 
 **`kdf.secret_key` from the server is only a hint.** A malicious server could report
