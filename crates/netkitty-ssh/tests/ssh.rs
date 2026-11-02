@@ -369,8 +369,7 @@ async fn a_host_key_signed_with_sha1_is_refused() {
         prompt.clone(),
     )
     .await
-    .err()
-    .expect("no algorithm in common");
+    .expect_err("no algorithm in common");
     assert!(matches!(error, SshError::Connect(_)), "{error}");
     assert_eq!(prompt.times_asked(), 0);
 }

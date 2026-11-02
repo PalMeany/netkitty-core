@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn the_largest_class_fits_the_default_item_limit_once_sealed() {
-        assert!(LARGEST_CLASS + MIN_ENVELOPE_LEN <= 65536);
+        const { assert!(LARGEST_CLASS + MIN_ENVELOPE_LEN <= 65536) };
     }
 
     #[test]
