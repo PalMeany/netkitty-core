@@ -1,0 +1,797 @@
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use netkitty_ssh::{
+    AuthMethod, CancelToken, ConnectOptions, DynamicForward, EntryKind, KnownHosts, LocalForward,
+    MemoryKnownHosts, PtyOptions, RemoteForward, ShellEvent, ShellSession, SshError, connect,
+    generate_ed25519, inspect_private_key,
+};
+use support::{
+    KEY_PASSPHRASE, PASSWORD, Prompt, TestServer, USER, fixture, key_options, logged_in,
+    password_options,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn connect_with(
+    options: ConnectOptions,
+    known: Arc<MemoryKnownHosts>,
+    prompt: Arc<Prompt>,
+) -> netkitty_ssh::Result<netkitty_ssh::Session> {
+    connect(options, known, prompt).await
+}
+
+#[tokio::test]
+async fn password_auth() {
+    let server = TestServer::start("host_a").await;
+    let session = connect_with(
+        password_options(&server, PASSWORD),
+        Arc::default(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap();
+    assert!(!session.is_closed());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn wrong_password_is_rejected() {
+    let server = TestServer::start("host_a").await;
+    let error = connect_with(
+        password_options(&server, "wrong"),
+        Arc::default(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SshError::AuthFailed), "{error}");
+}
+
+#[tokio::test]
+async fn public_key_auth_with_every_algorithm() {
+    let server = TestServer::start("host_a").await;
+    for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+        let session = connect_with(
+            key_options(&server, &fixture(name), None),
+            Arc::default(),
+            Prompt::answering(true),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn encrypted_private_key_needs_its_passphrase() {
+    let server = TestServer::start("host_a").await;
+    let pem = fixture("id_encrypted");
+    let session = connect_with(
+        key_options(&server, &pem, Some(KEY_PASSPHRASE)),
+        Arc::default(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+
+    for passphrase in [None, Some("wrong")] {
+        let error = connect_with(
+            key_options(&server, &pem, passphrase),
+            Arc::default(),
+            Prompt::answering(true),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SshError::InvalidKey), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_key_is_rejected() {
+    let server = TestServer::start("host_a").await;
+    let generated = generate_ed25519("unauthorized").unwrap();
+    let error = connect_with(
+        key_options(&server, &generated.private_openssh, None),
+        Arc::default(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SshError::AuthFailed), "{error}");
+}
+
+#[test]
+fn inspects_and_generates_keys() {
+    for (name, algorithm) in [
+        ("id_ed25519", "ed25519"),
+        ("id_ecdsa", "ecdsa"),
+        ("id_rsa", "rsa"),
+    ] {
+        let info = inspect_private_key(&fixture(name), None).unwrap();
+        assert_eq!(info.algorithm, algorithm);
+        assert!(info.fingerprint_sha256.starts_with("SHA256:"));
+        let public = fixture(&format!("{name}.pub"));
+        let blob = public.split_whitespace().nth(1).unwrap();
+        assert!(info.public_openssh.contains(blob), "{name}");
+    }
+    assert!(matches!(
+        inspect_private_key("not a key", None),
+        Err(SshError::InvalidKey)
+    ));
+
+    let generated = generate_ed25519("laptop").unwrap();
+    assert_eq!(generated.info.algorithm, "ed25519");
+    assert_eq!(
+        inspect_private_key(&generated.private_openssh, None).unwrap(),
+        generated.info
+    );
+}
+
+#[test]
+fn debug_output_never_contains_credentials() {
+    let secret = "hunter2-do-not-log";
+    let options = ConnectOptions {
+        host: "h".to_owned(),
+        port: 22,
+        username: "u".to_owned(),
+        auth: AuthMethod::Password(Zeroizing::new(secret.to_owned())),
+        keepalive_secs: None,
+    };
+    assert!(!format!("{options:?}").contains(secret));
+    let generated = generate_ed25519("k").unwrap();
+    assert!(!format!("{generated:?}").contains("PRIVATE KEY"));
+}
+
+#[tokio::test]
+async fn first_use_accept_stores_the_key_and_stops_asking() {
+    let server = TestServer::start("host_a").await;
+    let known = Arc::new(MemoryKnownHosts::default());
+    let prompt = Prompt::answering(true);
+
+    let session = connect_with(
+        password_options(&server, PASSWORD),
+        known.clone(),
+        prompt.clone(),
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+
+    assert_eq!(prompt.times_asked(), 1);
+    let asked = prompt.asked.lock().unwrap()[0].clone();
+    assert_eq!(asked.host, "127.0.0.1");
+    assert_eq!(asked.port, server.address.port());
+    assert_eq!(asked.algorithm, "ssh-ed25519");
+    assert!(asked.fingerprint_sha256.starts_with("SHA256:"));
+    let entries = known.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].public_key, asked.public_key);
+
+    let expected_blob = fixture("host_a.pub");
+    assert!(expected_blob.contains(&entries[0].public_key));
+
+    let session = connect_with(
+        password_options(&server, PASSWORD),
+        known.clone(),
+        prompt.clone(),
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+    assert_eq!(prompt.times_asked(), 1, "a trusted key is not asked about");
+    assert_eq!(known.entries().len(), 1);
+}
+
+#[tokio::test]
+async fn declining_a_new_host_stops_the_connection_and_stores_nothing() {
+    let server = TestServer::start("host_a").await;
+    let known = Arc::new(MemoryKnownHosts::default());
+    let error = connect_with(
+        password_options(&server, PASSWORD),
+        known.clone(),
+        Prompt::answering(false),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SshError::HostKeyRejected), "{error}");
+    assert!(known.entries().is_empty());
+}
+
+/// The same address, serving a different host key: what a man in the middle looks like.
+#[tokio::test]
+async fn a_changed_key_blocks_with_no_way_through() {
+    let first = TestServer::start("host_a").await;
+    let known = Arc::new(MemoryKnownHosts::default());
+    let session = connect_with(
+        password_options(&first, PASSWORD),
+        known.clone(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+    let trusted = known.entries()[0].fingerprint_sha256.clone();
+
+    let second = TestServer::start("host_b").await;
+    let mut entries = known.entries();
+    entries[0].port = second.address.port();
+    let known = Arc::new(MemoryKnownHosts::new(entries));
+
+    // Even a verifier that would accept anything is never consulted.
+    let prompt = Prompt::answering(true);
+    let error = connect_with(
+        password_options(&second, PASSWORD),
+        known.clone(),
+        prompt.clone(),
+    )
+    .await
+    .unwrap_err();
+    let SshError::HostKeyChanged(changed) = error else {
+        panic!("expected a changed key, got {error}");
+    };
+    assert_eq!(prompt.times_asked(), 0);
+    assert_eq!(changed.trusted_fingerprints, vec![trusted.clone()]);
+    assert_ne!(changed.presented.fingerprint_sha256, trusted);
+    assert_eq!(known.entries().len(), 1, "the trusted entry is untouched");
+
+    // The only path forward is replacing the entry explicitly.
+    known.replace(&changed.presented, "2026-11-02T12:00:00Z".to_owned());
+    let session = connect_with(password_options(&second, PASSWORD), known, prompt.clone())
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    assert_eq!(prompt.times_asked(), 0);
+}
+
+#[tokio::test]
+async fn a_different_algorithm_for_a_known_host_also_counts_as_changed() {
+    let server = TestServer::start("host_a").await;
+    let known = Arc::new(MemoryKnownHosts::default());
+    let presented = netkitty_ssh::PresentedKey {
+        host: "127.0.0.1".to_owned(),
+        port: server.address.port(),
+        algorithm: "ssh-rsa".to_owned(),
+        public_key: "AAAA".to_owned(),
+        fingerprint_sha256: "SHA256:previous".to_owned(),
+    };
+    known.remember(&presented).await.unwrap();
+    let prompt = Prompt::answering(true);
+    let error = connect_with(password_options(&server, PASSWORD), known, prompt.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SshError::HostKeyChanged(_)), "{error}");
+    assert_eq!(prompt.times_asked(), 0);
+}
+
+async fn read_until(shell: &mut ShellSession, needle: &[u8]) -> Vec<u8> {
+    let mut seen = Vec::new();
+    loop {
+        match timeout(WAIT, shell.next_event()).await.unwrap() {
+            Some(ShellEvent::Output(bytes)) => {
+                seen.extend_from_slice(&bytes);
+                if seen.windows(needle.len()).any(|window| window == needle) {
+                    return seen;
+                }
+            }
+            other => panic!("shell ended early: {other:?}, saw {seen:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn shell_round_trip() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    assert_eq!(
+        server.observed().pty,
+        Some(("xterm-256color".to_owned(), 80, 24))
+    );
+    read_until(&mut shell, b"$ ").await;
+
+    shell.write(b"hello \xff binary\n").await.unwrap();
+    read_until(&mut shell, b"hello \xff binary\n").await;
+}
+
+#[tokio::test]
+async fn shell_resize_reaches_the_server() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    shell.resize(132, 43).await.unwrap();
+    read_until(&mut shell, b"resized 132x43").await;
+    assert_eq!(server.observed().resizes, vec![(132, 43)]);
+}
+
+#[tokio::test]
+async fn shell_exit_reports_status_and_ends_the_stream() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    shell.write(b"exit\n").await.unwrap();
+    let closed = loop {
+        match timeout(WAIT, shell.next_event()).await.unwrap() {
+            Some(ShellEvent::Output(_)) => continue,
+            Some(ShellEvent::Closed { exit_status }) => break exit_status,
+            None => panic!("no closed event"),
+        }
+    };
+    assert_eq!(closed, Some(7));
+    assert_eq!(timeout(WAIT, shell.next_event()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn shell_close_ends_the_stream() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let (handle, mut events) = session
+        .open_shell(&PtyOptions::new(80, 24))
+        .await
+        .unwrap()
+        .into_parts();
+    handle.close().await.unwrap();
+    loop {
+        match timeout(WAIT, events.recv()).await.unwrap() {
+            Some(ShellEvent::Output(_)) => continue,
+            Some(ShellEvent::Closed { .. }) | None => break,
+        }
+    }
+}
+
+#[tokio::test]
+async fn shell_close_is_bounded_when_the_server_ignores_it() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    shell.write(b"hang\n").await.unwrap();
+    read_until(&mut shell, b"hung").await;
+    let started = Instant::now();
+    shell.close().await.unwrap();
+    loop {
+        match timeout(WAIT, shell.next_event()).await.unwrap() {
+            Some(ShellEvent::Output(_)) => continue,
+            Some(ShellEvent::Closed { .. }) | None => break,
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn two_shells_share_one_session() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let mut one = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    let mut two = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    one.write(b"to one\n").await.unwrap();
+    two.write(b"to two\n").await.unwrap();
+    read_until(&mut one, b"to one").await;
+    read_until(&mut two, b"to two").await;
+}
+
+/// A TCP proxy that can stop forwarding while staying connected, like a dead network.
+async fn freezing_proxy(target: std::net::SocketAddr) -> (u16, Arc<tokio::sync::Notify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let freeze = Arc::new(tokio::sync::Notify::new());
+    let trigger = freeze.clone();
+    tokio::spawn(async move {
+        let (mut downstream, _) = listener.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(target).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {}
+            () = trigger.notified() => {
+                // Keep both sockets open and silent.
+                std::future::pending::<()>().await;
+                drop((downstream, upstream));
+            }
+        }
+    });
+    (port, freeze)
+}
+
+#[tokio::test]
+async fn keepalive_detects_a_dead_connection() {
+    let server = TestServer::start("host_a").await;
+    let (port, freeze) = freezing_proxy(server.address).await;
+    let mut options = password_options(&server, PASSWORD);
+    options.port = port;
+    options.keepalive_secs = Some(1);
+    let session = connect(
+        options,
+        Arc::new(MemoryKnownHosts::default()),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap();
+    assert!(!session.is_closed());
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!session.is_closed(), "keepalives are answered while alive");
+
+    freeze.notify_one();
+    let started = Instant::now();
+    while !session.is_closed() {
+        assert!(started.elapsed() < Duration::from_secs(20), "never noticed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn content(size: usize) -> Vec<u8> {
+    (0..size).map(|index| (index % 251) as u8).collect()
+}
+
+#[tokio::test]
+async fn sftp_upload_and_download_with_progress() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("source.bin");
+    let data = content(300_000);
+    std::fs::write(&source, &data).unwrap();
+
+    let updates: Mutex<Vec<(u64, Option<u64>)>> = Mutex::new(Vec::new());
+    let progress = |done, total| updates.lock().unwrap().push((done, total));
+    let sent = sftp
+        .upload(&source, "/remote.bin", &progress, &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(sent, data.len() as u64);
+    assert_eq!(std::fs::read(server.root.join("remote.bin")).unwrap(), data);
+    {
+        let updates = updates.lock().unwrap();
+        assert_eq!(updates.first(), Some(&(0, Some(data.len() as u64))));
+        assert_eq!(updates.last().unwrap().0, data.len() as u64);
+        assert!(updates.len() > 5);
+        assert!(updates.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    }
+
+    let target = local.path().join("target.bin");
+    updates.lock().unwrap().clear();
+    let received = sftp
+        .download("/remote.bin", &target, &progress, &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(received, data.len() as u64);
+    assert_eq!(std::fs::read(&target).unwrap(), data);
+    assert_eq!(
+        updates.lock().unwrap().last(),
+        Some(&(data.len() as u64, Some(data.len() as u64)))
+    );
+}
+
+#[tokio::test]
+async fn sftp_cancellation_leaves_no_partial_files() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("big.bin");
+    std::fs::write(&source, content(500_000)).unwrap();
+
+    // Cancelling from the progress callback stops within a chunk or two.
+    let cancel = CancelToken::new();
+    let calls = AtomicUsize::new(0);
+    let token = cancel.clone();
+    let progress = move |done: u64, _: Option<u64>| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        if done > 64_000 {
+            token.cancel();
+        }
+    };
+    let error = sftp
+        .upload(&source, "/partial.bin", &progress, &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SshError::Cancelled), "{error}");
+    assert!(!server.root.join("partial.bin").exists());
+
+    std::fs::write(server.root.join("whole.bin"), content(500_000)).unwrap();
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let progress = move |done: u64, _: Option<u64>| {
+        if done > 64_000 {
+            token.cancel();
+        }
+    };
+    let target = local.path().join("partial-download.bin");
+    let error = sftp
+        .download("/whole.bin", &target, &progress, &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SshError::Cancelled), "{error}");
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn sftp_file_operations() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+
+    sftp.mkdir("/dir").await.unwrap();
+    assert!(server.root.join("dir").is_dir());
+    std::fs::write(server.root.join("dir/a.txt"), b"alpha").unwrap();
+    std::fs::write(server.root.join("dir/b.txt"), b"bravo!").unwrap();
+
+    assert_eq!(sftp.canonicalize(".").await.unwrap(), "/");
+
+    let listing = sftp.list("/dir").await.unwrap();
+    let names: Vec<&str> = listing.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "b.txt"]);
+    assert_eq!(listing[1].kind, EntryKind::File);
+    assert_eq!(listing[1].size, Some(6));
+    assert_eq!(listing[1].path, "/dir/b.txt");
+    assert!(
+        sftp.list("/")
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| { e.name == "dir" && e.kind == EntryKind::Directory })
+    );
+
+    let stat = sftp.stat("/dir/a.txt").await.unwrap();
+    assert_eq!(stat.name, "a.txt");
+    assert_eq!(stat.size, Some(5));
+    assert!(stat.modified.is_some());
+    assert!(matches!(
+        sftp.stat("/missing").await,
+        Err(SshError::Sftp(_))
+    ));
+
+    sftp.chmod("/dir/a.txt", 0o640).await.unwrap();
+    assert_eq!(
+        sftp.stat("/dir/a.txt").await.unwrap().permissions,
+        Some(0o640)
+    );
+
+    sftp.rename("/dir/a.txt", "/dir/c.txt").await.unwrap();
+    assert!(server.root.join("dir/c.txt").exists());
+    assert!(!server.root.join("dir/a.txt").exists());
+
+    sftp.delete("/dir/c.txt").await.unwrap();
+    assert!(sftp.delete("/dir").await.is_err(), "not empty");
+    sftp.delete("/dir/b.txt").await.unwrap();
+    sftp.delete("/dir").await.unwrap();
+    assert!(!server.root.join("dir").exists());
+}
+
+/// A TCP service that answers each connection by upper-casing what it reads.
+async fn echo_service() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                while let Ok(read) = stream.read(&mut buffer).await {
+                    if read == 0 {
+                        return;
+                    }
+                    let upper = buffer[..read].to_ascii_uppercase();
+                    if stream.write_all(&upper).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn exchange(stream: &mut TcpStream, message: &[u8]) -> Vec<u8> {
+    stream.write_all(message).await.unwrap();
+    let mut reply = vec![0u8; message.len()];
+    timeout(WAIT, stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    reply
+}
+
+#[tokio::test]
+async fn local_forward() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let dest_port = echo_service().await;
+    let forward = session
+        .forward_local(LocalForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port,
+        })
+        .await
+        .unwrap();
+    assert_ne!(forward.port(), 0);
+
+    // Two connections through one forward, at the same time.
+    let mut one = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    let mut two = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    assert_eq!(exchange(&mut one, b"through ssh").await, b"THROUGH SSH");
+    assert_eq!(exchange(&mut two, b"again").await, b"AGAIN");
+
+    let port = forward.port();
+    forward.stop().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    assert_eq!(exchange(&mut one, b"still open").await, b"STILL OPEN");
+}
+
+#[tokio::test]
+async fn local_forward_to_a_closed_port_drops_the_connection() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_port = unused.local_addr().unwrap().port();
+    drop(unused);
+    let forward = session
+        .forward_local(LocalForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port,
+        })
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let read = timeout(WAIT, stream.read(&mut byte)).await.unwrap();
+    assert!(matches!(read, Ok(0) | Err(_)));
+    assert!(!session.is_closed(), "one failed forward keeps the session");
+}
+
+#[tokio::test]
+async fn remote_forward() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let dest_port = echo_service().await;
+    let forward = session
+        .forward_remote(RemoteForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port,
+        })
+        .await
+        .unwrap();
+    assert_ne!(forward.port(), 0);
+    assert_eq!(
+        server.observed().forwards,
+        vec![("127.0.0.1".to_owned(), u32::from(forward.port()))]
+    );
+
+    let mut stream = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    assert_eq!(exchange(&mut stream, b"reverse").await, b"REVERSE");
+
+    let port = forward.port();
+    forward.stop().await.unwrap();
+    assert_eq!(
+        server.observed().cancelled_forwards,
+        vec![("127.0.0.1".to_owned(), u32::from(port))]
+    );
+}
+
+#[tokio::test]
+async fn remote_forward_with_a_fixed_port() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let dest_port = echo_service().await;
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let forward = session
+        .forward_remote(RemoteForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: port,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port,
+        })
+        .await
+        .unwrap();
+    assert_eq!(forward.port(), port);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert_eq!(exchange(&mut stream, b"fixed").await, b"FIXED");
+}
+
+async fn socks_connect(proxy: u16, request: &[u8]) -> (TcpStream, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    stream.write_all(request).await.unwrap();
+    let mut reply = vec![0u8; 10];
+    timeout(WAIT, stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    (stream, reply)
+}
+
+#[tokio::test]
+async fn dynamic_forward() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let dest_port = echo_service().await;
+    let forward = session
+        .forward_dynamic(DynamicForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+        })
+        .await
+        .unwrap();
+
+    let mut by_ip = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    by_ip.extend_from_slice(&dest_port.to_be_bytes());
+    let (mut stream, reply) = socks_connect(forward.port(), &by_ip).await;
+    assert_eq!(reply[1], 0, "success");
+    assert_eq!(exchange(&mut stream, b"socks ip").await, b"SOCKS IP");
+
+    let mut by_name = vec![5, 1, 0, 3, 9];
+    by_name.extend_from_slice(b"localhost");
+    by_name.extend_from_slice(&dest_port.to_be_bytes());
+    let (mut stream, reply) = socks_connect(forward.port(), &by_name).await;
+    assert_eq!(reply[1], 0, "success");
+    assert_eq!(exchange(&mut stream, b"socks name").await, b"SOCKS NAME");
+}
+
+#[tokio::test]
+async fn dynamic_forward_reports_unreachable_targets() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = unused.local_addr().unwrap().port();
+    drop(unused);
+    let forward = session
+        .forward_dynamic(DynamicForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+        })
+        .await
+        .unwrap();
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&dead_port.to_be_bytes());
+    let (_, reply) = socks_connect(forward.port(), &request).await;
+    assert_ne!(reply[1], 0);
+}
+
+#[tokio::test]
+async fn closing_the_session_ends_channels() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    session.close().await.unwrap();
+    loop {
+        match timeout(WAIT, shell.next_event()).await.unwrap() {
+            Some(ShellEvent::Output(_)) => continue,
+            Some(ShellEvent::Closed { .. }) | None => break,
+        }
+    }
+    let started = Instant::now();
+    while !session.is_closed() {
+        assert!(started.elapsed() < WAIT);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(session.open_shell(&PtyOptions::new(80, 24)).await.is_err());
+    let _ = USER;
+}

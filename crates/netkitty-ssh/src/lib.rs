@@ -1,14 +1,25 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! SSH sessions, SFTP and port forwarding, built on russh.
+//!
+//! Terminal emulation is not here: a shell is a byte stream, and each client feeds it to
+//! its platform terminal widget. Host keys are trust on first use, and a changed key
+//! blocks the connection with no way to proceed from this crate: the user has to replace
+//! the `known_host` item explicitly.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod error;
+mod forward;
+mod handler;
+mod keys;
+mod known_hosts;
+mod session;
+mod sftp;
+mod shell;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use error::{Result, SshError};
+pub use forward::{DynamicForward, ForwardHandle, LocalForward, RemoteForward};
+pub use keys::{GeneratedKey, KeyInfo, generate_ed25519, inspect_private_key};
+pub use known_hosts::{
+    HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey,
+};
+pub use session::{AuthMethod, ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
+pub use sftp::{CancelToken, EntryKind, ProgressFn, SftpClient, SftpEntry};
+pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};

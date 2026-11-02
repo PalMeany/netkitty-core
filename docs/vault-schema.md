@@ -83,15 +83,17 @@ items sync independently. Treat a dangling reference as unset.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `host` | string | |
+| `host` | string | As dialed, from the `address` of a host |
 | `port` | integer | |
-| `algorithm` | string | |
-| `public_key` | string | |
-| `fingerprint_sha256` | string | |
+| `algorithm` | string | SSH name, for example `ssh-ed25519` |
+| `public_key` | string | Base64 key blob, as in a `known_hosts` line |
+| `fingerprint_sha256` | string | `SHA256:…` |
 | `first_seen_at` | timestamp | |
 
 Trust on first use. **A changed key blocks the connection.** The user has to review both
 fingerprints and replace the entry explicitly; there is no "connect anyway once" path.
+Any key that matches no trusted entry for that host and port counts as changed, even under
+another algorithm, so a different key type cannot fall through to the first-use prompt.
 Because `known_host` items sync, a key accepted on one device is trusted on all of them.
 
 ### `snippet` (M2)

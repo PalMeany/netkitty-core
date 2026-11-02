@@ -1,0 +1,115 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use russh::client::{self, Msg, Session};
+use russh::keys::{PublicKey, PublicKeyOrCertificate};
+use russh::{Channel, ChannelOpenFailure};
+use tokio::net::TcpStream;
+
+use crate::known_hosts::{HostKeyChanged, HostKeyVerifier, KnownHosts, PresentedKey};
+use crate::{Result, SshError};
+
+/// Where a remote-forward connection on a given server port goes.
+pub(crate) type RemoteTargets = Arc<Mutex<HashMap<u32, (String, u16)>>>;
+
+/// russh only reports a rejected key as a generic error, so the reason is kept here.
+pub(crate) type HostKeyFailure = Arc<Mutex<Option<SshError>>>;
+
+pub(crate) struct ClientHandler {
+    pub host: String,
+    pub port: u16,
+    pub known_hosts: Arc<dyn KnownHosts>,
+    pub verifier: Arc<dyn HostKeyVerifier>,
+    pub failure: HostKeyFailure,
+    pub remote_targets: RemoteTargets,
+}
+
+impl ClientHandler {
+    fn fail(&self, error: SshError) -> bool {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+        false
+    }
+
+    async fn check(&self, key: &PublicKey) -> Result<bool> {
+        let presented = PresentedKey::new(&self.host, self.port, key)?;
+        let known = self.known_hosts.lookup(&self.host, self.port).await?;
+
+        if known.iter().any(|entry| presented.matches(entry)) {
+            return Ok(true);
+        }
+        if !known.is_empty() {
+            // Any trusted key for this host that does not match counts as changed, even
+            // under another algorithm: otherwise an attacker could offer a different key
+            // type and fall through to the first-use prompt.
+            let trusted_fingerprints = known
+                .iter()
+                .map(|entry| entry.fingerprint_sha256.clone())
+                .collect();
+            return Ok(self.fail(SshError::HostKeyChanged(Box::new(HostKeyChanged {
+                host: self.host.clone(),
+                port: self.port,
+                trusted_fingerprints,
+                presented,
+            }))));
+        }
+        if !self.verifier.confirm_new_host(&presented).await {
+            return Ok(self.fail(SshError::HostKeyRejected));
+        }
+        self.known_hosts.remember(&presented).await?;
+        Ok(true)
+    }
+}
+
+impl client::Handler for ClientHandler {
+    type Error = SshError;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool> {
+        match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => self.check(key).await,
+            // A host certificate is trusted through its key, like a plain key. CA-based
+            // trust is not part of M1.
+            PublicKeyOrCertificate::Certificate(certificate) => {
+                let key = PublicKey::from(certificate.public_key().clone());
+                self.check(&key).await
+            }
+        }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<()> {
+        let target = self
+            .remote_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&connected_port)
+            .cloned();
+        let Some((host, port)) = target else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut local) = TcpStream::connect((host.as_str(), port)).await {
+                let mut remote = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+            }
+        });
+        Ok(())
+    }
+}
