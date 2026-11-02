@@ -56,6 +56,13 @@ pub struct MemoryStoreState {
     vaults: Vec<SavedVault>,
 }
 
+impl MemoryStoreState {
+    /// The device this state belongs to, reused when a session resumes from it.
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
+    }
+}
+
 impl fmt::Debug for MemoryStoreState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryStoreState")
@@ -230,6 +237,11 @@ impl MemoryStore {
 
     pub fn device_id(&self) -> Uuid {
         self.device_id
+    }
+
+    /// A copy of the account key, for a password change.
+    pub fn account_key_copy(&self) -> AccountKey {
+        self.account_key.duplicate()
     }
 
     /// The account's vault. In M1 every account has exactly one.

@@ -1,0 +1,442 @@
+//! Runs in Node through wasm-bindgen-test. See `scripts/test-wasm.sh`.
+
+#![cfg(target_arch = "wasm32")]
+
+use std::sync::Arc;
+
+use js_sys::{Array, JSON, Reflect, Uint8Array};
+use netkitty_crypto::{b64, internals};
+use netkitty_sync::ServerUrl;
+use netkitty_sync::testing::FakeServer;
+use netkitty_wasm::*;
+use serde_json::{Value, json};
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_test::*;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+fn js(value: Value) -> JsValue {
+    JSON::parse(&value.to_string()).unwrap()
+}
+
+fn json_of(value: &JsValue) -> Value {
+    let text: String = JSON::stringify(value).unwrap().into();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn code_of(error: &JsValue) -> String {
+    Reflect::get(error, &"code".into())
+        .unwrap()
+        .as_string()
+        .unwrap()
+}
+
+fn vectors() -> Value {
+    serde_json::from_str(include_str!("../../../docs/crypto-vectors.json")).unwrap()
+}
+
+fn hex_bytes(text: &Value) -> Vec<u8> {
+    let text = text.as_str().unwrap();
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+        .collect()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[wasm_bindgen_test]
+fn kdf_vectors_reproduce_in_wasm() {
+    let document = vectors();
+    let vector = &document["kdf"][1];
+    let salt = hex_bytes(&vector["salt_hex"]);
+    let kdf = netkitty_crypto::KdfParams {
+        alg: "argon2id".to_owned(),
+        m_kib: vector["m_kib"].as_u64().unwrap() as u32,
+        t: vector["t"].as_u64().unwrap() as u32,
+        p: vector["p"].as_u64().unwrap() as u32,
+        salt,
+        secret_key: false,
+    };
+    let stretched =
+        netkitty_crypto::stretch_password(vector["password"].as_str().unwrap(), &kdf).unwrap();
+    assert_eq!(
+        hex_of(stretched.expose_secret()),
+        vector["expected"]["stretched_key_hex"].as_str().unwrap()
+    );
+}
+
+#[wasm_bindgen_test]
+fn auth_key_and_envelope_vectors_reproduce_through_the_js_surface() {
+    let document = vectors();
+    let mode = &document["security_modes"][0];
+    let master = hex_bytes(&mode["expected"]["master_key_hex"]);
+    assert_eq!(
+        auth_key_from_master(&master).unwrap(),
+        mode["expected"]["auth_key_b64"].as_str().unwrap()
+    );
+
+    for vector in document["envelope"].as_array().unwrap() {
+        let sealed = b64::decode(vector["expected"]["envelope_b64"].as_str().unwrap()).unwrap();
+        let key = hex_bytes(&vector["key_hex"]);
+        let aad = vector["aad"].as_str().unwrap();
+        let opened = open_envelope(&key, aad, &sealed).unwrap().to_vec();
+        assert_eq!(hex_of(&opened), vector["plaintext_hex"].as_str().unwrap());
+        let nonce: [u8; 24] = hex_bytes(&vector["nonce_hex"]).try_into().unwrap();
+        let key: [u8; 32] = key.try_into().unwrap();
+        assert_eq!(
+            internals::seal_with_nonce(&key, &nonce, aad, &opened).unwrap(),
+            sealed
+        );
+    }
+
+    let code = &document["recovery"][0];
+    assert_eq!(
+        recovery_auth(code["expected"]["display"].as_str().unwrap()).unwrap(),
+        code["expected"]["recovery_auth_b64"].as_str().unwrap()
+    );
+}
+
+#[wasm_bindgen_test]
+fn random_sources_work_in_wasm() {
+    assert_ne!(
+        generate_recovery_code().unwrap(),
+        generate_recovery_code().unwrap()
+    );
+    let key = generate_secret_key().unwrap();
+    assert!(key.starts_with("NK1-") && is_valid_secret_key(&key));
+    let sealed = seal_envelope(&[7; 32], "aad", b"hello").unwrap();
+    assert_eq!(sealed.to_vec()[0], 1);
+    assert_eq!(
+        open_envelope(&[7; 32], "aad", &sealed.to_vec())
+            .unwrap()
+            .to_vec(),
+        b"hello"
+    );
+    let error = open_envelope(&[7; 32], "other", &sealed.to_vec()).unwrap_err();
+    assert_eq!(code_of(&error), "decrypt_failed");
+}
+
+#[wasm_bindgen_test]
+fn kdf_bounds_are_enforced_at_the_surface() {
+    let good = default_kdf(false).unwrap();
+    validate_kdf(good).unwrap();
+    let weak = js(json!({
+        "alg": "argon2id", "m_kib": 8, "t": 1, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
+    }));
+    assert_eq!(
+        code_of(&validate_kdf(weak.clone()).unwrap_err()),
+        "kdf_rejected"
+    );
+    assert_eq!(
+        code_of(&derive_auth_key(PASSWORD, weak, None).unwrap_err()),
+        "kdf_rejected"
+    );
+    let flagged = js(json!({
+        "alg": "argon2id", "m_kib": 32768, "t": 2, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": true,
+    }));
+    assert_eq!(
+        code_of(&derive_auth_key(PASSWORD, flagged, None).unwrap_err()),
+        "secret_key_required"
+    );
+}
+
+#[wasm_bindgen_test]
+fn padding_and_passwords() {
+    assert_eq!(pad_plaintext(b"abc").to_vec().len(), 256);
+    assert_eq!(
+        unpad_plaintext(&pad_plaintext(b"abc").to_vec())
+            .unwrap()
+            .to_vec(),
+        b"abc"
+    );
+    assert_eq!(
+        code_of(&unpad_plaintext(&[0u8; 256]).unwrap_err()),
+        "bad_padding"
+    );
+    assert_eq!(
+        code_of(&check_password_strength("short").unwrap_err()),
+        "weak_password"
+    );
+}
+
+#[wasm_bindgen_test]
+fn model_round_trips_and_visibility() {
+    let document = json!({
+        "schema": 2, "kind": "teleporter",
+        "hlc": { "wall_ms": 5, "counter": 1, "device": "d" },
+        "deleted": false, "data": { "to": "mars" }, "future": [1, 2],
+    });
+    assert_eq!(
+        json_of(&round_trip_item(js(document.clone())).unwrap()),
+        document
+    );
+    assert_eq!(item_visibility(js(document)).unwrap(), "hidden");
+
+    let host = json!({
+        "schema": 2, "kind": "host", "deleted": false,
+        "hlc": { "wall_ms": 5, "counter": 1, "device": "d" },
+        "data": { "label": "x", "address": "y" },
+    });
+    assert_eq!(item_visibility(js(host)).unwrap(), "read_only");
+
+    let filled = validate_item_data("host", js(json!({ "label": "x", "address": "y" }))).unwrap();
+    assert_eq!(json_of(&filled)["port"], 22);
+    assert!(validate_item_data("host", js(json!({ "label": "x" }))).is_err());
+}
+
+#[wasm_bindgen_test]
+fn hlc_helpers_follow_the_spec() {
+    let later = js(json!({ "wall_ms": 100, "counter": 0, "device": "a" }));
+    let earlier = js(json!({ "wall_ms": 99, "counter": 9, "device": "z" }));
+    assert_eq!(compare_hlc(later.clone(), earlier).unwrap(), 1);
+    let next = json_of(&next_hlc("b", later, 50.0).unwrap());
+    assert_eq!(next, json!({ "wall_ms": 100, "counter": 1, "device": "b" }));
+}
+
+#[wasm_bindgen_test]
+fn server_urls() {
+    assert_eq!(default_server_url(), "https://api.netkitty.dev");
+    assert_eq!(
+        normalize_server_url("https://sync.example.com/").unwrap(),
+        "https://sync.example.com"
+    );
+    assert_eq!(
+        code_of(&normalize_server_url("http://sync.example.com").unwrap_err()),
+        "invalid_server_url"
+    );
+}
+
+fn client(fake: &FakeServer, name: &str) -> NetKittyClient {
+    NetKittyClient::with_transports(
+        ServerUrl::parse("https://fake.test").unwrap(),
+        Arc::new(fake.clone()),
+        Arc::new(fake.live()),
+        name.to_owned(),
+    )
+}
+
+fn labels(items: &Array) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| json_of(&item)["data"]["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[wasm_bindgen_test]
+async fn full_flow_two_clients_edit_delete_lock() {
+    let fake = FakeServer::new();
+    let email = "web@example.com";
+    let first = client(&fake, "tab one");
+    assert_eq!(
+        code_of(&first.items(None).unwrap_err()),
+        "locked",
+        "nothing is readable before sign-in"
+    );
+
+    let info = json_of(&first.instance().await.unwrap());
+    assert_eq!(info["registration"], "open");
+
+    let created = first
+        .register(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+    let created = json_of(&created);
+    assert!(created["secretKey"].is_null());
+    assert_eq!(created["verificationPending"], false);
+    first.sync().await.unwrap();
+
+    let id = first
+        .create_item(
+            "host".to_owned(),
+            js(json!({ "label": "web", "address": "192.0.2.1", "future": "kept" })),
+        )
+        .unwrap();
+    assert_eq!(first.pending_count().unwrap(), 1);
+    assert_eq!(json_of(&first.sync().await.unwrap())["pushed"], 1);
+
+    let second = client(&fake, "tab two");
+    second
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(json_of(&second.sync().await.unwrap())["pulled"], 1);
+    let items = second.items(Some("host".to_owned())).unwrap();
+    assert_eq!(labels(&items), ["web"]);
+
+    // Edits through the JS object keep unknown fields.
+    let mut data = json_of(&items.get(0))["data"].clone();
+    assert_eq!(data["future"], "kept");
+    data["label"] = json!("renamed");
+    second.update_item(id.clone(), js(data)).unwrap();
+    second.sync().await.unwrap();
+    first.sync().await.unwrap();
+    let item = json_of(&first.get_item(id.clone()).unwrap());
+    assert_eq!(item["data"]["label"], "renamed");
+    assert_eq!(item["data"]["future"], "kept");
+
+    first.delete_item(id.clone()).unwrap();
+    first.sync().await.unwrap();
+    second.sync().await.unwrap();
+    assert!(second.get_item(id).unwrap().is_null());
+    assert_eq!(second.items(None).unwrap().length(), 0);
+
+    let devices = json_of(&first.devices().await.unwrap());
+    assert_eq!(devices.as_array().unwrap().len(), 2);
+    assert_eq!(json_of(&first.account().await.unwrap())["email"], email);
+
+    first.lock();
+    assert!(!first.is_unlocked());
+    assert_eq!(code_of(&first.items(None).unwrap_err()), "locked");
+}
+
+#[wasm_bindgen_test]
+async fn secret_key_mode_on_the_web_asks_every_time() {
+    let fake = FakeServer::new();
+    let email = "secret@example.com";
+    let first = client(&fake, "one");
+    let created = first
+        .register(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            "password_and_secret_key".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+    let secret_key = json_of(&created)["secretKey"].as_str().unwrap().to_owned();
+    first.sync().await.unwrap();
+
+    let second = client(&fake, "two");
+    let error = second
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&error), "secret_key_required");
+    second
+        .login(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            Some(secret_key),
+            None,
+        )
+        .await
+        .unwrap();
+    second.sync().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn saved_state_keeps_replay_protection_across_sessions() {
+    let fake = FakeServer::new();
+    let email = "state@example.com";
+    let first = client(&fake, "one");
+    first
+        .register(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+    first.sync().await.unwrap();
+    let id = first
+        .create_item(
+            "host".to_owned(),
+            js(json!({ "label": "version 1", "address": "h" })),
+        )
+        .unwrap();
+    first.sync().await.unwrap();
+    let vault = first.vault_id_for_tests().unwrap();
+    let uuid: uuid::Uuid = id.parse().unwrap();
+    let old = fake.item(&vault, &uuid).unwrap().payload;
+    first
+        .update_item(
+            id.clone(),
+            js(json!({ "label": "version 2", "address": "h" })),
+        )
+        .unwrap();
+    first.sync().await.unwrap();
+
+    let state = first.export_state().unwrap();
+    assert!(
+        !state.contains("version 2"),
+        "the snapshot holds no plaintext"
+    );
+    first.lock();
+
+    let second = client(&fake, "one again");
+    second
+        .login(email.to_owned(), PASSWORD.to_owned(), None, Some(state))
+        .await
+        .unwrap();
+    fake.tamper_item(&vault, &uuid, false, &old);
+    let report = json_of(&second.sync().await.unwrap());
+    assert_eq!(report["replaysRefused"], 1);
+    assert_eq!(
+        json_of(&second.get_item(id).unwrap())["data"]["label"],
+        "version 2"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn recovery_flow() {
+    let fake = FakeServer::new();
+    let email = "recover@example.com";
+    let first = client(&fake, "one");
+    let created = first
+        .register(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+    let code = json_of(&created)["recoveryCode"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first.sync().await.unwrap();
+    first
+        .create_item("group".to_owned(), js(json!({ "name": "Prod" })))
+        .unwrap();
+    first.sync().await.unwrap();
+
+    let second = client(&fake, "two");
+    second.begin_recovery(email.to_owned(), code).await.unwrap();
+    let issued = json_of(
+        &second
+            .complete_recovery("a brand new passphrase".to_owned(), "password".to_owned())
+            .await
+            .unwrap(),
+    );
+    assert!(issued["recoveryCode"].is_string());
+    second.sync().await.unwrap();
+    assert_eq!(second.items(Some("group".to_owned())).unwrap().length(), 1);
+}
+
+#[wasm_bindgen_test]
+async fn weak_kdf_from_the_server_stops_login() {
+    let fake = FakeServer::new();
+    fake.override_prelogin(Some(json!({
+        "alg": "argon2id", "m_kib": 8, "t": 1, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
+    })));
+    let error = client(&fake, "one")
+        .login("a@example.com".to_owned(), PASSWORD.to_owned(), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&error), "kdf_rejected");
+    let _ = Uint8Array::new_with_length(0);
+    let _: Option<&js_sys::Error> = error.dyn_ref();
+}

@@ -1,0 +1,709 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use futures::channel::oneshot;
+use js_sys::{Array, Function, JSON, Object, Reflect};
+use netkitty_crypto::{AccountKey, RecoveryCode, SecretKey, random_uuid};
+use netkitty_model::{Item, ItemData, Visibility};
+use netkitty_sync::{
+    ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LiveMode, LiveSync, LiveTransport,
+    LoginOutcome, MemoryStore, MemoryStoreState, NewAccount, PasswordChange, Platform,
+    RecoveryTicket, SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport,
+    SyncStore, begin_recovery, change_password, complete_recovery, delete_account, login, register,
+};
+use uuid::Uuid;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::error::{coded, from_crypto, from_model, from_sync, invalid};
+use crate::primitives::{from_js, parse_uuid, to_js};
+use crate::transport::{BrowserLive, FetchTransport};
+
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+fn parse_mode(text: &str) -> Result<SecurityMode, JsValue> {
+    match text {
+        "password" => Ok(SecurityMode::Password),
+        "password_and_secret_key" => Ok(SecurityMode::PasswordAndSecretKey),
+        _ => Err(invalid("mode must be password or password_and_secret_key")),
+    }
+}
+
+/// What exists between sign-in and lock.
+struct Session {
+    email: String,
+    account_id: Uuid,
+    device: DeviceInfo,
+    store: Arc<Mutex<MemoryStore>>,
+    engine: Arc<SyncEngine<MemoryStore>>,
+}
+
+impl Session {
+    fn store(&self) -> MutexGuard<'_, MemoryStore> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn vault(&self) -> Result<Uuid, JsValue> {
+        self.store()
+            .primary_vault_id()
+            .ok_or_else(|| coded("no_vault", "sync first, so that the vault exists"))
+    }
+}
+
+struct RecoveryInProgress {
+    email: String,
+    ticket: RecoveryTicket,
+}
+
+struct Shared {
+    api: Arc<ApiClient>,
+    live: Arc<dyn LiveTransport>,
+    device_name: String,
+    session: RefCell<Option<Rc<Session>>>,
+    recovery: RefCell<Option<RecoveryInProgress>>,
+    live_stop: RefCell<Option<oneshot::Sender<()>>>,
+}
+
+/// One signed-in web session. See the crate documentation.
+#[wasm_bindgen]
+pub struct NetKittyClient {
+    shared: Rc<Shared>,
+}
+
+struct JsListener(Function);
+
+impl JsListener {
+    fn emit(&self, kind: &str, key: &str, value: &JsValue) {
+        let event = Object::new();
+        let _ = Reflect::set(&event, &"type".into(), &kind.into());
+        let _ = Reflect::set(&event, &key.into(), value);
+        let _ = self.0.call1(&JsValue::NULL, &event);
+    }
+}
+
+impl SyncListener for JsListener {
+    fn synced(&self, report: &SyncReport) {
+        self.emit("synced", "report", &report_to_js(report));
+    }
+
+    fn sync_failed(&self, error: &SyncError) {
+        self.emit("failed", "message", &error.to_string().into());
+    }
+
+    fn mode_changed(&self, mode: LiveMode) {
+        let mode = match mode {
+            LiveMode::Connected => "connected",
+            LiveMode::Polling => "polling",
+        };
+        self.emit("mode", "mode", &mode.into());
+    }
+}
+
+fn report_to_js(report: &SyncReport) -> JsValue {
+    let count = |reason| {
+        report
+            .refused
+            .iter()
+            .filter(|refused| refused.reason == reason)
+            .count()
+    };
+    let refused: Vec<serde_json::Value> = report
+        .refused
+        .iter()
+        .map(|refused| {
+            serde_json::json!({
+                "itemId": refused.item_id.to_string(),
+                "reason": match refused.reason {
+                    netkitty_sync::RefusalReason::Replay => "replay",
+                    netkitty_sync::RefusalReason::Tampered => "tampered",
+                },
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "pulled": report.pulled,
+        "pushed": report.pushed,
+        "conflictsLocalWon": report.conflicts_local_won,
+        "conflictsRemoteWon": report.conflicts_remote_won,
+        "replaysRefused": count(netkitty_sync::RefusalReason::Replay),
+        "tamperedRefused": count(netkitty_sync::RefusalReason::Tampered),
+        "refused": refused,
+        "oversized": report.oversized.len(),
+        "resynced": report.resynced,
+        "reuploaded": report.reuploaded,
+    });
+    to_js(&value).unwrap_or(JsValue::NULL)
+}
+
+fn credentials(issued: &IssuedSecrets) -> JsValue {
+    let value = serde_json::json!({
+        "recoveryCode": issued.recovery_code.to_display_string().as_str(),
+        "secretKey": issued.secret_key.as_ref().map(|key| key.to_display_string().to_string()),
+    });
+    to_js(&value).unwrap_or(JsValue::NULL)
+}
+
+fn item_to_js(id: &Uuid, item: &Item) -> Result<JsValue, JsValue> {
+    let value = serde_json::json!({
+        "id": id.to_string(),
+        "kind": item.kind,
+        "readOnly": item.is_read_only(),
+        "hlc": item.hlc,
+        "data": item.data,
+    });
+    to_js(&value)
+}
+
+impl NetKittyClient {
+    /// Builds a client on injected transports, for tests.
+    #[doc(hidden)]
+    pub fn with_transports(
+        server: ServerUrl,
+        http: Arc<dyn HttpTransport>,
+        live: Arc<dyn LiveTransport>,
+        device_name: String,
+    ) -> Self {
+        Self {
+            shared: Rc::new(Shared {
+                api: Arc::new(ApiClient::new(server, http)),
+                live,
+                device_name,
+                session: RefCell::new(None),
+                recovery: RefCell::new(None),
+                live_stop: RefCell::new(None),
+            }),
+        }
+    }
+
+    /// The vault ID, for tests that act as the server.
+    #[doc(hidden)]
+    pub fn vault_id_for_tests(&self) -> Result<Uuid, JsValue> {
+        self.session()?.vault()
+    }
+
+    fn session(&self) -> Result<Rc<Session>, JsValue> {
+        self.shared
+            .session
+            .borrow()
+            .clone()
+            .ok_or_else(|| coded("locked", "sign in first"))
+    }
+
+    fn start_session(
+        &self,
+        email: &str,
+        device: DeviceInfo,
+        outcome: LoginOutcome,
+        saved_state: Option<MemoryStoreState>,
+    ) -> Result<(), JsValue> {
+        let store = match saved_state {
+            Some(state) => MemoryStore::restore(state, outcome.account_key.duplicate(), now_ms)
+                .map_err(|reason| coded("store", &reason))?,
+            None => MemoryStore::new(outcome.account_id, device.id, outcome.account_key, now_ms),
+        };
+        let store = Arc::new(Mutex::new(store));
+        let engine = Arc::new(SyncEngine::new(self.shared.api.clone(), store.clone()));
+        *self.shared.session.borrow_mut() = Some(Rc::new(Session {
+            email: email.trim().to_owned(),
+            account_id: outcome.account_id,
+            device,
+            store,
+            engine,
+        }));
+        Ok(())
+    }
+
+    fn device(&self, device_id: Option<String>) -> Result<DeviceInfo, JsValue> {
+        let id = match device_id {
+            Some(text) => parse_uuid(&text)?,
+            None => random_uuid().map_err(from_crypto)?,
+        };
+        Ok(DeviceInfo {
+            id,
+            name: self.shared.device_name.clone(),
+            platform: Platform::Web,
+        })
+    }
+
+    fn saved_state(state: Option<String>) -> Result<Option<MemoryStoreState>, JsValue> {
+        state
+            .map(|text| serde_json::from_str(&text).map_err(|_| invalid("not a saved state")))
+            .transpose()
+    }
+}
+
+#[wasm_bindgen]
+impl NetKittyClient {
+    /// `server_url` defaults to the public instance, and must stay editable in the UI.
+    /// Throws for an invalid URL. Call `instance` to confirm that it is a NetKitty server.
+    #[wasm_bindgen(constructor)]
+    pub fn new(server_url: Option<String>, device_name: String) -> Result<NetKittyClient, JsValue> {
+        let server = match server_url {
+            Some(url) => ServerUrl::parse(&url).map_err(from_sync)?,
+            None => ServerUrl::default(),
+        };
+        Ok(Self::with_transports(
+            server,
+            Arc::new(FetchTransport),
+            Arc::new(BrowserLive),
+            device_name,
+        ))
+    }
+
+    /// `GET /v1/instance`, which also adopts the server's limits. Call this whenever the
+    /// user enters a server URL.
+    pub async fn instance(&self) -> Result<JsValue, JsValue> {
+        let info = self.shared.api.instance().await.map_err(from_sync)?;
+        let value = serde_json::json!({
+            "service": info.service,
+            "apiVersion": info.api_version,
+            "name": info.name,
+            "registration": info.registration,
+            "emailVerification": info.email_verification,
+            "limits": {
+                "maxItemBytes": info.limits.max_item_bytes,
+                "maxBatchItems": info.limits.max_batch_items,
+                "maxAccountBytes": info.limits.max_account_bytes,
+            },
+        });
+        to_js(&value)
+    }
+
+    /// Creates an account and signs in, unless email verification is on. Returns
+    /// `{ accountId, recoveryCode, secretKey, verificationPending }`. Show the recovery
+    /// code and secret key once. Nothing here stores them.
+    pub async fn register(
+        &self,
+        email: String,
+        password: String,
+        mode: String,
+        invite_code: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let mode = parse_mode(&mode)?;
+        let device = self.device(None)?;
+        let account_id = random_uuid().map_err(from_crypto)?;
+        let account_key = AccountKey::generate().map_err(from_crypto)?;
+        let outcome = register(
+            &self.shared.api,
+            account_id,
+            &account_key,
+            NewAccount {
+                email: &email,
+                password: &password,
+                mode,
+                invite_code: invite_code.as_deref(),
+                device: &device,
+            },
+        )
+        .await
+        .map_err(from_sync)?;
+        if !outcome.verification_pending {
+            self.start_session(
+                &email,
+                device,
+                LoginOutcome {
+                    account_id,
+                    account_key,
+                },
+                None,
+            )?;
+        }
+        let result = credentials(&outcome.secrets);
+        Reflect::set(&result, &"accountId".into(), &account_id.to_string().into())?;
+        Reflect::set(
+            &result,
+            &"verificationPending".into(),
+            &outcome.verification_pending.into(),
+        )?;
+        Ok(result)
+    }
+
+    /// `POST /v1/auth/verify-email`.
+    #[wasm_bindgen(js_name = verifyEmail)]
+    pub async fn verify_email(&self, token: String) -> Result<(), JsValue> {
+        self.shared
+            .api
+            .verify_email(&token)
+            .await
+            .map_err(from_sync)
+    }
+
+    /// Signs in. In secret key mode the web client asks for the key at every sign-in, so
+    /// a missing one throws with code `secret_key_required`. `saved_state` is a string
+    /// from `exportState`; passing it keeps the cursor and replay protection across
+    /// sessions, and supplies the device ID.
+    pub async fn login(
+        &self,
+        email: String,
+        password: String,
+        secret_key: Option<String>,
+        saved_state: Option<String>,
+    ) -> Result<(), JsValue> {
+        let held = secret_key
+            .map(|text| SecretKey::parse(&text))
+            .transpose()
+            .map_err(from_crypto)?;
+        let state = Self::saved_state(saved_state)?;
+        let device_id = match &state {
+            Some(state) => Some(state.device_id().to_string()),
+            None => None,
+        };
+        let device = self.device(device_id)?;
+        let outcome = login(&self.shared.api, &email, &password, held.as_ref(), &device)
+            .await
+            .map_err(from_sync)?;
+        self.start_session(&email, device, outcome, state)
+    }
+
+    /// Ends the session on the server and locks.
+    pub async fn logout(&self) -> Result<(), JsValue> {
+        let result = self.shared.api.logout().await;
+        self.lock();
+        result.map_err(from_sync)
+    }
+
+    /// Discards keys, tokens and decrypted items. Call it on idle and on tab close.
+    pub fn lock(&self) {
+        self.stop_live();
+        self.shared.api.forget_tokens();
+        *self.shared.session.borrow_mut() = None;
+        *self.shared.recovery.borrow_mut() = None;
+    }
+
+    #[wasm_bindgen(js_name = isUnlocked)]
+    pub fn is_unlocked(&self) -> bool {
+        self.shared.session.borrow().is_some()
+    }
+
+    /// Envelopes and cursors as a string, safe for IndexedDB: no keys, no plaintext.
+    #[wasm_bindgen(js_name = exportState)]
+    pub fn export_state(&self) -> Result<String, JsValue> {
+        let state = self.session()?.store().export();
+        serde_json::to_string(&state).map_err(|_| invalid("could not encode the state"))
+    }
+
+    /// Changes the password, and the security mode when `mode` differs. Returns a newly
+    /// generated `NK1-…` key when moving to secret key mode made one, otherwise `null`.
+    #[wasm_bindgen(js_name = changePassword)]
+    pub async fn change_password(
+        &self,
+        current_password: String,
+        secret_key: Option<String>,
+        new_password: String,
+        mode: String,
+    ) -> Result<Option<String>, JsValue> {
+        let session = self.session()?;
+        let mode = parse_mode(&mode)?;
+        let held = secret_key
+            .map(|text| SecretKey::parse(&text))
+            .transpose()
+            .map_err(from_crypto)?;
+        let account_key = session.store().account_key_copy();
+        let generated = change_password(
+            &self.shared.api,
+            PasswordChange {
+                email: &session.email,
+                current_password: &current_password,
+                held_secret_key: held.as_ref(),
+                account_id: &session.account_id,
+                account_key: &account_key,
+                new_password: &new_password,
+                new_mode: mode,
+            },
+        )
+        .await
+        .map_err(from_sync)?;
+        Ok(generated.map(|key| key.to_display_string().to_string()))
+    }
+
+    /// First recovery step: checks the code with the server.
+    #[wasm_bindgen(js_name = beginRecovery)]
+    pub async fn begin_recovery(
+        &self,
+        email: String,
+        recovery_code: String,
+    ) -> Result<(), JsValue> {
+        let code = RecoveryCode::parse(&recovery_code).map_err(from_crypto)?;
+        let ticket = begin_recovery(&self.shared.api, &email, &code)
+            .await
+            .map_err(from_sync)?;
+        *self.shared.recovery.borrow_mut() = Some(RecoveryInProgress { email, ticket });
+        Ok(())
+    }
+
+    /// Second recovery step. Signs in and returns `{ recoveryCode, secretKey }`.
+    #[wasm_bindgen(js_name = completeRecovery)]
+    pub async fn complete_recovery(
+        &self,
+        new_password: String,
+        mode: String,
+    ) -> Result<JsValue, JsValue> {
+        let mode = parse_mode(&mode)?;
+        let in_progress = self
+            .shared
+            .recovery
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| invalid("call beginRecovery first"))?;
+        let device = self.device(None)?;
+        let (outcome, issued) = complete_recovery(
+            &self.shared.api,
+            in_progress.ticket,
+            &new_password,
+            mode,
+            &device,
+        )
+        .await
+        .map_err(from_sync)?;
+        self.start_session(&in_progress.email, device, outcome, None)?;
+        Ok(credentials(&issued))
+    }
+
+    /// `GET /v1/account`.
+    pub async fn account(&self) -> Result<JsValue, JsValue> {
+        let info = self.shared.api.account().await.map_err(from_sync)?;
+        to_js(&serde_json::json!({
+            "id": info.id.to_string(),
+            "email": info.email,
+            "emailVerified": info.email_verified,
+            "createdAt": info.created_at,
+            "usageBytes": info.usage_bytes,
+        }))
+    }
+
+    /// `GET /v1/devices`.
+    pub async fn devices(&self) -> Result<JsValue, JsValue> {
+        let devices = self.shared.api.devices().await.map_err(from_sync)?;
+        let rows: Vec<serde_json::Value> = devices
+            .iter()
+            .map(|device| {
+                serde_json::json!({
+                    "id": device.id.to_string(),
+                    "name": device.name,
+                    "platform": device.platform,
+                    "createdAt": device.created_at,
+                    "lastSeenAt": device.last_seen_at,
+                    "current": device.current,
+                })
+            })
+            .collect();
+        to_js(&rows)
+    }
+
+    /// `DELETE /v1/devices/{id}`.
+    #[wasm_bindgen(js_name = revokeDevice)]
+    pub async fn revoke_device(&self, device_id: String) -> Result<(), JsValue> {
+        let id = parse_uuid(&device_id)?;
+        self.shared.api.revoke_device(&id).await.map_err(from_sync)
+    }
+
+    /// Deletes the account and all its data, then locks.
+    #[wasm_bindgen(js_name = deleteAccount)]
+    pub async fn delete_account(
+        &self,
+        password: String,
+        secret_key: Option<String>,
+    ) -> Result<(), JsValue> {
+        let session = self.session()?;
+        let held = secret_key
+            .map(|text| SecretKey::parse(&text))
+            .transpose()
+            .map_err(from_crypto)?;
+        delete_account(&self.shared.api, &session.email, &password, held.as_ref())
+            .await
+            .map_err(from_sync)?;
+        self.lock();
+        Ok(())
+    }
+
+    /// Pulls and pushes. Returns the report. A non-zero `replaysRefused` or
+    /// `tamperedRefused` means the server misbehaved, and the UI should say so.
+    pub async fn sync(&self) -> Result<JsValue, JsValue> {
+        let session = self.session()?;
+        let report = session.engine.sync_all().await.map_err(from_sync)?;
+        Ok(report_to_js(&report))
+    }
+
+    /// Keeps the vault current. `listener` receives `{ type: "synced", report }`,
+    /// `{ type: "failed", message }` and `{ type: "mode", mode }`, where `mode` is
+    /// `connected` or `polling`.
+    #[wasm_bindgen(js_name = startLive)]
+    pub fn start_live(&self, listener: Function) -> Result<(), JsValue> {
+        let session = self.session()?;
+        self.stop_live();
+        let (stop, stopped) = oneshot::channel();
+        *self.shared.live_stop.borrow_mut() = Some(stop);
+        let live = LiveSync::new(
+            session.engine.clone(),
+            self.shared.live.clone(),
+            Arc::new(JsListener(listener)),
+        );
+        spawn_local(live.run(stopped));
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = stopLive)]
+    pub fn stop_live(&self) {
+        if let Some(stop) = self.shared.live_stop.borrow_mut().take() {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Visible items as `{ id, kind, readOnly, hlc, data }`, optionally of one kind.
+    /// `readOnly` items came from a newer version, so show them with a prompt to update.
+    /// Unknown kinds and deletions never appear.
+    pub fn items(&self, kind: Option<String>) -> Result<Array, JsValue> {
+        let session = self.session()?;
+        let vault = session.vault()?;
+        let store = session.store();
+        let vault_session = store
+            .session(&vault)
+            .map_err(|reason| coded("store", &reason))?;
+        let result = Array::new();
+        for (id, item) in vault_session.visible() {
+            if kind.as_deref().is_none_or(|wanted| wanted == item.kind) {
+                result.push(&item_to_js(id, item)?);
+            }
+        }
+        Ok(result)
+    }
+
+    /// One visible item, or `null`.
+    #[wasm_bindgen(js_name = getItem)]
+    pub fn get_item(&self, id: String) -> Result<JsValue, JsValue> {
+        let id = parse_uuid(&id)?;
+        let session = self.session()?;
+        let vault = session.vault()?;
+        let store = session.store();
+        let vault_session = store
+            .session(&vault)
+            .map_err(|reason| coded("store", &reason))?;
+        match vault_session.get(&id) {
+            Some(item)
+                if matches!(
+                    item.visibility(),
+                    Visibility::Visible | Visibility::ReadOnly
+                ) =>
+            {
+                item_to_js(&id, item)
+            }
+            _ => Ok(JsValue::NULL),
+        }
+    }
+
+    /// Creates an item of a known kind, returning its ID. Push it with `sync`.
+    #[wasm_bindgen(js_name = createItem)]
+    pub fn create_item(&self, kind: String, data: JsValue) -> Result<String, JsValue> {
+        let value = from_js(&data)?;
+        let typed = ItemData::from_parts(&kind, &value).map_err(from_model)?;
+        let session = self.session()?;
+        let vault = session.vault()?;
+        let id = session
+            .store()
+            .insert(&vault, &typed)
+            .map_err(|reason| coded("store", &reason))?;
+        Ok(id.to_string())
+    }
+
+    /// Replaces an item's `data`. Fields this build does not know are kept as long as
+    /// the object came from `items` or `getItem`.
+    #[wasm_bindgen(js_name = updateItem)]
+    pub fn update_item(&self, id: String, data: JsValue) -> Result<(), JsValue> {
+        let id = parse_uuid(&id)?;
+        let value = from_js(&data)?;
+        let session = self.session()?;
+        let vault = session.vault()?;
+        let mut store = session.store();
+        let kind = store
+            .session(&vault)
+            .map_err(|reason| coded("store", &reason))?
+            .get(&id)
+            .map(|item| item.kind.clone())
+            .ok_or_else(|| coded("not_found", "no such item"))?;
+        let typed = ItemData::from_parts(&kind, &value).map_err(from_model)?;
+        store
+            .update(&vault, &id, &typed)
+            .map_err(|reason| coded("store", &reason))
+    }
+
+    /// Replaces an item with an encrypted deletion, which syncs like any other write.
+    #[wasm_bindgen(js_name = deleteItem)]
+    pub fn delete_item(&self, id: String) -> Result<(), JsValue> {
+        let id = parse_uuid(&id)?;
+        let session = self.session()?;
+        let vault = session.vault()?;
+        session
+            .store()
+            .delete(&vault, &id)
+            .map_err(|reason| coded("store", &reason))
+    }
+
+    /// Local writes the server has not accepted yet.
+    #[wasm_bindgen(js_name = pendingCount)]
+    pub fn pending_count(&self) -> Result<usize, JsValue> {
+        let session = self.session()?;
+        let vault = session.vault()?;
+        session
+            .store()
+            .pending(&vault)
+            .map(|pending| pending.len())
+            .map_err(|reason| coded("store", &reason))
+    }
+
+    /// Kept versions that lost a conflict, as `{ conflictId, itemId, recordedAtMs, data }`.
+    pub fn conflicts(&self) -> Result<Array, JsValue> {
+        let session = self.session()?;
+        let vault = session.vault()?;
+        let store = session.store();
+        let conflicts = store
+            .conflicts(&vault)
+            .map_err(|reason| coded("store", &reason))?;
+        let result = Array::new();
+        for conflict in conflicts {
+            let kept = store
+                .open_conflict(&vault, conflict)
+                .map_err(|reason| coded("store", &reason))?;
+            let value = serde_json::json!({
+                "conflictId": conflict.conflict_id,
+                "itemId": conflict.item_id.to_string(),
+                "recordedAtMs": conflict.recorded_at_ms,
+                "kind": kept.kind,
+                "data": kept.data,
+            });
+            result.push(&JSON::parse(&value.to_string())?);
+        }
+        Ok(result)
+    }
+
+    /// Makes a kept version current again as a new write.
+    #[wasm_bindgen(js_name = restoreConflict)]
+    pub fn restore_conflict(&self, conflict_id: f64) -> Result<(), JsValue> {
+        let session = self.session()?;
+        let vault = session.vault()?;
+        session
+            .store()
+            .restore_conflict(&vault, conflict_id as i64)
+            .map_err(|reason| coded("store", &reason))
+    }
+
+    /// Discards a kept version.
+    #[wasm_bindgen(js_name = dismissConflict)]
+    pub fn dismiss_conflict(&self, conflict_id: f64) -> Result<(), JsValue> {
+        let session = self.session()?;
+        let vault = session.vault()?;
+        session
+            .store()
+            .dismiss_conflict(&vault, conflict_id as i64)
+            .map_err(|reason| coded("store", &reason))
+    }
+
+    #[wasm_bindgen(js_name = deviceId)]
+    pub fn device_id(&self) -> Result<String, JsValue> {
+        Ok(self.session()?.device.id.to_string())
+    }
+}

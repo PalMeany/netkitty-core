@@ -55,3 +55,7 @@ required-features = ["testing", "native"]
 [[test]]
 name = "e2e"
 required-features = ["testing", "native", "sqlite"]
+
+[[example]]
+name = "fake_server"
+required-features = ["testing"]
