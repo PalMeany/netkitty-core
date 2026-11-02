@@ -7,6 +7,15 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+netkitty-crypto = { version = "0.1.0", path = "../netkitty-crypto" }
+netkitty-model = { version = "0.1.0", path = "../netkitty-model" }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+thiserror = "2.0.21"
+uuid = "1.29.0"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tempfile = "3.27.0"

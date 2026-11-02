@@ -1,0 +1,692 @@
+use core::fmt;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use netkitty_crypto::{AccountKey, CryptoError, VaultKey, random_uuid};
+use netkitty_model::{
+    ConflictRecord, HlcClock, Item, ItemData, ItemRecord, Result as ModelResult, VaultMeta,
+    VaultSession, open_item,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use uuid::Uuid;
+
+use crate::{Result, StoreError, schema};
+
+const KEY_DEVICE: &str = "device_id";
+const KEY_ACCOUNT: &str = "account_id";
+const KEY_REGISTERED: &str = "registered";
+const KEY_SERVER: &str = "server_url";
+const KEY_EMAIL: &str = "email";
+
+const ITEM_COLUMNS: &str = "id, rev, seq, deleted, payload, updated_at, dirty";
+
+/// IDs created for a first-run local vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalAccount {
+    pub account_id: Uuid,
+    pub vault_id: Uuid,
+}
+
+/// A vault as stored: all opaque, the same bytes the server holds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VaultRow {
+    pub id: Uuid,
+    pub wrapped_vault_key: Vec<u8>,
+    pub wrapped_meta: Vec<u8>,
+    pub role: String,
+    pub cursor: u64,
+    /// The server knows this vault. False for a local vault before the first upload.
+    pub on_server: bool,
+}
+
+impl fmt::Debug for VaultRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultRow")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("cursor", &self.cursor)
+            .field("on_server", &self.on_server)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Unlocked {
+    account_id: Uuid,
+    account_key: AccountKey,
+    clock: HlcClock,
+    vaults: HashMap<Uuid, VaultSession>,
+}
+
+/// The local vault database. See the crate documentation.
+pub struct Store {
+    conn: Connection,
+    device_id: Uuid,
+    unlocked: Option<Unlocked>,
+    now_ms: fn() -> u64,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("device_id", &self.device_id)
+            .field("unlocked", &self.unlocked.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn parse_uuid(text: &str) -> Result<Uuid> {
+    text.parse()
+        .map_err(|_| StoreError::Corrupt("invalid uuid"))
+}
+
+fn record_from_row(row: &Row<'_>) -> rusqlite::Result<(String, ItemRecord)> {
+    let id: String = row.get(0)?;
+    Ok((
+        id,
+        ItemRecord {
+            id: Uuid::nil(),
+            rev: row.get::<_, i64>(1)? as u64,
+            seq: row.get::<_, i64>(2)? as u64,
+            deleted: row.get(3)?,
+            payload: row.get(4)?,
+            updated_at: row.get(5)?,
+            dirty: row.get(6)?,
+        },
+    ))
+}
+
+fn finish_record((id, mut record): (String, ItemRecord)) -> Result<ItemRecord> {
+    record.id = parse_uuid(&id)?;
+    Ok(record)
+}
+
+impl Store {
+    /// Opens or creates the database at `path`, readable by the owner only.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Self::with_connection(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::with_connection(Connection::open_in_memory()?)
+    }
+
+    fn with_connection(mut conn: Connection) -> Result<Self> {
+        schema::migrate(&mut conn)?;
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [KEY_DEVICE],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let device_id = match stored {
+            Some(text) => parse_uuid(&text)?,
+            None => {
+                let id = random_uuid()?;
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                    params![KEY_DEVICE, id.to_string()],
+                )?;
+                id
+            }
+        };
+        Ok(Self {
+            conn,
+            device_id,
+            unlocked: None,
+            now_ms: system_now_ms,
+        })
+    }
+
+    /// Replaces the wall clock used for HLCs, for tests.
+    pub fn set_clock(&mut self, now_ms: fn() -> u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// This install's device ID, used in HLCs and as `device.id` on the server.
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
+    }
+
+    pub fn account_id(&self) -> Result<Option<Uuid>> {
+        self.meta_get(KEY_ACCOUNT)?
+            .map(|text| parse_uuid(&text))
+            .transpose()
+    }
+
+    /// True once this store belongs to an account known to a server.
+    pub fn is_registered(&self) -> Result<bool> {
+        Ok(self.meta_get(KEY_REGISTERED)?.as_deref() == Some("1"))
+    }
+
+    pub fn server_url(&self) -> Result<Option<String>> {
+        self.meta_get(KEY_SERVER)
+    }
+
+    pub fn email(&self) -> Result<Option<String>> {
+        self.meta_get(KEY_EMAIL)
+    }
+
+    /// Records the account's server after registering or signing in. Nothing about the
+    /// local vault changes: the same keys and envelopes stay in place.
+    pub fn mark_registered(&mut self, server_url: &str, email: &str) -> Result<()> {
+        self.meta_set(KEY_SERVER, server_url)?;
+        self.meta_set(KEY_EMAIL, email)?;
+        self.meta_set(KEY_REGISTERED, "1")
+    }
+
+    /// First run for a user with no account: creates a personal vault under
+    /// `account_key`, which the caller keeps in the `SecretStore`, and unlocks it.
+    pub fn create_local(&mut self, account_key: &AccountKey) -> Result<LocalAccount> {
+        if self.account_id()?.is_some() {
+            return Err(StoreError::AlreadyInitialized);
+        }
+        let account_id = random_uuid()?;
+        let vault_id = random_uuid()?;
+        let vault_key = VaultKey::generate()?;
+        let wrapped_vault_key = account_key.wrap_vault_key(&account_id, &vault_id, &vault_key)?;
+        let wrapped_meta = vault_key.seal_meta(&vault_id, &VaultMeta::personal().encode()?)?;
+        self.meta_set(KEY_ACCOUNT, &account_id.to_string())?;
+        self.insert_vault_row(&VaultRow {
+            id: vault_id,
+            wrapped_vault_key,
+            wrapped_meta,
+            role: "owner".to_owned(),
+            cursor: 0,
+            on_server: false,
+        })?;
+        self.unlock(account_key)?;
+        Ok(LocalAccount {
+            account_id,
+            vault_id,
+        })
+    }
+
+    /// Takes on an existing account after a sign-in, and unlocks. A device with a
+    /// local-only vault under a different account refuses, since accepting would orphan
+    /// that vault; the caller has to resolve that with the user first.
+    pub fn adopt_account(&mut self, account_id: Uuid, account_key: &AccountKey) -> Result<()> {
+        match self.account_id()? {
+            Some(existing) if existing != account_id => return Err(StoreError::LocalVaultExists),
+            Some(_) => {}
+            None => self.meta_set(KEY_ACCOUNT, &account_id.to_string())?,
+        }
+        self.unlock(account_key)
+    }
+
+    /// Unlocks with the `account_key` from the `SecretStore`, decrypting every item into
+    /// memory. Items that do not open stay on disk and are reported as unreadable.
+    pub fn unlock(&mut self, account_key: &AccountKey) -> Result<()> {
+        let account_id = self.account_id()?.ok_or(StoreError::NotInitialized)?;
+        let mut clock = HlcClock::new(self.device_id.to_string());
+        let mut vaults = HashMap::new();
+        for row in self.vaults()? {
+            let key = account_key
+                .unwrap_vault_key(&account_id, &row.id, &row.wrapped_vault_key)
+                .map_err(|error| match error {
+                    CryptoError::Decrypt => StoreError::WrongKey,
+                    other => other.into(),
+                })?;
+            let mut session = VaultSession::new(row.id, key);
+            for record in self.load_records(&row.id)? {
+                session.load(&record, &mut clock);
+            }
+            vaults.insert(row.id, session);
+        }
+        self.unlocked = Some(Unlocked {
+            account_id,
+            account_key: account_key.duplicate(),
+            clock,
+            vaults,
+        });
+        Ok(())
+    }
+
+    /// Drops every decrypted item and key from memory.
+    pub fn lock(&mut self) {
+        self.unlocked = None;
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.unlocked.is_some()
+    }
+
+    fn state(&self) -> Result<&Unlocked> {
+        self.unlocked.as_ref().ok_or(StoreError::Locked)
+    }
+
+    fn state_mut(&mut self) -> Result<&mut Unlocked> {
+        self.unlocked.as_mut().ok_or(StoreError::Locked)
+    }
+
+    /// The unlocked account key, to wrap for the server at registration.
+    pub fn account_key(&self) -> Result<AccountKey> {
+        Ok(self.state()?.account_key.duplicate())
+    }
+
+    pub fn session(&self, vault_id: &Uuid) -> Result<&VaultSession> {
+        self.state()?
+            .vaults
+            .get(vault_id)
+            .ok_or(StoreError::UnknownVault)
+    }
+
+    fn insert_vault_row(&self, row: &VaultRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO vaults (id, wrapped_vault_key, wrapped_meta, role, cursor, on_server)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET
+                 wrapped_vault_key = excluded.wrapped_vault_key,
+                 wrapped_meta = excluded.wrapped_meta,
+                 role = excluded.role,
+                 on_server = excluded.on_server",
+            params![
+                row.id.to_string(),
+                row.wrapped_vault_key,
+                row.wrapped_meta,
+                row.role,
+                row.cursor as i64,
+                row.on_server,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Adds a vault received from the server. The key must open before anything is stored,
+    /// so a substituted wrapped key is refused here.
+    pub fn add_vault(&mut self, row: &VaultRow) -> Result<()> {
+        let key = {
+            let state = self.state()?;
+            state.account_key.unwrap_vault_key(
+                &state.account_id,
+                &row.id,
+                &row.wrapped_vault_key,
+            )?
+        };
+        self.insert_vault_row(row)?;
+        let records = self.load_records(&row.id)?;
+        let state = self.state_mut()?;
+        let mut session = VaultSession::new(row.id, key);
+        for record in &records {
+            session.load(record, &mut state.clock);
+        }
+        state.vaults.insert(row.id, session);
+        Ok(())
+    }
+
+    pub fn mark_vault_on_server(&mut self, vault_id: &Uuid) -> Result<()> {
+        self.conn.execute(
+            "UPDATE vaults SET on_server = 1 WHERE id = ?1",
+            [vault_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn vaults(&self) -> Result<Vec<VaultRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, wrapped_vault_key, wrapped_meta, role, cursor, on_server
+             FROM vaults ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, bool>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, wrapped_vault_key, wrapped_meta, role, cursor, on_server) = row?;
+            Ok(VaultRow {
+                id: parse_uuid(&id)?,
+                wrapped_vault_key,
+                wrapped_meta,
+                role,
+                cursor: cursor as u64,
+                on_server,
+            })
+        })
+        .collect()
+    }
+
+    /// The account's vault. In M1 every account has exactly one.
+    pub fn primary_vault(&self) -> Result<VaultRow> {
+        self.vaults()?
+            .into_iter()
+            .next()
+            .ok_or(StoreError::UnknownVault)
+    }
+
+    pub fn cursor(&self, vault_id: &Uuid) -> Result<u64> {
+        self.conn
+            .query_row(
+                "SELECT cursor FROM vaults WHERE id = ?1",
+                [vault_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|cursor| cursor as u64)
+            .ok_or(StoreError::UnknownVault)
+    }
+
+    pub fn set_cursor(&mut self, vault_id: &Uuid, cursor: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE vaults SET cursor = ?2 WHERE id = ?1",
+            params![vault_id.to_string(), cursor as i64],
+        )?;
+        Ok(())
+    }
+
+    fn load_records(&self, vault_id: &Uuid) -> Result<Vec<ItemRecord>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE vault_id = ?1 ORDER BY id"
+        ))?;
+        let rows = statement.query_map([vault_id.to_string()], record_from_row)?;
+        rows.map(|row| finish_record(row?)).collect()
+    }
+
+    pub fn record(&self, vault_id: &Uuid, item_id: &Uuid) -> Result<Option<ItemRecord>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE vault_id = ?1 AND id = ?2"),
+                [vault_id.to_string(), item_id.to_string()],
+                record_from_row,
+            )
+            .optional()?
+            .map(finish_record)
+            .transpose()
+    }
+
+    pub fn records(&self, vault_id: &Uuid) -> Result<Vec<ItemRecord>> {
+        self.load_records(vault_id)
+    }
+
+    /// Local writes the server has not accepted yet.
+    pub fn pending(&self, vault_id: &Uuid) -> Result<Vec<ItemRecord>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE vault_id = ?1 AND dirty = 1 ORDER BY id"
+        ))?;
+        let rows = statement.query_map([vault_id.to_string()], record_from_row)?;
+        rows.map(|row| finish_record(row?)).collect()
+    }
+
+    fn write_record(&self, vault_id: &Uuid, record: &ItemRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO items (vault_id, id, rev, seq, deleted, payload, updated_at, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (vault_id, id) DO UPDATE SET
+                 rev = excluded.rev,
+                 seq = excluded.seq,
+                 deleted = excluded.deleted,
+                 payload = excluded.payload,
+                 updated_at = excluded.updated_at,
+                 dirty = excluded.dirty",
+            params![
+                vault_id.to_string(),
+                record.id.to_string(),
+                record.rev as i64,
+                record.seq as i64,
+                record.deleted,
+                record.payload,
+                record.updated_at,
+                record.dirty,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn stamp(&mut self) -> Result<netkitty_model::Hlc> {
+        let now = (self.now_ms)();
+        Ok(self.state_mut()?.clock.tick(now))
+    }
+
+    fn commit_write(
+        &mut self,
+        vault_id: &Uuid,
+        prepared: ModelResult<(ItemRecord, Item)>,
+    ) -> Result<Uuid> {
+        let (record, item) = prepared?;
+        self.write_record(vault_id, &record)?;
+        let state = self.state_mut()?;
+        let session = state
+            .vaults
+            .get_mut(vault_id)
+            .ok_or(StoreError::UnknownVault)?;
+        session.accept(record.id, Some(item), &mut state.clock);
+        Ok(record.id)
+    }
+
+    fn stored(&self, vault_id: &Uuid, item_id: &Uuid) -> Result<ItemRecord> {
+        self.record(vault_id, item_id)?
+            .ok_or(StoreError::UnknownItem)
+    }
+
+    /// Adds a new item. It stays dirty until a sync pushes it.
+    pub fn insert(&mut self, vault_id: &Uuid, data: &ItemData) -> Result<Uuid> {
+        let id = random_uuid()?;
+        let hlc = self.stamp()?;
+        let prepared = self.session(vault_id)?.prepare_insert(id, data, hlc);
+        self.commit_write(vault_id, prepared)
+    }
+
+    /// Replaces an item's data. Unknown fields carried by `data` are kept, and an item
+    /// from a newer schema refuses the write.
+    pub fn update(&mut self, vault_id: &Uuid, item_id: &Uuid, data: &ItemData) -> Result<()> {
+        let current = self.stored(vault_id, item_id)?;
+        let hlc = self.stamp()?;
+        let prepared = self.session(vault_id)?.prepare_update(&current, data, hlc);
+        self.commit_write(vault_id, prepared).map(|_| ())
+    }
+
+    /// Replaces the item with a deletion, which syncs like any other write.
+    pub fn delete(&mut self, vault_id: &Uuid, item_id: &Uuid) -> Result<()> {
+        let current = self.stored(vault_id, item_id)?;
+        let hlc = self.stamp()?;
+        let prepared = self.session(vault_id)?.prepare_delete(&current, hlc);
+        self.commit_write(vault_id, prepared).map(|_| ())
+    }
+
+    /// Stores a version accepted from the server: replaces the envelope, clears `dirty`
+    /// and updates memory. `item` is `None` for an envelope this build cannot parse.
+    pub fn apply_remote(
+        &mut self,
+        vault_id: &Uuid,
+        record: &ItemRecord,
+        item: Option<Item>,
+    ) -> Result<()> {
+        self.write_record(vault_id, record)?;
+        let state = self.state_mut()?;
+        let session = state
+            .vaults
+            .get_mut(vault_id)
+            .ok_or(StoreError::UnknownVault)?;
+        session.accept(record.id, item, &mut state.clock);
+        Ok(())
+    }
+
+    /// Moves a pending write onto a newer server revision after the local version won.
+    pub fn rebase(&mut self, vault_id: &Uuid, item_id: &Uuid, rev: u64, seq: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE items SET rev = ?3, seq = ?4 WHERE vault_id = ?1 AND id = ?2",
+            params![
+                vault_id.to_string(),
+                item_id.to_string(),
+                rev as i64,
+                seq as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Records a server acceptance. If the item was edited again while the push was in
+    /// flight it stays dirty, now based on the new revision.
+    pub fn mark_pushed(
+        &mut self,
+        vault_id: &Uuid,
+        item_id: &Uuid,
+        pushed_payload: &[u8],
+        rev: u64,
+        seq: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE items SET rev = ?3, seq = ?4,
+                 dirty = CASE WHEN payload = ?5 THEN 0 ELSE dirty END
+             WHERE vault_id = ?1 AND id = ?2",
+            params![
+                vault_id.to_string(),
+                item_id.to_string(),
+                rev as i64,
+                seq as i64,
+                pushed_payload
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Marks an item for upload as new, for reconciling after `410 resync_required`.
+    pub fn mark_for_upload(&mut self, vault_id: &Uuid, item_id: &Uuid) -> Result<()> {
+        self.conn.execute(
+            "UPDATE items SET rev = 0, seq = 0, dirty = 1 WHERE vault_id = ?1 AND id = ?2",
+            [vault_id.to_string(), item_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps a local version that lost a conflict.
+    pub fn save_conflict(
+        &mut self,
+        vault_id: &Uuid,
+        loser: &ItemRecord,
+        winning_rev: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO conflicts (vault_id, item_id, base_rev, winning_rev, payload, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                vault_id.to_string(),
+                loser.id.to_string(),
+                loser.rev as i64,
+                winning_rev as i64,
+                loser.payload,
+                (self.now_ms)() as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn conflicts(&self, vault_id: &Uuid) -> Result<Vec<ConflictRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, item_id, base_rev, winning_rev, payload, recorded_at
+             FROM conflicts WHERE vault_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([vault_id.to_string()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (conflict_id, item_id, base_rev, winning_rev, payload, recorded_at) = row?;
+            Ok(ConflictRecord {
+                conflict_id,
+                item_id: parse_uuid(&item_id)?,
+                base_rev: base_rev as u64,
+                winning_rev: winning_rev as u64,
+                payload,
+                recorded_at_ms: recorded_at as u64,
+            })
+        })
+        .collect()
+    }
+
+    /// Decrypts the version kept for a conflict, to show or restore it.
+    pub fn open_conflict(&self, vault_id: &Uuid, conflict: &ConflictRecord) -> Result<Item> {
+        let session = self.session(vault_id)?;
+        Ok(open_item(
+            session.key(),
+            vault_id,
+            &conflict.item_id,
+            &conflict.payload,
+        )?)
+    }
+
+    /// Discards a kept conflict version.
+    pub fn dismiss_conflict(&mut self, conflict_id: i64) -> Result<()> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM conflicts WHERE id = ?1", [conflict_id])?;
+        if removed == 0 {
+            return Err(StoreError::UnknownConflict);
+        }
+        Ok(())
+    }
+
+    /// Makes the kept version current again as a new write, then discards the conflict.
+    pub fn restore_conflict(&mut self, vault_id: &Uuid, conflict_id: i64) -> Result<()> {
+        let conflict = self
+            .conflicts(vault_id)?
+            .into_iter()
+            .find(|conflict| conflict.conflict_id == conflict_id)
+            .ok_or(StoreError::UnknownConflict)?;
+        let restored = self.open_conflict(vault_id, &conflict)?;
+        let current = self.stored(vault_id, &conflict.item_id)?;
+        let hlc = self.stamp()?;
+        let prepared = self
+            .session(vault_id)?
+            .prepare_restore(&current, &restored, hlc);
+        self.commit_write(vault_id, prepared)?;
+        self.dismiss_conflict(conflict_id)
+    }
+
+    /// Deletes everything in the database except the device ID, for "remove this account
+    /// from this device". The caller clears the `SecretStore`.
+    pub fn wipe(&mut self) -> Result<()> {
+        self.unlocked = None;
+        self.conn.execute_batch(
+            "DELETE FROM conflicts;
+             DELETE FROM items;
+             DELETE FROM vaults;",
+        )?;
+        self.conn
+            .execute("DELETE FROM meta WHERE key <> ?1", [KEY_DEVICE])?;
+        Ok(())
+    }
+}

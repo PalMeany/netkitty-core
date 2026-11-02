@@ -1,14 +1,16 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Encrypted local store, as specified in `docs/crypto.md` ("Keys on a device").
+//!
+//! SQLite holds exactly what the server holds: envelopes, plus the sync cursor and the
+//! `conflicts` table. No key and no plaintext is ever written to the database. Keys come
+//! from the platform `SecretStore` at unlock, and decrypted items exist only in memory
+//! until [`Store::lock`].
+//!
+//! A local-only user has an `account_id`, an `account_key` and a vault like anyone else.
+//! Registration later wraps the same `account_key`, so nothing is re-encrypted.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod error;
+mod schema;
+mod store;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use error::{Result, StoreError};
+pub use store::{LocalAccount, Store, VaultRow};
