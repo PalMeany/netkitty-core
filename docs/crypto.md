@@ -1,0 +1,199 @@
+# Cryptography (normative)
+
+The server must never be able to read vault contents, even if it is fully compromised
+or actively malicious. This spec defines how. Do not add a primitive or change a
+format without updating this file.
+
+## Primitives
+
+| Purpose | Choice |
+| --- | --- |
+| Password KDF | Argon2id v1.3, 32-byte output |
+| Key derivation | HKDF-SHA-256, empty salt |
+| AEAD | XChaCha20-Poly1305 (24-byte nonce, 16-byte tag) |
+| Key agreement (M4 sharing) | X25519 |
+| Randomness | OS CSPRNG (`getrandom`) |
+| Binary in JSON | base64url, no padding |
+
+Use the RustCrypto implementations. Do not write primitives by hand.
+
+## Key hierarchy
+
+```
+password ─Argon2id(salt, params)─▶ stretched_key ─┐
+                      secret_key (optional mode) ─┴─▶ master_key
+                                      ├─HKDF "netkitty/v1/auth"─▶ auth_key ──▶ sent to server
+                                      └─HKDF "netkitty/v1/wrap"─▶ wrap_key
+                                                                    │ wraps
+recovery_code ─HKDF "netkitty/v1/recovery"─▶ recovery_key ─wraps─▶ account_key (random)
+              └HKDF "netkitty/v1/recovery-auth"─▶ recovery_auth     │ wraps
+                                                                    ├─▶ vault_key (random, per vault)
+                                                                    │     └─encrypts─▶ items, vault metadata
+                                                                    └─▶ x25519 private key
+```
+
+- `master_key` and `wrap_key` never leave the device and are not persisted.
+- `account_key`, each `vault_key` and the X25519 keypair are 32 random bytes generated
+  on the client.
+- Changing the password re-wraps `account_key` only. No item is re-encrypted.
+
+### Password handling
+
+1. Normalize the password with Unicode NFKC, then encode as UTF-8.
+2. Derive `stretched_key` with Argon2id using the account's `kdf` object.
+3. Derive `master_key` according to the account's security mode (below).
+
+The email is not an input, so users can change it without re-wrapping anything. The
+salt is 16 random bytes, generated at registration.
+
+### Security modes
+
+The user picks a mode at registration, and `kdf.secret_key` records it.
+
+| Mode | `kdf.secret_key` | `master_key` |
+| --- | --- | --- |
+| Password | `false` | `stretched_key` |
+| Password and secret key | `true` | `HKDF-SHA-256(ikm = stretched_key \|\| secret_key, info = "netkitty/v1/secret-key", L = 32)` |
+
+Password mode needs only the password on a new device, but a stolen database allows
+offline guessing. Secret key mode makes that guessing infeasible, at the cost of moving
+the key to every new device.
+
+`secret_key` is 32 random bytes generated on the client at registration and never sent
+to the server. It is displayed as Crockford base32 in groups of five with the prefix
+`NK1-`, and entered by hand or by QR code on a new device.
+
+Switching mode is a password change: re-derive `master_key` and re-wrap `account_key`.
+
+**`kdf.secret_key` from the server is only a hint.** A malicious server could report
+`false` to obtain a password-only `auth_key`, so a client that holds a secret key for
+this account must always use it, whatever the flag says. On a new device where the user
+has not entered the key yet, the server could at worst try to guess the password from
+`auth_key`. The vault stays safe, because `wrap_key` still depends on the secret key.
+
+### KDF parameters and the downgrade check
+
+Default: `m_kib = 65536`, `t = 3`, `p = 1`. Parallelism stays at 1 because the web
+client has no threads.
+
+The server supplies `kdf` at login, so **a malicious server could offer weak parameters
+to make `auth_key` cheap to brute-force.** Clients must reject parameters outside
+these bounds before deriving anything, and show an error rather than falling back:
+
+| Parameter | Minimum | Maximum |
+| --- | --- | --- |
+| `m_kib` | 32768 | 1048576 |
+| `t` | 2 | 10 |
+| `p` | 1 | 8 |
+| salt length | 16 bytes | 32 bytes |
+
+### Server-side verifier
+
+The server stores `Argon2id(auth_key, random_salt)` as a PHC string with `m = 19456`,
+`t = 2`, `p = 1`, and compares in constant time. It treats `auth_key` as a password. It
+stores nothing else derived from the password.
+
+### Account enumeration
+
+`prelogin` for an unknown email returns default parameters derived from
+`h = HMAC-SHA-256(server_secret, normalized_email)`: `salt = h[0..16]`, and
+`secret_key = h[16] < 64`. The response is stable and indistinguishable from a real
+account, and a `true` flag does not prove that an account exists.
+
+## Envelope
+
+Every encrypted value uses the same binary format, then base64url when placed in JSON:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | Version, `0x01` |
+| 1 | 24 | Nonce, random per message |
+| 25 | n | Ciphertext |
+| 25+n | 16 | Poly1305 tag |
+
+Reject unknown versions. Never reuse a nonce: generate one per encryption, never derive
+it from a counter stored in the database.
+
+### Associated data
+
+AAD binds a ciphertext to its place in the hierarchy, so the server cannot swap one
+ciphertext for another. AAD is the UTF-8 string below, with UUIDs in lowercase hyphenated
+form:
+
+| Value | AAD |
+| --- | --- |
+| `account_key` under `wrap_key` | `netkitty/v1/account-key\|{account_id}` |
+| `account_key` under `recovery_key` | `netkitty/v1/recovery-wrap\|{account_id}` |
+| X25519 private key | `netkitty/v1/x25519\|{account_id}` |
+| `vault_key` under `account_key` | `netkitty/v1/vault-key\|{account_id}\|{vault_id}` |
+| Vault metadata | `netkitty/v1/vault-meta\|{vault_id}` |
+| Item | `netkitty/v1/item\|{vault_id}\|{item_id}` |
+
+### Padding
+
+Item plaintext is padded before encryption so that ciphertext length does not reveal
+the item kind (an SSH key is much larger than a host): append `0x80`, then `0x00` until
+the length is a multiple of 256 bytes. Padding is always added. Reject malformed padding
+on decryption.
+
+## Replay and deletion
+
+- Each item carries a hybrid logical clock inside the ciphertext (see
+  [vault-schema.md](vault-schema.md)). A client must refuse to replace a known item with
+  a version whose HLC is older than the one it already has, so the server cannot roll an
+  item back on a device that has seen the newer version.
+- A deletion is a normal encrypted item with `deleted: true` in the plaintext. The
+  server-visible `deleted` flag exists only for garbage collection. **Clients trust the
+  plaintext, never the flag**, so a server cannot forge a deletion.
+
+## Recovery code
+
+Generated at registration, shown once, never stored by the client. It is 32 random bytes,
+displayed as Crockford base32 in groups of five. Both security modes have one, because
+`recovery_key` depends on neither the password nor the secret key. Without it, a
+forgotten password or a lost secret key means the vault is unrecoverable. That is the
+intended consequence of end-to-end encryption and the UI must say so plainly.
+
+The server stores `SHA-256(recovery_auth)`. A fast hash is correct here because
+`recovery_auth` has 256 bits of entropy.
+
+Completing a recovery sets a new password, a new recovery code, and in secret key mode
+a new secret key.
+
+## Keys on a device
+
+- `account_key`, `secret_key` and tokens go in the platform `SecretStore`, gated by
+  biometrics where available. The core never writes key material to disk itself.
+- The local SQLite store holds the same envelopes the server holds. Decrypted items exist
+  only in memory while unlocked, and are dropped on lock.
+- The web client holds keys in memory only, and locks on tab close and on idle. In
+  secret key mode it asks for the key at every sign-in.
+- A local-only user (no account) has an `account_key` too, generated on first run. It
+  stays in the `SecretStore`. Registration later wraps the same key, so nothing is
+  re-encrypted.
+
+## Threat model
+
+Protected against: a server or database compromise reading vault contents, a TLS proxy
+reading vault contents, KDF downgrade, ciphertext swapping, item rollback on a device
+that has seen a newer version, forged deletions.
+
+Not protected against, in v1:
+
+- **A compromised client device.** Malware with access to an unlocked app can read
+  everything.
+- **Weak passwords in password mode.** A stolen database permits offline guessing against
+  `wrapped_account_key`. Argon2id slows this down but cannot stop it for a weak password,
+  so clients must enforce a strength check at registration. Secret key mode closes this.
+- **Server omission.** The server can withhold updates or show different devices
+  different states. There is no signed log in v1.
+- **Metadata.** The server sees the email, device names and platforms, IP addresses,
+  item counts, padded sizes and sync timing.
+
+## Implementation requirements
+
+- Use `zeroize` for all key material. No `Debug`, `Display` or `Serialize` on secrets.
+- Compare secrets in constant time.
+- `netkitty-crypto` publishes `docs/crypto-vectors.json`: fixed inputs and expected
+  outputs for KDF, both security modes, HKDF labels, envelope and padding. Any future
+  implementation must reproduce them.

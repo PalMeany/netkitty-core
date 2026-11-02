@@ -1,0 +1,119 @@
+# NetKitty architecture
+
+NetKitty is a cross-platform SSH client with end-to-end encrypted sync. It is a
+free alternative to Termius: **no feature sits behind a paid tier.** The sync
+server is a single binary that anyone can self-host.
+
+This document and the three specs next to it are the contract between repositories.
+If an implementation needs to differ from a spec, change the spec in the same MR.
+
+| Spec | Covers |
+| --- | --- |
+| [crypto.md](crypto.md) | Key hierarchy, envelope format, KDF rules (normative) |
+| [sync-protocol.md](sync-protocol.md) | HTTP and WebSocket API (normative) |
+| [vault-schema.md](vault-schema.md) | Decrypted item formats (normative) |
+
+## Principles
+
+1. **The server is untrusted.** It stores ciphertext and the minimum metadata needed
+   to route it. Nothing about a host, key, username or snippet is readable server-side.
+2. **Accounts are optional.** The app works offline with a local vault and no sign-in.
+   Signing in later uploads the same vault; it never re-creates it.
+3. **The server URL is user-configurable in every client.** Public and self-hosted
+   instances run the same binary. No client may hard-code the public instance as the
+   only option; it is only the default value of a field.
+4. **One core, native UIs.** Protocol, crypto, storage and sync live in `netkitty-core`.
+   UI code never reimplements them.
+5. **Forward compatible by default.** Older clients must preserve what they do not
+   understand (see [vault-schema.md](vault-schema.md#forward-compatibility)).
+
+## Repositories
+
+| Repository | Role | Stack |
+| --- | --- | --- |
+| `netkitty-core` | Crypto, data model, local store, sync client, SSH, FFI | Rust |
+| `netkitty-backend` | Sync server (`netkitty-server`) | Rust, axum, sqlx, PostgreSQL |
+| `netkitty-frontend` | Web vault and account management | React, TypeScript, core via WASM |
+| `netkitty-macos` | macOS app | SwiftUI + AppKit |
+| `netkitty-ios` | iOS app | SwiftUI |
+| `netkitty-windows` | Windows app | WinUI 3, C# |
+| `netkitty-linux` | Linux app | GTK4 + libadwaita (gtk4-rs) |
+| `netkitty-android` | Android app | Kotlin, Jetpack Compose |
+
+The web client has no SSH: browsers cannot open raw TCP sockets, and relaying SSH
+through our server would break principle 1.
+
+`netkitty-backend` deliberately does not depend on `netkitty-core`. The server never
+touches crypto, so the wire format in `sync-protocol.md` is the only coupling. The
+core repository's end-to-end suite runs against a real server to keep the two honest.
+
+## Core layout
+
+`netkitty-core` is a Cargo workspace:
+
+| Crate | Responsibility | wasm32 |
+| --- | --- | --- |
+| `netkitty-crypto` | KDF, AEAD envelope, key hierarchy | yes |
+| `netkitty-model` | Item types, HLC, schema handling | yes |
+| `netkitty-store` | Encrypted local SQLite store | no |
+| `netkitty-sync` | API client, pull/push engine, conflict resolution | yes (engine) |
+| `netkitty-ssh` | SSH sessions, SFTP, port forwarding, known-hosts checks | no |
+| `netkitty-ffi` | UniFFI surface for Swift, Kotlin and C# | no |
+| `netkitty-wasm` | wasm-bindgen surface for the web client | yes |
+
+Crates that must compile to wasm32 cannot depend on tokio networking, SQLite or
+`netkitty-ssh`. Keep platform work behind traits.
+
+## Platform integration
+
+| Client | Core binding | Terminal widget | Secret store |
+| --- | --- | --- | --- |
+| macOS | UniFFI Swift, xcframework | SwiftTerm | Keychain, Touch ID |
+| iOS | UniFFI Swift, xcframework | SwiftTerm | Keychain, Face ID |
+| Linux | Rust crates directly | VTE (vte4-rs) | Secret Service (libsecret) |
+| Windows | uniffi-bindgen-cs | Decided in M3 | Windows Hello, Credential Locker |
+| Android | UniFFI Kotlin | Decided in M3 | Android Keystore, BiometricPrompt |
+| Web | wasm-bindgen | None | None: keys stay in memory for the session |
+
+The core exposes terminals as byte streams: bytes out, bytes in, resize. Each client
+feeds a platform terminal widget. Terminal emulation is not in the core.
+
+Platform capabilities reach the core through foreign traits rather than direct calls:
+`SecretStore`, `HostKeyVerifier`, and `TerminalDelegate`.
+
+## Milestones
+
+Every Termius tier is covered; the plan column is what Termius charges for it.
+
+| Feature | Termius plan | NetKitty |
+| --- | --- | --- |
+| SSH terminal, local vault | Starter | M1 |
+| SFTP, port forwarding | Starter | M1 |
+| Encrypted cloud vault, cross-device sync | Pro | M1 |
+| Web vault | n/a | M1 |
+| Self-hosted sync server | n/a | M1 |
+| Jump hosts, agent forwarding, OpenSSH config import | see termius.com | M2 |
+| Snippets, startup snippets, multi-execution | Pro | M2 |
+| Session logs | Pro | M2 |
+| Windows, Linux, iOS, Android apps | Starter | M3 |
+| Team vault, secure sharing, access control | Team, Business | M4 |
+| Real-time collaboration, shared session logs | Team | M4 |
+| SSO (OIDC, SAML) | Business add-on, Enterprise | M4 |
+| Mosh, Telnet, Serial, FIDO2 keys | see termius.com | M5 |
+| Terminal autocomplete | Starter | M5 |
+
+**M1 is the vertical slice:** core, backend, web vault and the macOS app. A user can
+create an account, add a host on one device, see it appear on another, and from the
+macOS app open an SSH session, browse files over SFTP and forward ports (local, remote
+and dynamic). Windows, Linux, iOS and Android follow once the core contract has been
+proven by a real client.
+
+## Working in these repositories
+
+- Until M1 ships, commit directly to `main`. After M1, work on `feat/…` or `fix/…`
+  branches and open a merge request.
+- Commits follow Conventional Commits, in English. Code, docs and identifiers are in
+  English because the project is public and self-hosted.
+- Crate and dependency versions: use current releases, and never pin from memory.
+- Never log secrets, decrypted item contents, or token values. Secret types use
+  `zeroize` and do not implement `Debug`.

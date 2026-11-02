@@ -1,0 +1,130 @@
+# Vault schema (normative)
+
+This is the plaintext inside an encrypted item, serialized as UTF-8 JSON. The server
+never sees it. The kind is inside the plaintext so that the server cannot tell a host
+from an SSH key.
+
+## Item
+
+```json
+{
+  "schema": 1,
+  "kind": "host",
+  "hlc": { "wall_ms": 1793620800000, "counter": 0, "device": "uuid" },
+  "deleted": false,
+  "data": { }
+}
+```
+
+`hlc` is a hybrid logical clock. Compare by `wall_ms`, then `counter`, then `device`
+as a string. On every local write:
+
+```
+wall_ms = max(now, last.wall_ms)
+counter = last.counter + 1 if wall_ms == last.wall_ms, else 0
+```
+
+`last` is the highest HLC the device has seen, including items received from others.
+This keeps ordering correct when device clocks disagree.
+
+A deleted item keeps `kind` and `hlc` and has `data: {}` (see
+[crypto.md](crypto.md#replay-and-deletion)).
+
+## Kinds
+
+Optional fields may be absent or `null`. References are item IDs and may dangle, because
+items sync independently. Treat a dangling reference as unset.
+
+### `group`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `name` | string | |
+| `parent_id` | uuid? | Nested groups |
+| `default_identity_id` | uuid? | Inherited by hosts in the group |
+
+### `host`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `label` | string | |
+| `address` | string | Hostname or IP |
+| `port` | integer | Default 22 |
+| `group_id` | uuid? | |
+| `identity_id` | uuid? | Falls back to the group default |
+| `tags` | string[] | |
+| `notes` | string? | |
+| `keepalive_secs` | integer? | |
+| `jump_host_ids` | uuid[] | Ordered. M2 |
+| `agent_forwarding` | boolean | Default false. M2 |
+| `startup_snippet_id` | uuid? | M2 |
+
+### `identity`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `label` | string | |
+| `username` | string | |
+| `password` | string? | |
+| `ssh_key_id` | uuid? | |
+
+### `ssh_key`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `label` | string | |
+| `algorithm` | string | `ed25519`, `ecdsa`, `rsa` |
+| `public_openssh` | string | `authorized_keys` format |
+| `private_openssh` | string | OpenSSH PEM format |
+| `passphrase` | string? | Only if the private key is itself encrypted |
+| `fingerprint_sha256` | string | `SHA256:…` |
+
+### `known_host`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `host` | string | |
+| `port` | integer | |
+| `algorithm` | string | |
+| `public_key` | string | |
+| `fingerprint_sha256` | string | |
+| `first_seen_at` | timestamp | |
+
+Trust on first use. **A changed key blocks the connection.** The user has to review both
+fingerprints and replace the entry explicitly; there is no "connect anyway once" path.
+Because `known_host` items sync, a key accepted on one device is trusted on all of them.
+
+### `snippet` (M2)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `label` | string | |
+| `script` | string | |
+| `tags` | string[] | |
+
+### `port_forward`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `label` | string | |
+| `host_id` | uuid | |
+| `kind` | string | `local`, `remote`, `dynamic` |
+| `bind_address` | string | Default `127.0.0.1` |
+| `bind_port` | integer | |
+| `dest_address` | string? | Not used for `dynamic` |
+| `dest_port` | integer? | Not used for `dynamic` |
+
+## Vault metadata
+
+`wrapped_meta` decrypts to `{ "schema": 1, "name": "Personal" }`.
+
+## Forward compatibility
+
+A device on an older version must not destroy data written by a newer one:
+
+- **Unknown fields are preserved.** Parsing keeps them, and they are written back on save.
+  In Rust, use `#[serde(flatten)]` into a map. `tests` must cover a round trip.
+- **Unknown kinds are stored and synced, but not shown.** Never drop them, and never
+  fail a sync because of one.
+- **A higher `schema` is preserved too.** The client treats that item as read-only and
+  shows that an update is needed.
