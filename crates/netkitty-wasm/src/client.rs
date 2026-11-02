@@ -50,10 +50,33 @@ impl Session {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Where new items go.
     fn vault(&self) -> Result<Uuid, JsValue> {
         self.store()
             .primary_vault_id()
             .ok_or_else(|| coded("no_vault", "sync first, so that the vault exists"))
+    }
+
+    /// Every vault, since an account can hold more than one and they do not merge.
+    fn vaults(&self) -> Result<Vec<Uuid>, JsValue> {
+        self.vault()?;
+        Ok(self.store().sorted_vault_ids())
+    }
+
+    /// The vault an existing item is in. Anything else goes to the primary vault, which
+    /// then answers for an ID it does not know.
+    fn vault_for(&self, item: &Uuid) -> Result<Uuid, JsValue> {
+        let holding = self.store().vault_holding(item);
+        match holding {
+            Some(vault) => Ok(vault),
+            None => self.vault(),
+        }
+    }
+
+    fn vault_of_conflict(&self, conflict_id: i64) -> Result<Uuid, JsValue> {
+        self.store()
+            .vault_of_conflict(conflict_id)
+            .ok_or_else(|| coded("store", "no such conflict"))
     }
 }
 
@@ -769,15 +792,17 @@ impl NetKittyClient {
     /// Unknown kinds and deletions never appear.
     pub fn items(&self, kind: Option<String>) -> Result<Array, JsValue> {
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vaults = session.vaults()?;
         let store = session.store();
-        let vault_session = store
-            .session(&vault)
-            .map_err(|reason| coded("store", &reason))?;
         let result = Array::new();
-        for (id, item) in vault_session.visible() {
-            if kind.as_deref().is_none_or(|wanted| wanted == item.kind) {
-                result.push(&item_to_js(id, item)?);
+        for vault in vaults {
+            let vault_session = store
+                .session(&vault)
+                .map_err(|reason| coded("store", &reason))?;
+            for (id, item) in vault_session.visible() {
+                if kind.as_deref().is_none_or(|wanted| wanted == item.kind) {
+                    result.push(&item_to_js(id, item)?);
+                }
             }
         }
         Ok(result)
@@ -788,7 +813,7 @@ impl NetKittyClient {
     pub fn get_item(&self, id: String) -> Result<JsValue, JsValue> {
         let id = parse_uuid(&id)?;
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vault = session.vault_for(&id)?;
         let store = session.store();
         let vault_session = store
             .session(&vault)
@@ -827,7 +852,7 @@ impl NetKittyClient {
         let id = parse_uuid(&id)?;
         let value = from_js(&data)?;
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vault = session.vault_for(&id)?;
         let mut store = session.store();
         let kind = store
             .session(&vault)
@@ -846,7 +871,7 @@ impl NetKittyClient {
     pub fn delete_item(&self, id: String) -> Result<(), JsValue> {
         let id = parse_uuid(&id)?;
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vault = session.vault_for(&id)?;
         session
             .store()
             .delete(&vault, &id)
@@ -857,35 +882,41 @@ impl NetKittyClient {
     #[wasm_bindgen(js_name = pendingCount)]
     pub fn pending_count(&self) -> Result<usize, JsValue> {
         let session = self.session()?;
-        let vault = session.vault()?;
-        session
-            .store()
-            .pending(&vault)
-            .map(|pending| pending.len())
-            .map_err(|reason| coded("store", &reason))
+        let vaults = session.vaults()?;
+        let store = session.store();
+        let mut count = 0;
+        for vault in vaults {
+            count += store
+                .pending(&vault)
+                .map_err(|reason| coded("store", &reason))?
+                .len();
+        }
+        Ok(count)
     }
 
     /// Kept versions that lost a conflict, as `{ conflictId, itemId, recordedAtMs, data }`.
     pub fn conflicts(&self) -> Result<Array, JsValue> {
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vaults = session.vaults()?;
         let store = session.store();
-        let conflicts = store
-            .conflicts(&vault)
-            .map_err(|reason| coded("store", &reason))?;
         let result = Array::new();
-        for conflict in conflicts {
-            let kept = store
-                .open_conflict(&vault, conflict)
+        for vault in vaults {
+            let conflicts = store
+                .conflicts(&vault)
                 .map_err(|reason| coded("store", &reason))?;
-            let value = serde_json::json!({
-                "conflictId": conflict.conflict_id,
-                "itemId": conflict.item_id.to_string(),
-                "recordedAtMs": conflict.recorded_at_ms,
-                "kind": kept.kind,
-                "data": kept.data,
-            });
-            result.push(&JSON::parse(&value.to_string())?);
+            for conflict in conflicts {
+                let kept = store
+                    .open_conflict(&vault, conflict)
+                    .map_err(|reason| coded("store", &reason))?;
+                let value = serde_json::json!({
+                    "conflictId": conflict.conflict_id,
+                    "itemId": conflict.item_id.to_string(),
+                    "recordedAtMs": conflict.recorded_at_ms,
+                    "kind": kept.kind,
+                    "data": kept.data,
+                });
+                result.push(&JSON::parse(&value.to_string())?);
+            }
         }
         Ok(result)
     }
@@ -894,7 +925,7 @@ impl NetKittyClient {
     #[wasm_bindgen(js_name = restoreConflict)]
     pub fn restore_conflict(&self, conflict_id: f64) -> Result<(), JsValue> {
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vault = session.vault_of_conflict(conflict_id as i64)?;
         session
             .store()
             .restore_conflict(&vault, conflict_id as i64)
@@ -905,7 +936,7 @@ impl NetKittyClient {
     #[wasm_bindgen(js_name = dismissConflict)]
     pub fn dismiss_conflict(&self, conflict_id: f64) -> Result<(), JsValue> {
         let session = self.session()?;
-        let vault = session.vault()?;
+        let vault = session.vault_of_conflict(conflict_id as i64)?;
         session
             .store()
             .dismiss_conflict(&vault, conflict_id as i64)

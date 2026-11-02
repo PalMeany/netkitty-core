@@ -842,6 +842,16 @@ impl FakeServer {
         id.parse().expect("a vault ID")
     }
 
+    /// The vault that holds an item, whichever account's.
+    pub fn vault_holding(&self, item: &str) -> Option<String> {
+        let state = self.state();
+        state
+            .vaults
+            .iter()
+            .find(|(_, vault)| vault.items.contains_key(item))
+            .map(|(id, _)| id.clone())
+    }
+
     /// Adds a row to every `changes` page of a vault, whatever it holds.
     pub fn add_raw_row(&self, vault: &Uuid, row: Value) {
         let mut state = self.state();

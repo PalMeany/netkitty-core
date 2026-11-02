@@ -486,12 +486,38 @@ impl Store {
         .collect()
     }
 
-    /// The account's vault. In M1 every account has exactly one.
+    /// Where new items go: the lowest ID among the vaults the account owns, so that every
+    /// device picks the same one. An account usually has one vault, and has two when a
+    /// second device signed in before the first had uploaded. Vaults do not merge, so
+    /// reads have to cover all of them.
     pub fn primary_vault(&self) -> Result<VaultRow> {
-        self.vaults()?
+        let vaults = self.vaults()?;
+        let owned = vaults.iter().position(|vault| vault.role == "owner");
+        vaults
             .into_iter()
-            .next()
+            .nth(owned.unwrap_or(0))
             .ok_or(StoreError::UnknownVault)
+    }
+
+    /// The vault holding an item, if any.
+    pub fn vault_holding(&self, item_id: &Uuid) -> Result<Option<Uuid>> {
+        for vault in self.vaults()? {
+            if self.record(&vault.id, item_id)?.is_some() {
+                return Ok(Some(vault.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The vault a kept conflict belongs to, if any.
+    pub fn vault_of_conflict(&self, conflict_id: i64) -> Result<Option<Uuid>> {
+        for vault in self.vaults()? {
+            let conflicts = self.conflicts(&vault.id)?;
+            if conflicts.iter().any(|kept| kept.conflict_id == conflict_id) {
+                return Ok(Some(vault.id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn cursor(&self, vault_id: &Uuid) -> Result<u64> {

@@ -278,35 +278,54 @@ impl Inner {
         }
     }
 
+    /// The vault an existing item is in. Anything else goes to the primary vault, which
+    /// then answers for an ID it does not know.
+    fn vault_for(&self, id: &Uuid) -> Result<Uuid, CoreError> {
+        let holding = self.store().vault_holding(id)?;
+        match holding {
+            Some(vault) => Ok(vault),
+            None => self.vault(),
+        }
+    }
+
+    /// Every vault, since an account can hold more than one and they do not merge.
+    fn vault_ids(&self) -> Result<Vec<Uuid>, CoreError> {
+        self.vault()?;
+        Ok(self.store().vaults()?.iter().map(|row| row.id).collect())
+    }
+
     fn items(&self) -> Result<Vec<(Uuid, bool, ItemData)>, CoreError> {
-        let vault = self.vault()?;
+        let vaults = self.vault_ids()?;
         let store = self.store();
-        let session = store.session(&vault)?;
-        Ok(session
-            .visible()
-            .filter_map(|(id, item)| {
+        let mut items = Vec::new();
+        for vault in vaults {
+            let session = store.session(&vault)?;
+            items.extend(session.visible().filter_map(|(id, item)| {
                 let typed = item.typed().ok().flatten()?;
                 Some((*id, item.is_read_only(), typed))
-            })
-            .collect())
+            }));
+        }
+        Ok(items)
     }
 
     fn save(&self, id: Option<&str>, data: &ItemData) -> Result<String, CoreError> {
-        let vault = self.vault()?;
-        let mut store = self.store();
         let id = match id {
             Some(id) => {
                 let id = parse_item_id(id)?;
-                store.update(&vault, &id, data)?;
+                let vault = self.vault_for(&id)?;
+                self.store().update(&vault, &id, data)?;
                 id
             }
-            None => store.insert(&vault, data)?,
+            None => {
+                let vault = self.vault()?;
+                self.store().insert(&vault, data)?
+            }
         };
         Ok(id.to_string())
     }
 
     fn typed_item(&self, id: Uuid) -> Option<ItemData> {
-        let vault = self.vault().ok()?;
+        let vault = self.vault_for(&id).ok()?;
         let store = self.store();
         let session = store.session(&vault).ok()?;
         let item = session.get(&id)?;
@@ -410,15 +429,24 @@ struct VaultKnownHosts(Arc<Inner>);
 #[async_trait]
 impl KnownHosts for VaultKnownHosts {
     async fn lookup(&self, host: &str, port: u16) -> netkitty_ssh::Result<Vec<KnownHost>> {
-        let vault = self
+        let failed = |error: String| netkitty_ssh::SshError::KnownHosts(error);
+        let vaults = self
             .0
-            .vault()
-            .map_err(|error| netkitty_ssh::SshError::KnownHosts(error.to_string()))?;
+            .vault_ids()
+            .map_err(|error| failed(error.to_string()))?;
         let store = self.0.store();
-        let session = store
-            .session(&vault)
-            .map_err(|error| netkitty_ssh::SshError::KnownHosts(error.to_string()))?;
-        pinned_keys(session.visible().map(|(_, item)| item), host, port)
+        let mut sessions = Vec::with_capacity(vaults.len());
+        for vault in &vaults {
+            sessions.push(
+                store
+                    .session(vault)
+                    .map_err(|error| failed(error.to_string()))?,
+            );
+        }
+        let items = sessions
+            .iter()
+            .flat_map(|session| session.visible().map(|(_, item)| item));
+        pinned_keys(items, host, port)
     }
 
     async fn remember(&self, key: &PresentedKey) -> netkitty_ssh::Result<()> {
@@ -642,17 +670,16 @@ impl NetKittyCore {
         let remote = inner.remote();
         let store = inner.store();
         let vaults = store.vaults()?;
-        let vault = vaults.first();
         let (mut pending, mut needing_update, mut conflicts) = (0, 0, 0);
-        if let Some(vault) = vault {
-            pending = store.pending(&vault.id)?.len() as u64;
-            conflicts = store.conflicts(&vault.id)?.len() as u64;
+        for vault in &vaults {
+            pending += store.pending(&vault.id)?.len() as u64;
+            conflicts += store.conflicts(&vault.id)?.len() as u64;
             if let Ok(session) = store.session(&vault.id) {
                 let read_only = session
                     .visible()
                     .filter(|(_, item)| item.is_read_only())
                     .count();
-                needing_update = (read_only + session.unreadable().len()) as u64;
+                needing_update += (read_only + session.unreadable().len()) as u64;
             }
         }
         Ok(CoreStatus {
@@ -1193,27 +1220,30 @@ impl NetKittyCore {
     }
 
     pub fn list_conflicts(&self) -> Result<Vec<ConflictEntry>, CoreError> {
-        let vault = self.inner.vault()?;
+        let vaults = self.inner.vault_ids()?;
         let store = self.inner.store();
-        let conflicts = store.conflicts(&vault)?;
-        conflicts
-            .iter()
-            .map(|conflict| {
+        let mut entries = Vec::new();
+        for vault in vaults {
+            for conflict in &store.conflicts(&vault)? {
                 let kept: Item = store.open_conflict(&vault, conflict)?;
-                Ok(ConflictEntry {
+                entries.push(ConflictEntry {
                     conflict_id: conflict.conflict_id,
                     item_id: conflict.item_id.to_string(),
                     kind: kept.kind.clone(),
                     recorded_at_ms: conflict.recorded_at_ms,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(entries)
     }
 
     /// Makes the kept version current again as a new write.
     pub fn restore_conflict(&self, conflict_id: i64) -> Result<(), CoreError> {
-        let vault = self.inner.vault()?;
-        Ok(self.inner.store().restore_conflict(&vault, conflict_id)?)
+        let mut store = self.inner.store();
+        let vault = store
+            .vault_of_conflict(conflict_id)?
+            .ok_or(netkitty_store::StoreError::UnknownConflict)?;
+        Ok(store.restore_conflict(&vault, conflict_id)?)
     }
 
     pub fn dismiss_conflict(&self, conflict_id: i64) -> Result<(), CoreError> {
@@ -1223,7 +1253,7 @@ impl NetKittyCore {
     /// Deletes any item, as an encrypted deletion that syncs.
     pub fn delete_item(&self, id: String) -> Result<(), CoreError> {
         let id = parse_item_id(&id)?;
-        let vault = self.inner.vault()?;
+        let vault = self.inner.vault_for(&id)?;
         Ok(self.inner.store().delete(&vault, &id)?)
     }
 
@@ -1372,7 +1402,6 @@ impl NetKittyCore {
     /// and port is deleted, and the presented key becomes the trusted one.
     pub fn replace_known_host(&self, presented: PresentedHostKey) -> Result<(), CoreError> {
         let presented = PresentedKey::from(presented);
-        let vault = self.inner.vault()?;
         let stale: Vec<Uuid> = self
             .inner
             .items()?
@@ -1386,11 +1415,9 @@ impl NetKittyCore {
                 _ => None,
             })
             .collect();
-        {
-            let mut store = self.inner.store();
-            for id in stale {
-                store.delete(&vault, &id)?;
-            }
+        for id in stale {
+            let vault = self.inner.vault_for(&id)?;
+            self.inner.store().delete(&vault, &id)?;
         }
         let data = ItemData::KnownHost(presented.to_known_host(rfc3339_now()));
         self.inner.save(None, &data).map(|_| ())

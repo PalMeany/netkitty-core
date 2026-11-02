@@ -275,9 +275,40 @@ impl MemoryStore {
         self.account_key.duplicate()
     }
 
-    /// The account's vault. In M1 every account has exactly one.
+    /// Where new items go: the same choice as `netkitty_store::Store::primary_vault`. Reads
+    /// have to cover every vault, because vaults do not merge.
     pub fn primary_vault_id(&self) -> Option<Uuid> {
-        self.vaults.keys().min().copied()
+        let owned = self
+            .vaults
+            .iter()
+            .filter(|(_, vault)| vault.role == "owner")
+            .map(|(id, _)| *id)
+            .min();
+        owned.or_else(|| self.vaults.keys().min().copied())
+    }
+
+    /// The vault holding an item, if any.
+    pub fn vault_holding(&self, item: &Uuid) -> Option<Uuid> {
+        self.sorted_vault_ids()
+            .into_iter()
+            .find(|id| self.vaults[id].records.contains_key(item))
+    }
+
+    /// The vault a kept conflict belongs to, if any.
+    pub fn vault_of_conflict(&self, conflict_id: i64) -> Option<Uuid> {
+        self.sorted_vault_ids().into_iter().find(|id| {
+            self.vaults[id]
+                .conflicts
+                .iter()
+                .any(|kept| kept.conflict_id == conflict_id)
+        })
+    }
+
+    /// Every vault, in the order they are read.
+    pub fn sorted_vault_ids(&self) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = self.vaults.keys().copied().collect();
+        ids.sort();
+        ids
     }
 
     pub fn session(&self, vault: &Uuid) -> StoreResult<&VaultSession> {

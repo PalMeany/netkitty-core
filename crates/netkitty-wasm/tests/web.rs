@@ -1032,3 +1032,45 @@ async fn yield_to_loop() {
     let promise = js_sys::Promise::resolve(&JsValue::UNDEFINED);
     wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
 }
+
+#[wasm_bindgen_test]
+async fn items_stay_visible_when_an_account_has_two_vaults() {
+    for _ in 0..4 {
+        let fake = FakeServer::new();
+        let first = client(&fake, "first");
+        let email = "two@example.com";
+        first
+            .prepare_registration(
+                email.to_owned(),
+                PASSWORD.to_owned(),
+                "password".to_owned(),
+                None,
+            )
+            .unwrap();
+        first.complete_registration().await.unwrap();
+        let second = client(&fake, "second");
+        second
+            .login(email.to_owned(), PASSWORD.to_owned(), None, None, None)
+            .await
+            .unwrap();
+        second.sync().await.unwrap();
+        first.sync().await.unwrap();
+
+        let host = |label: &str| js(json!({ "label": label, "address": "h" }));
+        let on_first = first.create_item("host".to_owned(), host("a")).unwrap();
+        let on_second = second.create_item("host".to_owned(), host("b")).unwrap();
+        second.sync().await.unwrap();
+        first.sync().await.unwrap();
+        second.sync().await.unwrap();
+
+        assert_eq!(first.items(None).unwrap().length(), 2);
+        assert_eq!(second.items(None).unwrap().length(), 2);
+        assert_eq!(
+            fake.vault_holding(&on_first),
+            fake.vault_holding(&on_second)
+        );
+        assert_ne!(first.get_item(on_second.clone()).unwrap(), JsValue::NULL);
+        second.delete_item(on_first).unwrap();
+        assert_eq!(second.items(None).unwrap().length(), 1);
+    }
+}

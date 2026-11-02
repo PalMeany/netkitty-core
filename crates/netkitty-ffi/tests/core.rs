@@ -629,6 +629,81 @@ async fn live_sync_runs_in_the_background() {
     second.core.stop_live();
 }
 
+/// The audit's case: the second device signs in before the first has uploaded, so the account
+/// ends up with two vaults, and which one sorts first is down to chance.
+#[tokio::test]
+async fn items_stay_visible_when_an_account_has_two_vaults() {
+    for _ in 0..8 {
+        let fake = FakeServer::new();
+        let first = app(&fake);
+        let address = email();
+        register(
+            &first.core,
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+        let from_first = first.core.save_host(new_host("first", "h", 22)).unwrap();
+
+        let second = app(&fake);
+        login(&second, &address, PASSWORD).await.unwrap();
+        second.core.sync_now().await.unwrap();
+        first.core.sync_now().await.unwrap();
+        second.core.sync_now().await.unwrap();
+
+        let new_on_first = first.core.save_host(new_host("a", "h", 22)).unwrap();
+        let new_on_second = second.core.save_host(new_host("b", "h", 22)).unwrap();
+        first.core.sync_now().await.unwrap();
+        second.core.sync_now().await.unwrap();
+        first.core.sync_now().await.unwrap();
+
+        for device in [&first, &second] {
+            let ids: Vec<String> = device
+                .core
+                .list_hosts()
+                .unwrap()
+                .into_iter()
+                .filter_map(|host| host.id)
+                .collect();
+            assert_eq!(ids.len(), 3);
+            for id in [&from_first, &new_on_first, &new_on_second] {
+                assert!(ids.contains(id));
+            }
+        }
+        assert_eq!(
+            fake.vault_holding(&new_on_first),
+            fake.vault_holding(&new_on_second)
+        );
+
+        // An item outside the primary vault stays editable and deletable where it is.
+        let mut host = first
+            .core
+            .list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|host| host.id.as_ref() == Some(&from_first))
+            .unwrap();
+        host.label = "edited".to_owned();
+        first.core.save_host(host).unwrap();
+        first.core.sync_now().await.unwrap();
+        second.core.sync_now().await.unwrap();
+        assert!(
+            second
+                .core
+                .list_hosts()
+                .unwrap()
+                .iter()
+                .any(|host| host.label == "edited")
+        );
+        second.core.delete_item(from_first.clone()).unwrap();
+        assert_eq!(second.core.list_hosts().unwrap().len(), 2);
+        assert_eq!(second.core.status().unwrap().pending_items, 1);
+    }
+}
+
 #[tokio::test]
 async fn a_failed_live_sync_says_which_failure_it_was() {
     let fake = FakeServer::new();
