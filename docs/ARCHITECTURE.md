@@ -81,6 +81,17 @@ feeds a platform terminal widget. Terminal emulation is not in the core.
 Platform capabilities reach the core through foreign traits rather than direct calls:
 `SecretStore`, `HostKeyVerifier`, and `TerminalDelegate`.
 
+## Public instance
+
+| Host | Serves |
+| --- | --- |
+| `netkitty.dev` | Website |
+| `app.netkitty.dev` | Web vault |
+| `api.netkitty.dev` | Sync server, and the default server URL in every client |
+
+All `.dev` domains are on the browser HSTS preload list, so these hosts must serve HTTPS
+from the first deployment.
+
 ## Milestones
 
 Every Termius tier is covered; the plan column is what Termius charges for it.
