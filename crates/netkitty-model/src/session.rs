@@ -1,3 +1,4 @@
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use netkitty_crypto::VaultKey;
@@ -11,12 +12,21 @@ use crate::{Hlc, HlcClock, Item, ItemData, ItemRecord, ModelError, Result, Visib
 /// The `prepare_*` methods stamp and seal a new version without changing the session.
 /// Callers persist the returned record first and then hand the item to
 /// [`VaultSession::accept`], so a failed write never leaves memory ahead of the disk.
-#[derive(Debug)]
 pub struct VaultSession {
     vault_id: Uuid,
     key: VaultKey,
     items: BTreeMap<Uuid, Item>,
     unreadable: BTreeSet<Uuid>,
+}
+
+impl fmt::Debug for VaultSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultSession")
+            .field("vault_id", &self.vault_id)
+            .field("items", &self.items.len())
+            .field("unreadable", &self.unreadable.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl VaultSession {
