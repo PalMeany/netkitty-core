@@ -307,7 +307,9 @@ impl NetKittyClient {
     /// First step of creating an account: makes the credentials and sends nothing. Returns
     /// `{ accountId, recoveryCode, secretKey }`. Show them, have the user confirm that they
     /// are saved, and only then call `completeRegistration`. Nothing here stores them.
-    /// Calling this again replaces them, so only the latest result counts.
+    /// Calling this again replaces them, so only the latest result counts, until a commit
+    /// may have reached the server: from then on this throws `credential_change_unknown`,
+    /// because what the user saved may be in force. `lock` clears that.
     #[wasm_bindgen(js_name = prepareRegistration)]
     pub fn prepare_registration(
         &self,
@@ -317,6 +319,14 @@ impl NetKittyClient {
         invite_code: Option<String>,
     ) -> Result<JsValue, JsValue> {
         let mode = parse_mode(&mode)?;
+        let undecided = self.shared.registration.borrow();
+        if undecided
+            .as_ref()
+            .is_some_and(|in_progress| in_progress.prepared.outcome_unknown())
+        {
+            return Err(change_unknown(true));
+        }
+        drop(undecided);
         let device = self.device(None)?;
         let account_id = random_uuid().map_err(from_crypto)?;
         let account_key = AccountKey::generate().map_err(from_crypto)?;
@@ -452,7 +462,9 @@ impl NetKittyClient {
     /// First step of changing the password, and the security mode when `mode` differs.
     /// Nothing changes on the server until `completePasswordChange`. Returns a newly
     /// generated `NK1-…` key when moving to secret key mode made one, otherwise `null`.
-    /// The user must save it before completing. Calling this again replaces the last one.
+    /// The user must save it before completing. Calling this again replaces the last one,
+    /// until a commit may have reached the server: from then on this throws
+    /// `credential_change_unknown`, because what the user saved may be in force.
     #[wasm_bindgen(js_name = preparePasswordChange)]
     pub async fn prepare_password_change(
         &self,
@@ -463,6 +475,15 @@ impl NetKittyClient {
     ) -> Result<Option<String>, JsValue> {
         let session = self.session()?;
         let mode = parse_mode(&mode)?;
+        if self
+            .shared
+            .password_change
+            .borrow()
+            .as_ref()
+            .is_some_and(PreparedPasswordChange::outcome_unknown)
+        {
+            return Err(change_unknown(true));
+        }
         let held = secret_key
             .map(|text| SecretKey::parse(&text))
             .transpose()

@@ -87,6 +87,12 @@ impl PreparedRegistration {
     pub fn retryable(&self) -> bool {
         self.commit.retryable
     }
+
+    /// Whether a commit may have reached the server. From then on these credentials may
+    /// be the live ones, so nothing may replace them.
+    pub fn outcome_unknown(&self) -> bool {
+        self.commit.outcome_unknown
+    }
 }
 
 /// First registration step: makes the credentials, and sends nothing. The account key is
@@ -273,6 +279,12 @@ impl PreparedPasswordChange {
     /// After a failed commit, whether committing again makes sense.
     pub fn retryable(&self) -> bool {
         self.commit.retryable
+    }
+
+    /// Whether a commit may have reached the server. From then on these credentials may
+    /// be the live ones, so nothing may replace them.
+    pub fn outcome_unknown(&self) -> bool {
+        self.commit.outcome_unknown
     }
 }
 

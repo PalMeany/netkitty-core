@@ -678,6 +678,16 @@ async fn a_lost_answer_to_a_password_change_then_a_refused_retry_keeps_the_new_k
     let error = web.complete_password_change().await.unwrap_err();
     assert_eq!(code_of(&error), "credential_change_unknown");
     assert!(may_retry(&error));
+    let replacing = web
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            None,
+            NEW.to_owned(),
+            "password".to_owned(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&replacing), "credential_change_unknown");
     let error = web.complete_password_change().await.unwrap_err();
     assert_eq!(code_of(&error), "credential_change_unknown");
     assert!(!may_retry(&error));
@@ -766,6 +776,10 @@ async fn a_lost_answer_to_register_then_a_refused_retry_leaves_what_was_shown_in
         let error = web.complete_registration().await.unwrap_err();
         assert_eq!(code_of(&error), "credential_change_unknown");
         assert!(may_retry(&error));
+        let replacing = web
+            .prepare_registration(email.to_owned(), PASSWORD.to_owned(), mode.to_owned(), None)
+            .unwrap_err();
+        assert_eq!(code_of(&replacing), "credential_change_unknown");
         let error = web.complete_registration().await.unwrap_err();
         assert_eq!(code_of(&error), "credential_change_unknown");
         assert!(!may_retry(&error));
