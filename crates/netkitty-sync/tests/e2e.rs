@@ -412,6 +412,16 @@ async fn scenario_live_events(target: &Target) {
 }
 
 /// The exact server behaviour the engine depends on, checked directly.
+async fn scenario_resend_verification(target: &Target) {
+    let api = netkitty_sync::ApiClient::new(target.url.clone(), target.http.clone());
+    api.resend_verification(&unique_email()).await.unwrap();
+    let error = api.resend_verification("not an address").await.unwrap_err();
+    assert!(
+        matches!(&error, netkitty_sync::SyncError::Api(api) if api.status == 400),
+        "{error}"
+    );
+}
+
 async fn scenario_server_contract(target: &Target) {
     let email = unique_email();
     let first = target.device("first");
@@ -506,6 +516,7 @@ fn sample_item() -> Item {
 }
 
 async fn run_all(target: &Target) {
+    scenario_resend_verification(target).await;
     scenario_two_devices(target, SecurityMode::Password).await;
     scenario_two_devices(target, SecurityMode::PasswordAndSecretKey).await;
     scenario_conflict(target).await;

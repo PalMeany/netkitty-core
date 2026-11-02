@@ -277,8 +277,11 @@ impl State {
             (Method::Post, ["v1", "auth", "register"]) => self.register(body),
             (Method::Post, ["v1", "auth", "verify-email"]) => self.verify_email(body),
             (Method::Post, ["v1", "auth", "resend-verification"]) => {
-                field(body, "email")?;
-                Ok(ok(204, Value::Null))
+                if field(body, "email")?.contains('@') {
+                    Ok(ok(204, Value::Null))
+                } else {
+                    Err(fail(400, "invalid_request"))
+                }
             }
             (Method::Post, ["v1", "auth", "login"]) => self.login(body),
             (Method::Post, ["v1", "auth", "refresh"]) => self.refresh(body),
