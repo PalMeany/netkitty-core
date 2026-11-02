@@ -1,14 +1,32 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The UniFFI surface for Swift, Kotlin and C#.
+//!
+//! [`NetKittyCore`] owns the store and the sync client, and every platform capability
+//! reaches the core through a foreign trait: [`SecretStore`], [`HostKeyVerifier`] and
+//! [`TerminalDelegate`]. Exported async functions run on one shared tokio runtime, so a
+//! host language only ever awaits them.
+//!
+//! Items cross this boundary as typed records. Each carries `extra_json`, the fields this
+//! build does not know: pass it back unchanged so that saving keeps what a newer client
+//! wrote.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#![allow(missing_debug_implementations)]
+// `CoreError::HostKeyChanged` carries both fingerprints by value for the host language.
+#![allow(clippy::result_large_err)]
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+uniffi::setup_scaffolding!();
+
+mod core;
+mod error;
+mod foreign;
+mod records;
+mod runtime;
+mod ssh;
+
+pub use crate::core::{
+    NetKittyCore, PendingRecovery, check_new_password, default_server_url, inspect_ssh_key,
+    is_valid_recovery_code, is_valid_secret_key, validate_server,
+};
+pub use error::CoreError;
+pub use foreign::{HostKeyVerifier, SecretStore, SyncDelegate, TerminalDelegate, TransferDelegate};
+pub use records::*;
+pub use ssh::{CancelHandle, PortForwardHandle, SftpSession, SshConnection, TerminalSession};

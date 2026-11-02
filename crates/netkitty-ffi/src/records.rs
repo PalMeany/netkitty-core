@@ -1,0 +1,635 @@
+//! Records crossing the boundary. Item records carry `extra_json`: treat it as opaque and
+//! pass it back on save. A `read_only` item was written by a newer version, so show it
+//! with a prompt to update, and do not offer to edit it.
+
+use netkitty_model::{
+    Group, Host, Identity, ItemData, KnownHost, Map, PortForward, Snippet, SshKey, Value,
+};
+use netkitty_ssh::{EntryKind as SshEntryKind, KeyInfo, PresentedKey, SftpEntry};
+use netkitty_sync::{AccountInfo, ApiDevice, InstanceInfo, Platform, SecurityMode, SyncReport};
+use uuid::Uuid;
+
+use crate::CoreError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ClientPlatform {
+    Macos,
+    Windows,
+    Linux,
+    Ios,
+    Android,
+    Web,
+}
+
+impl From<ClientPlatform> for Platform {
+    fn from(platform: ClientPlatform) -> Self {
+        match platform {
+            ClientPlatform::Macos => Self::Macos,
+            ClientPlatform::Windows => Self::Windows,
+            ClientPlatform::Linux => Self::Linux,
+            ClientPlatform::Ios => Self::Ios,
+            ClientPlatform::Android => Self::Android,
+            ClientPlatform::Web => Self::Web,
+        }
+    }
+}
+
+fn platform_name(platform: Platform) -> ClientPlatform {
+    match platform {
+        Platform::Macos => ClientPlatform::Macos,
+        Platform::Windows => ClientPlatform::Windows,
+        Platform::Linux => ClientPlatform::Linux,
+        Platform::Ios => ClientPlatform::Ios,
+        Platform::Android => ClientPlatform::Android,
+        Platform::Web => ClientPlatform::Web,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccountSecurity {
+    Password,
+    PasswordAndSecretKey,
+}
+
+impl From<AccountSecurity> for SecurityMode {
+    fn from(mode: AccountSecurity) -> Self {
+        match mode {
+            AccountSecurity::Password => Self::Password,
+            AccountSecurity::PasswordAndSecretKey => Self::PasswordAndSecretKey,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoreStatus {
+    pub has_vault: bool,
+    pub unlocked: bool,
+    pub signed_in: bool,
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub server_url: String,
+    pub device_id: String,
+    /// Local writes the server has not accepted yet.
+    pub pending_items: u64,
+    /// Items from a newer version, shown read-only or stored opaquely.
+    pub items_needing_update: u64,
+    pub conflicts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ServerInfo {
+    pub url: String,
+    pub name: String,
+    /// `open`, `invite` or `closed`.
+    pub registration: String,
+    pub email_verification: bool,
+    pub max_item_bytes: u64,
+    pub max_batch_items: u32,
+    /// `0` means no limit.
+    pub max_account_bytes: u64,
+}
+
+impl ServerInfo {
+    pub(crate) fn new(url: &str, info: InstanceInfo) -> Self {
+        Self {
+            url: url.to_owned(),
+            name: info.name,
+            registration: info.registration,
+            email_verification: info.email_verification,
+            max_item_bytes: info.limits.max_item_bytes,
+            max_batch_items: info.limits.max_batch_items,
+            max_account_bytes: info.limits.max_account_bytes,
+        }
+    }
+}
+
+/// Shown once. The recovery code is never stored. Without it, a forgotten password or a
+/// lost secret key means the vault is unrecoverable, and the UI must say so plainly.
+#[derive(uniffi::Record)]
+pub struct IssuedCredentials {
+    pub recovery_code: String,
+    /// `NK1-…`, in secret key mode. Also kept in the `SecretStore` on this device.
+    pub secret_key: Option<String>,
+    /// Email verification is on: confirm the address, then sign in.
+    pub verification_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccountRecord {
+    pub id: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub created_at: String,
+    pub usage_bytes: u64,
+}
+
+impl From<AccountInfo> for AccountRecord {
+    fn from(info: AccountInfo) -> Self {
+        Self {
+            id: info.id.to_string(),
+            email: info.email,
+            email_verified: info.email_verified,
+            created_at: info.created_at,
+            usage_bytes: info.usage_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceRecord {
+    pub id: String,
+    pub name: String,
+    pub platform: ClientPlatform,
+    pub created_at: String,
+    pub last_seen_at: Option<String>,
+    pub current: bool,
+}
+
+impl From<ApiDevice> for DeviceRecord {
+    fn from(device: ApiDevice) -> Self {
+        Self {
+            id: device.id.to_string(),
+            name: device.name,
+            platform: platform_name(device.platform),
+            created_at: device.created_at,
+            last_seen_at: device.last_seen_at,
+            current: device.current,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncSummary {
+    pub pulled: u64,
+    pub pushed: u64,
+    pub conflicts_local_won: u64,
+    pub conflicts_remote_won: u64,
+    /// Older versions refused. A non-zero value means the server tried to roll items back.
+    pub replays_refused: u64,
+    /// Envelopes that did not open. Non-zero means tampering or corruption on the server.
+    pub tampered_refused: u64,
+    pub oversized: u64,
+    pub resynced: bool,
+    pub reuploaded: u64,
+}
+
+impl From<&SyncReport> for SyncSummary {
+    fn from(report: &SyncReport) -> Self {
+        let count = |reason| {
+            report
+                .refused
+                .iter()
+                .filter(|refused| refused.reason == reason)
+                .count() as u64
+        };
+        Self {
+            pulled: report.pulled as u64,
+            pushed: report.pushed as u64,
+            conflicts_local_won: report.conflicts_local_won as u64,
+            conflicts_remote_won: report.conflicts_remote_won as u64,
+            replays_refused: count(netkitty_sync::RefusalReason::Replay),
+            tampered_refused: count(netkitty_sync::RefusalReason::Tampered),
+            oversized: report.oversized.len() as u64,
+            resynced: report.resynced,
+            reuploaded: report.reuploaded as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LiveState {
+    Connected,
+    Polling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ConflictEntry {
+    pub conflict_id: i64,
+    pub item_id: String,
+    pub kind: String,
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PresentedHostKey {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint_sha256: String,
+}
+
+impl From<&PresentedKey> for PresentedHostKey {
+    fn from(key: &PresentedKey) -> Self {
+        Self {
+            host: key.host.clone(),
+            port: key.port,
+            algorithm: key.algorithm.clone(),
+            public_key: key.public_key.clone(),
+            fingerprint_sha256: key.fingerprint_sha256.clone(),
+        }
+    }
+}
+
+impl From<PresentedHostKey> for PresentedKey {
+    fn from(key: PresentedHostKey) -> Self {
+        Self {
+            host: key.host,
+            port: key.port,
+            algorithm: key.algorithm,
+            public_key: key.public_key,
+            fingerprint_sha256: key.fingerprint_sha256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshKeyFacts {
+    pub algorithm: String,
+    pub public_openssh: String,
+    pub fingerprint_sha256: String,
+}
+
+impl From<KeyInfo> for SshKeyFacts {
+    fn from(info: KeyInfo) -> Self {
+        Self {
+            algorithm: info.algorithm,
+            public_openssh: info.public_openssh,
+            fingerprint_sha256: info.fingerprint_sha256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RemoteEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: RemoteEntryKind,
+    pub size: Option<u64>,
+    pub permissions: Option<u32>,
+    pub modified_secs: Option<u32>,
+}
+
+impl From<SftpEntry> for RemoteEntry {
+    fn from(entry: SftpEntry) -> Self {
+        Self {
+            name: entry.name,
+            path: entry.path,
+            kind: match entry.kind {
+                SshEntryKind::File => RemoteEntryKind::File,
+                SshEntryKind::Directory => RemoteEntryKind::Directory,
+                SshEntryKind::Symlink => RemoteEntryKind::Symlink,
+                SshEntryKind::Other => RemoteEntryKind::Other,
+            },
+            size: entry.size,
+            permissions: entry.permissions,
+            modified_secs: entry.modified,
+        }
+    }
+}
+
+/// How to reach a host when not going through a vault item.
+#[derive(uniffi::Record)]
+pub struct DirectConnection {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<String>,
+    pub private_openssh: Option<String>,
+    pub passphrase: Option<String>,
+    pub keepalive_secs: Option<u32>,
+}
+
+fn parse_id(text: &str) -> Result<Uuid, CoreError> {
+    text.parse().map_err(|_| CoreError::InvalidInput {
+        reason: "not a valid item ID".to_owned(),
+    })
+}
+
+fn parse_optional(text: &Option<String>) -> Result<Option<Uuid>, CoreError> {
+    text.as_deref().map(parse_id).transpose()
+}
+
+fn parse_list(texts: &[String]) -> Result<Vec<Uuid>, CoreError> {
+    texts.iter().map(|text| parse_id(text)).collect()
+}
+
+fn ids_to_strings(ids: &[Uuid]) -> Vec<String> {
+    ids.iter().map(ToString::to_string).collect()
+}
+
+fn optional_string(id: &Option<Uuid>) -> Option<String> {
+    id.as_ref().map(ToString::to_string)
+}
+
+fn extra_to_json(extra: &Map<String, Value>) -> String {
+    if extra.is_empty() {
+        String::new()
+    } else {
+        Value::Object(extra.clone()).to_string()
+    }
+}
+
+fn json_to_extra(text: &str) -> Result<Map<String, Value>, CoreError> {
+    if text.is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(CoreError::InvalidInput {
+            reason: "extra_json is not a JSON object".to_owned(),
+        }),
+    }
+}
+
+/// A row of an item list: the item ID and whether it is read-only.
+pub(crate) struct Meta {
+    pub id: Uuid,
+    pub read_only: bool,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct GroupRecord {
+    /// `None` when creating.
+    pub id: Option<String>,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub default_identity_id: Option<String>,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl GroupRecord {
+    pub(crate) fn from_model(meta: Meta, value: &Group) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            name: value.name.clone(),
+            parent_id: optional_string(&value.parent_id),
+            default_identity_id: optional_string(&value.default_identity_id),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        Ok(ItemData::Group(Group {
+            name: self.name.clone(),
+            parent_id: parse_optional(&self.parent_id)?,
+            default_identity_id: parse_optional(&self.default_identity_id)?,
+            extra: json_to_extra(&self.extra_json)?,
+        }))
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct HostRecord {
+    pub id: Option<String>,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub group_id: Option<String>,
+    pub identity_id: Option<String>,
+    pub tags: Vec<String>,
+    pub notes: Option<String>,
+    pub keepalive_secs: Option<u32>,
+    /// M2. Preserved, not acted on.
+    pub jump_host_ids: Vec<String>,
+    /// M2. Preserved, not acted on.
+    pub agent_forwarding: bool,
+    /// M2. Preserved, not acted on.
+    pub startup_snippet_id: Option<String>,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl HostRecord {
+    pub(crate) fn from_model(meta: Meta, value: &Host) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            label: value.label.clone(),
+            address: value.address.clone(),
+            port: value.port,
+            group_id: optional_string(&value.group_id),
+            identity_id: optional_string(&value.identity_id),
+            tags: value.tags.clone(),
+            notes: value.notes.clone(),
+            keepalive_secs: value.keepalive_secs,
+            jump_host_ids: ids_to_strings(&value.jump_host_ids),
+            agent_forwarding: value.agent_forwarding,
+            startup_snippet_id: optional_string(&value.startup_snippet_id),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        Ok(ItemData::Host(Host {
+            label: self.label.clone(),
+            address: self.address.clone(),
+            port: self.port,
+            group_id: parse_optional(&self.group_id)?,
+            identity_id: parse_optional(&self.identity_id)?,
+            tags: self.tags.clone(),
+            notes: self.notes.clone(),
+            keepalive_secs: self.keepalive_secs,
+            jump_host_ids: parse_list(&self.jump_host_ids)?,
+            agent_forwarding: self.agent_forwarding,
+            startup_snippet_id: parse_optional(&self.startup_snippet_id)?,
+            extra: json_to_extra(&self.extra_json)?,
+        }))
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct IdentityRecord {
+    pub id: Option<String>,
+    pub label: String,
+    pub username: String,
+    pub password: Option<String>,
+    pub ssh_key_id: Option<String>,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl IdentityRecord {
+    pub(crate) fn from_model(meta: Meta, value: &Identity) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            label: value.label.clone(),
+            username: value.username.clone(),
+            password: value.password.clone(),
+            ssh_key_id: optional_string(&value.ssh_key_id),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        Ok(ItemData::Identity(Identity {
+            label: self.label.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            ssh_key_id: parse_optional(&self.ssh_key_id)?,
+            extra: json_to_extra(&self.extra_json)?,
+        }))
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct SshKeyRecord {
+    pub id: Option<String>,
+    pub label: String,
+    pub algorithm: String,
+    pub public_openssh: String,
+    pub private_openssh: String,
+    pub passphrase: Option<String>,
+    pub fingerprint_sha256: String,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl SshKeyRecord {
+    pub(crate) fn from_model(meta: Meta, value: &SshKey) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            label: value.label.clone(),
+            algorithm: value.algorithm.clone(),
+            public_openssh: value.public_openssh.clone(),
+            private_openssh: value.private_openssh.clone(),
+            passphrase: value.passphrase.clone(),
+            fingerprint_sha256: value.fingerprint_sha256.clone(),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        Ok(ItemData::SshKey(SshKey {
+            label: self.label.clone(),
+            algorithm: self.algorithm.clone(),
+            public_openssh: self.public_openssh.clone(),
+            private_openssh: self.private_openssh.clone(),
+            passphrase: self.passphrase.clone(),
+            fingerprint_sha256: self.fingerprint_sha256.clone(),
+            extra: json_to_extra(&self.extra_json)?,
+        }))
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct KnownHostRecord {
+    pub id: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint_sha256: String,
+    pub first_seen_at: String,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl KnownHostRecord {
+    pub(crate) fn from_model(meta: Meta, value: &KnownHost) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            host: value.host.clone(),
+            port: value.port,
+            algorithm: value.algorithm.clone(),
+            public_key: value.public_key.clone(),
+            fingerprint_sha256: value.fingerprint_sha256.clone(),
+            first_seen_at: value.first_seen_at.clone(),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct SnippetRecord {
+    pub id: Option<String>,
+    pub label: String,
+    pub script: String,
+    pub tags: Vec<String>,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl SnippetRecord {
+    pub(crate) fn from_model(meta: Meta, value: &Snippet) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            label: value.label.clone(),
+            script: value.script.clone(),
+            tags: value.tags.clone(),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        Ok(ItemData::Snippet(Snippet {
+            label: self.label.clone(),
+            script: self.script.clone(),
+            tags: self.tags.clone(),
+            extra: json_to_extra(&self.extra_json)?,
+        }))
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct PortForwardRecord {
+    pub id: Option<String>,
+    pub label: String,
+    pub host_id: String,
+    /// `local`, `remote` or `dynamic`.
+    pub kind: String,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub dest_address: Option<String>,
+    pub dest_port: Option<u16>,
+    pub read_only: bool,
+    pub extra_json: String,
+}
+
+impl PortForwardRecord {
+    pub(crate) fn from_model(meta: Meta, value: &PortForward) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            label: value.label.clone(),
+            host_id: value.host_id.to_string(),
+            kind: value.kind.clone(),
+            bind_address: value.bind_address.clone(),
+            bind_port: value.bind_port,
+            dest_address: value.dest_address.clone(),
+            dest_port: value.dest_port,
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        Ok(ItemData::PortForward(PortForward {
+            label: self.label.clone(),
+            host_id: parse_id(&self.host_id)?,
+            kind: self.kind.clone(),
+            bind_address: self.bind_address.clone(),
+            bind_port: self.bind_port,
+            dest_address: self.dest_address.clone(),
+            dest_port: self.dest_port,
+            extra: json_to_extra(&self.extra_json)?,
+        }))
+    }
+}
+
+pub(crate) fn parse_item_id(text: &str) -> Result<Uuid, CoreError> {
+    parse_id(text)
+}

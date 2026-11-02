@@ -389,6 +389,36 @@ fn registering_a_local_user_changes_no_envelope() {
 }
 
 #[test]
+fn signing_out_keeps_the_vault_and_detaching_queues_it_for_upload_again() {
+    let (mut store, _, vault) = new_store();
+    let id = store.insert(&vault, &host("web")).unwrap();
+    store
+        .mark_registered("https://example.test", "a@example.com")
+        .unwrap();
+    let payload = store.record(&vault, &id).unwrap().unwrap().payload;
+    store.mark_pushed(&vault, &id, &payload, 3, 9).unwrap();
+    store.mark_vault_on_server(&vault).unwrap();
+    store.set_cursor(&vault, 9).unwrap();
+
+    store.mark_signed_out().unwrap();
+    assert!(!store.is_registered().unwrap());
+    assert_eq!(store.record(&vault, &id).unwrap().unwrap().rev, 3);
+    assert_eq!(
+        store.server_url().unwrap().as_deref(),
+        Some("https://example.test")
+    );
+
+    store.detach_from_server().unwrap();
+    let record = store.record(&vault, &id).unwrap().unwrap();
+    assert_eq!((record.rev, record.dirty), (0, true));
+    assert_eq!(record.payload, payload, "no envelope changes");
+    assert_eq!(store.cursor(&vault).unwrap(), 0);
+    assert!(!store.primary_vault().unwrap().on_server);
+    assert_eq!(store.email().unwrap(), None);
+    assert_eq!(store.server_url().unwrap(), None);
+}
+
+#[test]
 fn a_fresh_device_adopts_an_account_and_adds_its_vault() {
     let account_key = AccountKey::generate().unwrap();
     let account = random_uuid().unwrap();

@@ -132,6 +132,12 @@ impl ApiClient {
         self.store_tokens(None);
     }
 
+    /// Drops tokens from memory on lock. The session lives on in the `SecretStore`, so
+    /// the [`TokenSink`] is not told.
+    pub fn forget_tokens(&self) {
+        *locked(&self.tokens) = None;
+    }
+
     fn store_tokens(&self, tokens: Option<Tokens>) {
         let sink = locked(&self.token_sink).clone();
         if let Some(sink) = sink {

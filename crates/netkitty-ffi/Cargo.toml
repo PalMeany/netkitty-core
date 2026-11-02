@@ -6,7 +6,39 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
-[dependencies]
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "netkitty_ffi"
 
-[lints]
-workspace = true
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+# The bindgen CLI, used by scripts/build-apple.sh.
+cli = ["uniffi/cli"]
+
+[dependencies]
+async-trait = "0.1.92"
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
+netkitty-crypto = { version = "0.1.0", path = "../netkitty-crypto" }
+netkitty-model = { version = "0.1.0", path = "../netkitty-model" }
+netkitty-ssh = { version = "0.1.0", path = "../netkitty-ssh" }
+netkitty-store = { version = "0.1.0", path = "../netkitty-store" }
+netkitty-sync = { version = "0.1.0", path = "../netkitty-sync", features = ["native", "sqlite"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["formatting"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync"] }
+uniffi = "0.32.2"
+uuid = "1.29.0"
+zeroize = "1.9.1"
+
+[dev-dependencies]
+netkitty-sync = { version = "0.1.0", path = "../netkitty-sync", features = ["native", "sqlite", "testing"] }
+russh = "0.65.0"
+russh-sftp = "3.0.1"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "net", "io-util", "rt-multi-thread", "time", "sync"] }

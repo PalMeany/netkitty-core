@@ -339,12 +339,7 @@ async fn shell_close_ends_the_stream() {
         .unwrap()
         .into_parts();
     handle.close().await.unwrap();
-    loop {
-        match timeout(WAIT, events.recv()).await.unwrap() {
-            Some(ShellEvent::Output(_)) => continue,
-            Some(ShellEvent::Closed { .. }) | None => break,
-        }
-    }
+    while let Some(ShellEvent::Output(_)) = timeout(WAIT, events.recv()).await.unwrap() {}
 }
 
 #[tokio::test]
@@ -356,12 +351,7 @@ async fn shell_close_is_bounded_when_the_server_ignores_it() {
     read_until(&mut shell, b"hung").await;
     let started = Instant::now();
     shell.close().await.unwrap();
-    loop {
-        match timeout(WAIT, shell.next_event()).await.unwrap() {
-            Some(ShellEvent::Output(_)) => continue,
-            Some(ShellEvent::Closed { .. }) | None => break,
-        }
-    }
+    while let Some(ShellEvent::Output(_)) = timeout(WAIT, shell.next_event()).await.unwrap() {}
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
@@ -781,12 +771,7 @@ async fn closing_the_session_ends_channels() {
     let session = logged_in(&server).await;
     let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
     session.close().await.unwrap();
-    loop {
-        match timeout(WAIT, shell.next_event()).await.unwrap() {
-            Some(ShellEvent::Output(_)) => continue,
-            Some(ShellEvent::Closed { .. }) | None => break,
-        }
-    }
+    while let Some(ShellEvent::Output(_)) = timeout(WAIT, shell.next_event()).await.unwrap() {}
     let started = Instant::now();
     while !session.is_closed() {
         assert!(started.elapsed() < WAIT);

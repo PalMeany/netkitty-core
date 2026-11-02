@@ -27,7 +27,7 @@ pub const KEY_PASSPHRASE: &str = "fixture passphrase";
 
 pub fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
+        .join("../netkitty-ssh/tests/fixtures")
         .join(name);
     std::fs::read_to_string(path).unwrap()
 }

@@ -1,0 +1,1017 @@
+//! The whole surface through the same types Swift sees, on fake transports.
+
+#[path = "../../netkitty-ssh/tests/support/mod.rs"]
+mod ssh_support;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use netkitty_ffi::*;
+use netkitty_sync::testing::FakeServer;
+use serde_json::json;
+use ssh_support::{PASSWORD as SSH_PASSWORD, TestServer, USER};
+use tokio::net::{TcpListener, TcpStream};
+
+const PASSWORD: &str = "correct horse battery staple";
+const URL: &str = "https://fake.test";
+
+#[derive(Default)]
+struct MemorySecrets(Mutex<HashMap<String, Vec<u8>>>);
+
+impl SecretStore for MemorySecrets {
+    fn get(&self, key: String) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(self.0.lock().unwrap().get(&key).cloned())
+    }
+    fn set(&self, key: String, value: Vec<u8>) -> Result<(), CoreError> {
+        self.0.lock().unwrap().insert(key, value);
+        Ok(())
+    }
+    fn delete(&self, key: String) -> Result<(), CoreError> {
+        self.0.lock().unwrap().remove(&key);
+        Ok(())
+    }
+}
+
+struct App {
+    core: Arc<NetKittyCore>,
+    secrets: Arc<MemorySecrets>,
+    _dir: tempfile::TempDir,
+}
+
+fn app(fake: &FakeServer) -> App {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = NetKittyCore::for_testing(
+        dir.path().join("vault.db").to_str().unwrap(),
+        secrets.clone(),
+        Arc::new(fake.clone()),
+        Arc::new(fake.live()),
+        URL,
+    )
+    .unwrap();
+    App {
+        core,
+        secrets,
+        _dir: dir,
+    }
+}
+
+fn email() -> String {
+    format!("{}@example.com", netkitty_crypto::random_uuid().unwrap())
+}
+
+fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
+    HostRecord {
+        id: None,
+        label: label.to_owned(),
+        address: address.to_owned(),
+        port,
+        group_id: None,
+        identity_id: None,
+        tags: vec![],
+        notes: None,
+        keepalive_secs: None,
+        jump_host_ids: vec![],
+        agent_forwarding: false,
+        startup_snippet_id: None,
+        read_only: false,
+        extra_json: String::new(),
+    }
+}
+
+fn identity(label: &str, username: &str, password: Option<&str>) -> IdentityRecord {
+    IdentityRecord {
+        id: None,
+        label: label.to_owned(),
+        username: username.to_owned(),
+        password: password.map(str::to_owned),
+        ssh_key_id: None,
+        read_only: false,
+        extra_json: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn local_vault_then_register_then_second_device() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    assert!(!first.core.status().unwrap().has_vault);
+    first.core.create_local_vault().await.unwrap();
+    let status = first.core.status().unwrap();
+    assert!(status.has_vault && status.unlocked && !status.signed_in);
+
+    let id = first
+        .core
+        .save_host(new_host("web", "192.0.2.1", 22))
+        .unwrap();
+    assert_eq!(first.core.status().unwrap().pending_items, 1);
+
+    let address = email();
+    let issued = first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(is_valid_recovery_code(issued.recovery_code));
+    assert!(issued.secret_key.is_none());
+    let summary = first.core.sync_now().await.unwrap();
+    assert_eq!(summary.pushed, 1);
+    assert!(first.core.status().unwrap().signed_in);
+
+    let second = app(&fake);
+    second
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+    second.core.sync_now().await.unwrap();
+    let hosts = second.core.list_hosts().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].id.as_deref(), Some(id.as_str()));
+    assert_eq!(hosts[0].label, "web");
+}
+
+#[tokio::test]
+async fn lock_unlock_restores_vault_and_session() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    first
+        .core
+        .register(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    first.core.sync_now().await.unwrap();
+    first.core.save_host(new_host("web", "h", 22)).unwrap();
+
+    first.core.lock();
+    assert!(!first.core.status().unwrap().unlocked);
+    assert!(matches!(first.core.list_hosts(), Err(CoreError::Locked)));
+    assert!(matches!(
+        first.core.sync_now().await,
+        Err(CoreError::Locked)
+    ));
+
+    first.core.unlock().await.unwrap();
+    assert_eq!(first.core.list_hosts().unwrap().len(), 1);
+    assert_eq!(first.core.sync_now().await.unwrap().pushed, 1);
+}
+
+#[tokio::test]
+async fn no_account_key_in_the_database_only_in_the_secret_store() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    first.core.create_local_vault().await.unwrap();
+    let key = first
+        .secrets
+        .get("account_key".to_owned())
+        .unwrap()
+        .expect("kept in the SecretStore");
+    assert_eq!(key.len(), 32);
+    let path = first._dir.path().join("vault.db");
+    first.core.lock();
+    let bytes = std::fs::read(path).unwrap();
+    assert!(!bytes.windows(32).any(|window| window == key.as_slice()));
+}
+
+#[tokio::test]
+async fn secret_key_mode_prompts_then_remembers() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let address = email();
+    let issued = first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+            None,
+        )
+        .await
+        .unwrap();
+    let secret_key = issued.secret_key.unwrap();
+    assert!(secret_key.starts_with("NK1-"));
+    assert!(is_valid_secret_key(secret_key.clone()));
+    first.core.sync_now().await.unwrap();
+
+    let second = app(&fake);
+    assert!(matches!(
+        second
+            .core
+            .login(address.clone(), PASSWORD.to_owned(), None)
+            .await,
+        Err(CoreError::SecretKeyRequired)
+    ));
+    assert!(matches!(
+        second
+            .core
+            .login(
+                address.clone(),
+                PASSWORD.to_owned(),
+                Some("garbage".to_owned())
+            )
+            .await,
+        Err(CoreError::InvalidInput { .. })
+    ));
+    second
+        .core
+        .login(address.clone(), PASSWORD.to_owned(), Some(secret_key))
+        .await
+        .unwrap();
+
+    // The key is now held, so signing in again needs no typing.
+    second.core.logout().await.unwrap();
+    second
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn kdf_downgrade_surfaces_as_its_own_error() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    fake.override_prelogin(Some(json!({
+        "alg": "argon2id", "m_kib": 8, "t": 1, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
+    })));
+    assert!(matches!(
+        first.core.login(email(), PASSWORD.to_owned(), None).await,
+        Err(CoreError::KdfRejected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn weak_password_and_bad_input_are_reported() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    assert!(matches!(
+        first
+            .core
+            .register(email(), "weak".to_owned(), AccountSecurity::Password, None)
+            .await,
+        Err(CoreError::WeakPassword { .. })
+    ));
+    assert!(matches!(
+        check_new_password("short".to_owned()),
+        Err(CoreError::WeakPassword { .. })
+    ));
+    check_new_password(PASSWORD.to_owned()).unwrap();
+    assert!(!is_valid_secret_key("NK1-nope".to_owned()));
+}
+
+#[tokio::test]
+async fn recovery_replaces_credentials_and_signs_in() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let address = email();
+    let issued = first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+            None,
+        )
+        .await
+        .unwrap();
+    first
+        .core
+        .save_host(new_host("recovered", "h", 22))
+        .unwrap();
+    first.core.sync_now().await.unwrap();
+
+    let second = app(&fake);
+    let pending = second
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+    let renewed = second
+        .core
+        .complete_recovery(
+            pending.clone(),
+            "a brand new passphrase".to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    assert_ne!(renewed.recovery_code, issued.recovery_code);
+    assert_ne!(renewed.secret_key, issued.secret_key);
+    assert!(renewed.secret_key.is_some());
+    assert!(matches!(
+        second
+            .core
+            .complete_recovery(pending, "again".to_owned(), AccountSecurity::Password)
+            .await,
+        Err(CoreError::InvalidInput { .. })
+    ));
+    second.core.sync_now().await.unwrap();
+    assert_eq!(second.core.list_hosts().unwrap()[0].label, "recovered");
+}
+
+#[tokio::test]
+async fn change_password_and_mode_through_the_surface() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let address = email();
+    first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    let generated = first
+        .core
+        .change_password(
+            PASSWORD.to_owned(),
+            "a new long passphrase".to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    assert!(generated.unwrap().starts_with("NK1-"));
+    assert_eq!(first.core.account().await.unwrap().email, address);
+    assert_eq!(first.core.devices().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_fields_survive_an_edit_through_the_records() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    first.core.create_local_vault().await.unwrap();
+    let mut record = new_host("web", "h", 22);
+    record.extra_json = r#"{"from_the_future":{"a":1}}"#.to_owned();
+    let id = first.core.save_host(record).unwrap();
+
+    let mut listed = first.core.list_hosts().unwrap().remove(0);
+    assert!(listed.extra_json.contains("from_the_future"));
+    listed.label = "renamed".to_owned();
+    first.core.save_host(listed).unwrap();
+
+    let listed = first.core.list_hosts().unwrap().remove(0);
+    assert_eq!(listed.label, "renamed");
+    assert_eq!(listed.id.as_deref(), Some(id.as_str()));
+    assert!(listed.extra_json.contains("from_the_future"));
+}
+
+#[tokio::test]
+async fn every_item_kind_saves_lists_and_deletes() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    first.core.create_local_vault().await.unwrap();
+    let group = first
+        .core
+        .save_group(GroupRecord {
+            id: None,
+            name: "Prod".to_owned(),
+            parent_id: None,
+            default_identity_id: None,
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    let key = first.core.generate_ssh_key("laptop".to_owned()).unwrap();
+    let keys = first.core.list_ssh_keys().unwrap();
+    assert_eq!(keys[0].algorithm, "ed25519");
+    assert!(keys[0].private_openssh.contains("OPENSSH PRIVATE KEY"));
+    let facts = inspect_ssh_key(keys[0].private_openssh.clone(), None).unwrap();
+    assert_eq!(facts.fingerprint_sha256, keys[0].fingerprint_sha256);
+    let imported = first
+        .core
+        .import_ssh_key("imported".to_owned(), keys[0].private_openssh.clone(), None)
+        .unwrap();
+    assert!(matches!(
+        first
+            .core
+            .import_ssh_key("bad".to_owned(), "nope".to_owned(), None),
+        Err(CoreError::InvalidKey)
+    ));
+
+    let mut me = identity("me", "root", None);
+    me.ssh_key_id = Some(key.clone());
+    let identity_id = first.core.save_identity(me).unwrap();
+    let host = first.core.save_host(new_host("web", "h", 22)).unwrap();
+    first
+        .core
+        .save_snippet(SnippetRecord {
+            id: None,
+            label: "s".to_owned(),
+            script: "uptime".to_owned(),
+            tags: vec![],
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    first
+        .core
+        .save_port_forward(PortForwardRecord {
+            id: None,
+            label: "db".to_owned(),
+            host_id: host.clone(),
+            kind: "local".to_owned(),
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 5433,
+            dest_address: Some("db".to_owned()),
+            dest_port: Some(5432),
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+
+    assert_eq!(
+        first.core.list_groups().unwrap()[0].id.as_deref(),
+        Some(group.as_str())
+    );
+    assert_eq!(first.core.list_ssh_keys().unwrap().len(), 2);
+    assert_eq!(first.core.list_identities().unwrap().len(), 1);
+    assert_eq!(first.core.list_snippets().unwrap().len(), 1);
+    assert_eq!(first.core.list_port_forwards().unwrap().len(), 1);
+
+    first.core.delete_item(imported).unwrap();
+    first.core.delete_item(identity_id).unwrap();
+    assert_eq!(first.core.list_ssh_keys().unwrap().len(), 1);
+    assert!(first.core.list_identities().unwrap().is_empty());
+    assert!(matches!(
+        first.core.delete_item("not a uuid".to_owned()),
+        Err(CoreError::InvalidInput { .. })
+    ));
+}
+
+#[tokio::test]
+async fn conflicts_are_listed_restored_and_dismissed() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let address = email();
+    first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    let id = first.core.save_host(new_host("base", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    let second = app(&fake);
+    second
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+    second.core.sync_now().await.unwrap();
+
+    let mut mine = first.core.list_hosts().unwrap().remove(0);
+    mine.label = "older".to_owned();
+    first.core.save_host(mine).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut theirs = second.core.list_hosts().unwrap().remove(0);
+    theirs.label = "newer".to_owned();
+    second.core.save_host(theirs).unwrap();
+    second.core.sync_now().await.unwrap();
+
+    let summary = first.core.sync_now().await.unwrap();
+    assert_eq!(summary.conflicts_remote_won, 1);
+    let conflicts = first.core.list_conflicts().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].item_id, id);
+    assert_eq!(conflicts[0].kind, "host");
+    assert_eq!(first.core.status().unwrap().conflicts, 1);
+
+    first
+        .core
+        .restore_conflict(conflicts[0].conflict_id)
+        .unwrap();
+    assert_eq!(first.core.list_hosts().unwrap()[0].label, "older");
+    first.core.sync_now().await.unwrap();
+    second.core.sync_now().await.unwrap();
+    assert_eq!(second.core.list_hosts().unwrap()[0].label, "older");
+    assert!(first.core.list_conflicts().unwrap().is_empty());
+}
+
+struct Delegate {
+    synced: Mutex<Vec<SyncSummary>>,
+    states: Mutex<Vec<LiveState>>,
+}
+
+impl SyncDelegate for Delegate {
+    fn on_synced(&self, summary: SyncSummary) {
+        self.synced.lock().unwrap().push(summary);
+    }
+    fn on_sync_failed(&self, _message: String) {}
+    fn on_live_state(&self, state: LiveState) {
+        self.states.lock().unwrap().push(state);
+    }
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("condition not reached");
+}
+
+#[tokio::test]
+async fn live_sync_runs_in_the_background() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let address = email();
+    first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    first.core.sync_now().await.unwrap();
+    let second = app(&fake);
+    second
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+    second.core.sync_now().await.unwrap();
+
+    let delegate = Arc::new(Delegate {
+        synced: Mutex::new(Vec::new()),
+        states: Mutex::new(Vec::new()),
+    });
+    second.core.start_live(delegate.clone());
+    wait_until(|| {
+        delegate
+            .states
+            .lock()
+            .unwrap()
+            .contains(&LiveState::Connected)
+    })
+    .await;
+
+    first.core.save_host(new_host("live", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    wait_until(|| second.core.list_hosts().unwrap().len() == 1).await;
+    second.core.stop_live();
+}
+
+struct Prompt {
+    allow: AtomicBool,
+    asked: Mutex<Vec<PresentedHostKey>>,
+}
+
+impl Prompt {
+    fn allowing() -> Arc<Self> {
+        Arc::new(Self {
+            allow: AtomicBool::new(true),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl HostKeyVerifier for Prompt {
+    async fn confirm_new_host(&self, key: PresentedHostKey) -> bool {
+        self.asked.lock().unwrap().push(key);
+        self.allow.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct Terminal {
+    output: Mutex<Vec<u8>>,
+    closed: Mutex<Option<Option<u32>>>,
+}
+
+impl TerminalDelegate for Terminal {
+    fn on_output(&self, bytes: Vec<u8>) {
+        self.output.lock().unwrap().extend(bytes);
+    }
+    fn on_closed(&self, exit_status: Option<u32>) {
+        *self.closed.lock().unwrap() = Some(exit_status);
+    }
+}
+
+#[derive(Default)]
+struct Transfer(Mutex<Vec<(u64, Option<u64>)>>);
+
+impl TransferDelegate for Transfer {
+    fn on_progress(&self, done_bytes: u64, total_bytes: Option<u64>) {
+        self.0.lock().unwrap().push((done_bytes, total_bytes));
+    }
+}
+
+async fn app_with_host(fake: &FakeServer, server: &TestServer) -> (App, String) {
+    let app = app(fake);
+    app.core.create_local_vault().await.unwrap();
+    let identity_id = app
+        .core
+        .save_identity(identity("fixture", USER, Some(SSH_PASSWORD)))
+        .unwrap();
+    let mut host = new_host("fixture", "127.0.0.1", server.address.port());
+    host.identity_id = Some(identity_id);
+    let host_id = app.core.save_host(host).unwrap();
+    (app, host_id)
+}
+
+#[tokio::test]
+async fn ssh_through_the_vault_with_tofu_terminal_sftp_and_forwarding() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+
+    let prompt = Prompt::allowing();
+    let connection = app
+        .core
+        .connect_host(host_id.clone(), prompt.clone())
+        .await
+        .unwrap();
+    assert_eq!(prompt.asked.lock().unwrap().len(), 1);
+    let known = app.core.list_known_hosts().unwrap();
+    assert_eq!(
+        known.len(),
+        1,
+        "the accepted key is a vault item, so it syncs"
+    );
+    assert!(!known[0].first_seen_at.is_empty());
+
+    // Terminal.
+    let terminal = Arc::new(Terminal::default());
+    let session = connection
+        .open_terminal(80, 24, None, terminal.clone())
+        .await
+        .unwrap();
+    session.write(b"ping from swift\n".to_vec()).await.unwrap();
+    wait_until(|| {
+        let output = terminal.output.lock().unwrap();
+        output.windows(9).any(|window| window == b"ping from")
+    })
+    .await;
+    session.resize(100, 30).await.unwrap();
+    wait_until(|| server.observed().resizes == vec![(100, 30)]).await;
+    session.write(b"exit\n".to_vec()).await.unwrap();
+    wait_until(|| terminal.closed.lock().unwrap().is_some()).await;
+    assert_eq!(*terminal.closed.lock().unwrap(), Some(Some(7)));
+
+    // SFTP.
+    let sftp = connection.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("up.txt");
+    std::fs::write(&source, vec![7u8; 100_000]).unwrap();
+    let transfer = Arc::new(Transfer::default());
+    let sent = sftp
+        .upload(
+            source.to_str().unwrap().to_owned(),
+            "/up.txt".to_owned(),
+            Some(transfer.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent, 100_000);
+    assert_eq!(
+        transfer.0.lock().unwrap().last(),
+        Some(&(100_000, Some(100_000)))
+    );
+    let names: Vec<String> = sftp
+        .list("/".to_owned())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, ["up.txt"]);
+
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let target = local.path().join("down.txt");
+    let cancelled = sftp
+        .download(
+            "/up.txt".to_owned(),
+            target.to_str().unwrap().to_owned(),
+            None,
+            Some(cancel),
+        )
+        .await;
+    assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+
+    // Forwarding, including a saved item.
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    let forward = connection
+        .forward_local("127.0.0.1".to_owned(), 0, "127.0.0.1".to_owned(), dest_port)
+        .await
+        .unwrap();
+    assert_ne!(forward.port(), 0);
+    let mut stream = TcpStream::connect(("127.0.0.1", forward.port()))
+        .await
+        .unwrap();
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream.write_all(b"hi").await.unwrap();
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"hi");
+    }
+    forward.stop().await.unwrap();
+    let dynamic = connection
+        .forward_dynamic("127.0.0.1".to_owned(), 0)
+        .await
+        .unwrap();
+    assert_ne!(dynamic.port(), 0);
+    let remote = connection
+        .forward_remote("127.0.0.1".to_owned(), 0, "127.0.0.1".to_owned(), dest_port)
+        .await
+        .unwrap();
+    assert_ne!(remote.port(), 0);
+
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_forward_items_start_from_a_connection() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+    let forward_id = app
+        .core
+        .save_port_forward(PortForwardRecord {
+            id: None,
+            label: "socks".to_owned(),
+            host_id: host_id.clone(),
+            kind: "dynamic".to_owned(),
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: None,
+            dest_port: None,
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    let connection = app
+        .core
+        .connect_host(host_id, Prompt::allowing())
+        .await
+        .unwrap();
+    let forward = connection.start_saved_forward(forward_id).await.unwrap();
+    assert_ne!(forward.port(), 0);
+    forward.stop().await.unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn identity_falls_back_to_the_group_default_up_the_tree() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let app = app(&fake);
+    app.core.create_local_vault().await.unwrap();
+    let identity_id = app
+        .core
+        .save_identity(identity("shared", USER, Some(SSH_PASSWORD)))
+        .unwrap();
+    let parent = app
+        .core
+        .save_group(GroupRecord {
+            id: None,
+            name: "parent".to_owned(),
+            parent_id: None,
+            default_identity_id: Some(identity_id),
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    let child = app
+        .core
+        .save_group(GroupRecord {
+            id: None,
+            name: "child".to_owned(),
+            parent_id: Some(parent),
+            default_identity_id: None,
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    let mut host = new_host("grouped", "127.0.0.1", server.address.port());
+    host.group_id = Some(child);
+    let host_id = app.core.save_host(host).unwrap();
+    let connection = app
+        .core
+        .connect_host(host_id, Prompt::allowing())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+
+    // A dangling reference counts as unset.
+    let mut orphan = new_host("orphan", "127.0.0.1", server.address.port());
+    orphan.identity_id = Some(netkitty_crypto::random_uuid().unwrap().to_string());
+    let orphan_id = app.core.save_host(orphan).unwrap();
+    assert!(matches!(
+        app.core.connect_host(orphan_id, Prompt::allowing()).await,
+        Err(CoreError::NoIdentity)
+    ));
+}
+
+#[tokio::test]
+async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
+    let fake = FakeServer::new();
+    let first_server = TestServer::start("host_a").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    // Serve host_a on one port, trust it, then serve host_b on that same port.
+    let (app, _) = app_with_host(&fake, &first_server).await;
+    let identity_id = app.core.list_identities().unwrap()[0].id.clone();
+    let mut host = new_host("target", "127.0.0.1", port);
+    host.identity_id = identity_id;
+    let host_id = app.core.save_host(host).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let _server_a = TestServer::on_listener(listener, "host_a").await;
+    let prompt = Prompt::allowing();
+    let connection = app
+        .core
+        .connect_host(host_id.clone(), prompt.clone())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(prompt.asked.lock().unwrap().len(), 1);
+
+    let swapped = {
+        let replacement = TestServer::start("host_b").await;
+        let mut known = app.core.list_known_hosts().unwrap().remove(0);
+        known.port = replacement.address.port();
+        (replacement, known)
+    };
+    let (replacement, known) = swapped;
+    let mut moved = app.core.list_hosts().unwrap();
+    let mut host = moved.remove(moved.iter().position(|h| h.label == "target").unwrap());
+    host.port = replacement.address.port();
+    app.core.save_host(host).unwrap();
+    app.core
+        .replace_known_host(PresentedHostKey {
+            host: known.host.clone(),
+            port: known.port,
+            algorithm: known.algorithm.clone(),
+            public_key: known.public_key.clone(),
+            fingerprint_sha256: known.fingerprint_sha256.clone(),
+        })
+        .unwrap();
+
+    let prompt = Prompt::allowing();
+    let error = app
+        .core
+        .connect_host(host_id.clone(), prompt.clone())
+        .await
+        .err()
+        .unwrap();
+    let CoreError::HostKeyChanged {
+        trusted_fingerprints,
+        presented,
+        ..
+    } = error
+    else {
+        panic!("expected a changed key, got {error}");
+    };
+    assert_eq!(trusted_fingerprints, vec![known.fingerprint_sha256.clone()]);
+    assert_ne!(presented.fingerprint_sha256, known.fingerprint_sha256);
+    assert!(prompt.asked.lock().unwrap().is_empty());
+
+    app.core.replace_known_host(presented).unwrap();
+    let connection = app
+        .core
+        .connect_host(host_id, prompt.clone())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(prompt.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deleting_the_account_keeps_the_vault_and_it_can_register_again() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    let address = email();
+    first
+        .core
+        .register(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    first.core.save_host(new_host("kept", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+
+    first
+        .core
+        .delete_account(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    let status = first.core.status().unwrap();
+    assert!(!status.signed_in);
+    assert_eq!(status.pending_items, 1, "everything uploads again");
+    assert_eq!(first.core.list_hosts().unwrap().len(), 1);
+
+    first
+        .core
+        .register(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.core.sync_now().await.unwrap().pushed, 1);
+}
+
+#[tokio::test]
+async fn removing_the_vault_clears_keys_and_database() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    first.core.create_local_vault().await.unwrap();
+    first.core.remove_vault_from_device().await.unwrap();
+    assert!(!first.core.status().unwrap().has_vault);
+    assert!(
+        first
+            .secrets
+            .get("account_key".to_owned())
+            .unwrap()
+            .is_none()
+    );
+    first.core.create_local_vault().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_url_can_change_only_while_signed_out() {
+    let fake = FakeServer::new();
+    let first = app(&fake);
+    assert_eq!(default_server_url(), "https://api.netkitty.dev");
+    let info = first
+        .core
+        .set_server_url("https://other.test".to_owned(), false)
+        .await
+        .unwrap();
+    assert_eq!(info.url, "https://other.test");
+    assert_eq!(
+        first.core.status().unwrap().server_url,
+        "https://other.test"
+    );
+    assert!(matches!(
+        first
+            .core
+            .set_server_url("http://plain.test".to_owned(), false)
+            .await,
+        Err(CoreError::InvalidServerUrl { .. })
+    ));
+
+    first
+        .core
+        .register(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        first
+            .core
+            .set_server_url("https://third.test".to_owned(), false)
+            .await,
+        Err(CoreError::InvalidInput { .. })
+    ));
+}

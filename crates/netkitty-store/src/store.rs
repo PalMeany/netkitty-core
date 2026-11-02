@@ -207,6 +207,27 @@ impl Store {
         self.meta_set(KEY_REGISTERED, "1")
     }
 
+    /// Records a sign-out. The vault stays usable offline, and signing in again resumes.
+    pub fn mark_signed_out(&mut self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [KEY_REGISTERED])?;
+        Ok(())
+    }
+
+    /// Forgets everything about the server after the account was deleted there. The
+    /// local vault keeps working, and registering again uploads all of it as new.
+    pub fn detach_from_server(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "UPDATE vaults SET on_server = 0, cursor = 0;
+             UPDATE items SET rev = 0, seq = 0, dirty = 1;",
+        )?;
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [KEY_SERVER])?;
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [KEY_EMAIL])?;
+        self.mark_signed_out()
+    }
+
     /// First run for a user with no account: creates a personal vault under
     /// `account_key`, which the caller keeps in the `SecretStore`, and unlocks it.
     pub fn create_local(&mut self, account_key: &AccountKey) -> Result<LocalAccount> {
