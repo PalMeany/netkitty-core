@@ -437,6 +437,29 @@ async fn resync_does_not_let_a_server_erase_items_by_omission() {
 }
 
 #[tokio::test]
+async fn resync_does_not_reupload_a_settled_deletion() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("deleted long ago");
+    first.sync().await;
+    second.sync().await;
+    first.delete(&id);
+    first.sync().await;
+    second.sync().await;
+
+    // The tombstone is collected after its 90 days.
+    fake.remove_item(&vault, &id);
+    fake.set_horizon(&vault, 100);
+    let report = second.sync().await;
+    assert!(report.resynced);
+    assert_eq!(report.reuploaded, 0);
+    assert_eq!(report.pushed, 0);
+    assert!(second.is_deleted(&id));
+    assert!(fake.item(&vault, &id).is_none());
+}
+
+#[tokio::test]
 async fn resync_loop_from_the_server_is_a_protocol_error() {
     let (fake, url) = server();
     let (first, _) = pair(&fake, &url).await;
@@ -1323,6 +1346,43 @@ async fn live_refreshes_after_close_code_4401() {
             .iter()
             .any(|request| request.path.ends_with("/auth/refresh"))
     );
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_waits_instead_of_spinning_when_a_fresh_token_is_refused() {
+    let (fake, url) = server();
+    let (_first, second) = pair(&fake, &url).await;
+    fake.refuse_socket_auth(true);
+    fake.clear_requests();
+    let live = start_live(second, &fake);
+    wait_until(|| !live.transport.sleeps().is_empty()).await;
+    assert_eq!(live.transport.sleeps(), vec![POLL_INTERVAL_MS]);
+    assert!(
+        live.listener
+            .modes
+            .lock()
+            .unwrap()
+            .ends_with(&[LiveMode::Polling])
+    );
+    let refreshes = fake
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/auth/refresh"))
+        .count();
+    assert!(refreshes <= 2, "{refreshes} refreshes");
+
+    fake.refuse_socket_auth(false);
+    live.transport.release_sleep();
+    wait_until(|| {
+        live.listener
+            .modes
+            .lock()
+            .unwrap()
+            .ends_with(&[LiveMode::Connected])
+    })
+    .await;
     live.stop.send(()).unwrap();
     live.task.await.unwrap();
 }

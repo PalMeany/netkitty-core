@@ -62,9 +62,13 @@ pub struct RecoveryTicket {
 }
 
 fn check_strength(password: &str, mode: SecurityMode) -> Result<()> {
-    // Secret key mode closes offline guessing, so the check applies to password mode.
-    if mode == SecurityMode::Password {
-        check_password_strength(password)?;
+    // Secret key mode closes offline guessing, so the full check applies to password mode.
+    match mode {
+        SecurityMode::Password => check_password_strength(password)?,
+        SecurityMode::PasswordAndSecretKey if password.is_empty() => {
+            return Err(netkitty_crypto::CryptoError::WeakPassword("empty").into());
+        }
+        SecurityMode::PasswordAndSecretKey => {}
     }
     Ok(())
 }

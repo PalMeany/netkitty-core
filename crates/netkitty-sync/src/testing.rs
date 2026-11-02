@@ -110,6 +110,7 @@ struct State {
     fail_next: Vec<(u16, Value, Option<u64>)>,
     log: Vec<LoggedRequest>,
     socket_refused: bool,
+    socket_auth_refused: bool,
 }
 
 /// See the module documentation. Clones share one server.
@@ -687,6 +688,7 @@ impl FakeServer {
                 fail_next: Vec::new(),
                 log: Vec::new(),
                 socket_refused: false,
+                socket_auth_refused: false,
             })),
         }
     }
@@ -829,6 +831,11 @@ impl FakeServer {
             .horizon = horizon;
     }
 
+    /// Makes every events socket close with `4401`, whatever token it presents.
+    pub fn refuse_socket_auth(&self, refused: bool) {
+        self.state().socket_auth_refused = refused;
+    }
+
     pub fn refuse_sockets(&self, refused: bool) {
         self.state().socket_refused = refused;
     }
@@ -845,6 +852,9 @@ impl FakeServer {
     /// Authenticates an events socket, returning the stream of messages after `ready`.
     pub fn subscribe(&self, access_token: &str) -> Option<mpsc::UnboundedReceiver<String>> {
         let mut state = self.state();
+        if state.socket_auth_refused {
+            return None;
+        }
         let index = state.session_for(Some(access_token)).ok()?;
         let account_id = state.sessions[index].account_id.clone();
         let (sender, receiver) = mpsc::unbounded();

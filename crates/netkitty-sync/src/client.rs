@@ -291,7 +291,7 @@ impl ApiClient {
 
     /// `POST /v1/auth/register`. `Ok(None)` is the `202` of an instance with email
     /// verification on, which by design says nothing about whether the address is new.
-    pub async fn register(&self, registration: &Registration) -> Result<Option<Uuid>> {
+    pub(crate) async fn register(&self, registration: &Registration) -> Result<Option<Uuid>> {
         let response = self
             .anonymous(Method::Post, "/v1/auth/register", registration)
             .await?;

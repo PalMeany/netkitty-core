@@ -23,12 +23,15 @@ pub struct SshConnection {
 #[derive(uniffi::Object)]
 pub struct TerminalSession {
     handle: ShellHandle,
+    /// Keeps the connection up even if the host drops its `SshConnection` first.
+    _session: Arc<Session>,
 }
 
 /// An SFTP subsystem.
 #[derive(uniffi::Object)]
 pub struct SftpSession {
     sftp: Arc<SftpClient>,
+    _session: Arc<Session>,
 }
 
 /// A running port forward. Dropping it stops the forward too.
@@ -55,6 +58,22 @@ impl CancelHandle {
 
     pub fn cancel(&self) {
         self.token.cancel();
+    }
+}
+
+impl Drop for PortForwardHandle {
+    fn drop(&mut self) {
+        let forward = self
+            .forward
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(forward) = forward {
+            // Stopping a remote forward talks to the server, so it needs the runtime.
+            spawn(async move {
+                let _ = forward.stop().await;
+            });
+        }
     }
 }
 
@@ -113,7 +132,10 @@ impl SshConnection {
                     delegate.on_closed(None);
                 }
             });
-            Ok(Arc::new(TerminalSession { handle }))
+            Ok(Arc::new(TerminalSession {
+                handle,
+                _session: session,
+            }))
         })
         .await
     }
@@ -124,6 +146,7 @@ impl SshConnection {
             let sftp = session.open_sftp().await?;
             Ok(Arc::new(SftpSession {
                 sftp: Arc::new(sftp),
+                _session: session,
             }))
         })
         .await

@@ -8,14 +8,14 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hlc {
     pub wall_ms: u64,
-    pub counter: u32,
+    pub counter: u64,
     pub device: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl Hlc {
-    pub fn new(wall_ms: u64, counter: u32, device: impl Into<String>) -> Self {
+    pub fn new(wall_ms: u64, counter: u64, device: impl Into<String>) -> Self {
         Self {
             wall_ms,
             counter,
@@ -75,7 +75,7 @@ impl HlcClock {
     /// `last.counter + 1` when the wall clock did not advance, otherwise `0`.
     pub fn tick(&mut self, now_ms: u64) -> Hlc {
         let (wall_ms, counter) = match &self.last {
-            Some(last) if now_ms <= last.wall_ms => (last.wall_ms, last.counter + 1),
+            Some(last) if now_ms <= last.wall_ms => (last.wall_ms, last.counter.saturating_add(1)),
             _ => (now_ms, 0),
         };
         let next = Hlc::new(wall_ms, counter, self.device.clone());

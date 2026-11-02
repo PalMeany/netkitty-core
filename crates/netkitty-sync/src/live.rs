@@ -67,23 +67,32 @@ impl<S: SyncStore> LiveSync<S> {
     pub async fn run(self, stop: oneshot::Receiver<()>) {
         let mut stop = stop.fuse();
         let mut mode = None;
+        // A fresh token that is refused again must wait, or this would spin on the server.
+        let mut refused_after_refresh = false;
         loop {
             if self.sync_once().await {
                 return;
             }
-            match self.socket_session(&mut stop, &mut mode).await {
+            match self
+                .socket_session(&mut stop, &mut mode, &mut refused_after_refresh)
+                .await
+            {
                 SocketEnd::Stopped => return,
                 SocketEnd::Unauthorized => {
-                    if let Err(error) = self.engine.api().refresh().await {
-                        self.listener.sync_failed(&error);
+                    let refreshed = self.engine.api().refresh().await;
+                    if let Err(error) = &refreshed {
+                        self.listener.sync_failed(error);
                         if matches!(error, SyncError::SessionExpired | SyncError::NotSignedIn) {
                             return;
                         }
+                    }
+                    if refreshed.is_err() || refused_after_refresh {
                         self.announce(&mut mode, LiveMode::Polling);
                         if self.wait_poll_interval(&mut stop).await {
                             return;
                         }
                     }
+                    refused_after_refresh = true;
                 }
                 SocketEnd::Down => {
                     self.announce(&mut mode, LiveMode::Polling);
@@ -137,6 +146,7 @@ impl<S: SyncStore> LiveSync<S> {
         &self,
         stop: &mut futures::future::Fuse<oneshot::Receiver<()>>,
         mode: &mut Option<LiveMode>,
+        refused_after_refresh: &mut bool,
     ) -> SocketEnd {
         let url = self.engine.api().server().events_url();
         let Ok(mut connection) = self.transport.connect(&url).await else {
@@ -173,6 +183,7 @@ impl<S: SyncStore> LiveSync<S> {
                 EventFrame::Closed(_) => return SocketEnd::Down,
                 EventFrame::Text(text) => match serde_json::from_str(&text) {
                     Ok(ServerEvent::Ready) => {
+                        *refused_after_refresh = false;
                         self.announce(mode, LiveMode::Connected);
                         // Anything that changed between the last sync and now would
                         // otherwise wait for the next event.

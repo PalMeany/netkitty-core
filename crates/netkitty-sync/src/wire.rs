@@ -119,24 +119,21 @@ pub(crate) struct RecoveryBlob {
     pub wrapped_account_key: Vec<u8>,
 }
 
-/// The body of `POST /v1/auth/register`. Public so that a client can inspect the shape,
-/// but only [`crate::register`] builds one.
 #[derive(Serialize)]
-#[allow(missing_debug_implementations)]
-pub struct Registration {
-    pub(crate) account_id: Uuid,
-    pub(crate) email: String,
-    pub(crate) kdf: KdfParams,
-    pub(crate) auth_key: Zeroizing<String>,
+pub(crate) struct Registration {
+    pub account_id: Uuid,
+    pub email: String,
+    pub kdf: KdfParams,
+    pub auth_key: Zeroizing<String>,
     #[serde(with = "b64::serde_bytes")]
-    pub(crate) wrapped_account_key: Vec<u8>,
+    pub wrapped_account_key: Vec<u8>,
     #[serde(with = "b64::serde_bytes")]
-    pub(crate) public_key: Vec<u8>,
+    pub public_key: Vec<u8>,
     #[serde(with = "b64::serde_bytes")]
-    pub(crate) wrapped_private_key: Vec<u8>,
-    pub(crate) recovery: RecoveryBlob,
-    pub(crate) device: DeviceInfo,
-    pub(crate) invite_code: Option<String>,
+    pub wrapped_private_key: Vec<u8>,
+    pub recovery: RecoveryBlob,
+    pub device: DeviceInfo,
+    pub invite_code: Option<String>,
 }
 
 #[derive(Deserialize)]

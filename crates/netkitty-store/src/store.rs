@@ -195,6 +195,11 @@ impl Store {
         self.meta_get(KEY_SERVER)
     }
 
+    /// Remembers a server URL the user chose, before any account exists on it.
+    pub fn set_server_url(&mut self, server_url: &str) -> Result<()> {
+        self.meta_set(KEY_SERVER, server_url)
+    }
+
     pub fn email(&self) -> Result<Option<String>> {
         self.meta_get(KEY_EMAIL)
     }

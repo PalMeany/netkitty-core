@@ -530,6 +530,7 @@ impl NetKittyCore {
             let remote = Inner::make_remote(&inner.store, &inner.secrets, &inner.http, server);
             let info = remote.api.instance().await?;
             let summary = ServerInfo::new(remote.api.server().as_str(), info);
+            inner.store().set_server_url(&summary.url)?;
             *locked(&inner.remote) = remote;
             Ok(summary)
         })

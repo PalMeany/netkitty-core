@@ -269,8 +269,9 @@ impl<S: SyncStore> SyncEngine<S> {
             let Some(record) = store.record(vault_id, &id).map_err(store_error)? else {
                 continue;
             };
-            // A write never pushed is already queued as a create.
-            if record.dirty && record.rev == 0 {
+            // A write never pushed is already queued as a create, and a settled deletion
+            // that the server collected has nothing left to say.
+            if (record.dirty && record.rev == 0) || (record.deleted && !record.dirty) {
                 continue;
             }
             store.mark_for_upload(vault_id, &id).map_err(store_error)?;
