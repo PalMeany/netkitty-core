@@ -20,6 +20,10 @@ pub enum SshError {
     Connect(String),
     #[error("timed out connecting")]
     ConnectTimeout,
+    /// The server did not answer a channel request in time. The connection may still be
+    /// up, so this does not end it.
+    #[error("the server did not answer in time")]
+    ChannelTimeout,
     /// The server's key differs from the trusted one. There is no way to continue: the
     /// user reviews both fingerprints and replaces the `known_host` item.
     #[error("the host key for {} changed", .0.host)]

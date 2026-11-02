@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::client;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -7,6 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use crate::handler::{ClientHandler, RemoteTargets};
+use crate::session::within;
 use crate::{Result, Session, SshError};
 
 /// `ssh -L`: connections to `bind_address:bind_port` here reach the destination from the
@@ -44,6 +46,7 @@ enum Teardown {
         targets: RemoteTargets,
         address: String,
         port: u32,
+        timeout: Duration,
     },
 }
 
@@ -85,9 +88,13 @@ impl ForwardHandle {
                 targets,
                 address,
                 port,
+                timeout,
             }) => {
                 remove_target(&targets, port);
-                handle.cancel_tcpip_forward(address, port).await?;
+                within(timeout, async {
+                    Ok(handle.cancel_tcpip_forward(address, port).await?)
+                })
+                .await?;
             }
             None => {}
         }
@@ -104,6 +111,7 @@ impl Drop for ForwardHandle {
                 targets,
                 address,
                 port,
+                timeout: _,
             }) => {
                 remove_target(&targets, port);
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -178,16 +186,17 @@ impl Session {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(requested, target.clone());
         }
-        let assigned = self
-            .handle
-            .tcpip_forward(forward.bind_address.clone(), requested)
-            .await;
+        let assigned = within(self.channel_timeout, async {
+            let address = forward.bind_address.clone();
+            Ok(self.handle.tcpip_forward(address, requested).await?)
+        })
+        .await;
         let port = match assigned {
             Ok(0) => requested,
             Ok(port) => port,
             Err(error) => {
                 remove_target(&self.remote_targets, requested);
-                return Err(error.into());
+                return Err(error);
             }
         };
         self.remote_targets
@@ -203,6 +212,7 @@ impl Session {
                 targets: self.remote_targets.clone(),
                 address: forward.bind_address,
                 port,
+                timeout: self.channel_timeout,
             }),
         })
     }

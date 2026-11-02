@@ -1,6 +1,7 @@
 use core::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::ChannelStream;
 use russh::client::{self, Msg};
@@ -10,6 +11,7 @@ use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCo
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::handler::ClientHandler;
+use crate::session::within;
 use crate::{CancelToken, Result, Session, SshError};
 
 const CHUNK_SIZE: usize = 32 * 1024;
@@ -51,6 +53,7 @@ pub type ProgressFn<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
 pub struct SftpClient {
     sftp: SftpSession,
     handle: Arc<client::Handle<ClientHandler>>,
+    channel_timeout: Duration,
 }
 
 impl fmt::Debug for SftpClient {
@@ -233,14 +236,18 @@ async fn receive(
 }
 
 impl Session {
-    /// Starts the SFTP subsystem.
+    /// Starts the SFTP subsystem. Fails with [`SshError::ChannelTimeout`] if the server
+    /// ignores the request.
     pub async fn open_sftp(&self) -> Result<SftpClient> {
-        let stream = open_subsystem(&self.handle).await?;
-        let sftp = SftpSession::new(stream).await?;
-        Ok(SftpClient {
-            sftp,
-            handle: self.handle.clone(),
+        within(self.channel_timeout, async {
+            let stream = open_subsystem(&self.handle).await?;
+            Ok(SftpClient {
+                sftp: SftpSession::new(stream).await?,
+                handle: self.handle.clone(),
+                channel_timeout: self.channel_timeout,
+            })
         })
+        .await
     }
 }
 
@@ -430,7 +437,8 @@ impl SftpClient {
     /// the server does not have it. `SftpSession` cannot send extensions, so this takes a
     /// short-lived raw session on a channel of its own.
     async fn posix_rename(&self, from: &str, to: &str) -> Result<bool> {
-        let raw = RawSftpSession::new(open_subsystem(&self.handle).await?);
+        let stream = within(self.channel_timeout, open_subsystem(&self.handle)).await?;
+        let raw = RawSftpSession::new(stream);
         let version = raw.init().await?;
         if version.extensions.get(POSIX_RENAME).map(String::as_str) != Some("1") {
             let _ = raw.close_session();

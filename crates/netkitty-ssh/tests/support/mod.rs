@@ -99,6 +99,8 @@ pub struct AuthPolicy {
     pub sftp_rename_refuses_existing: bool,
     /// Adds these to every directory listing, as a hostile server would.
     pub sftp_extra_names: Vec<&'static str>,
+    /// Never answers a PTY or subsystem request, though keepalives still get replies.
+    pub ignore_channel_requests: bool,
 }
 
 impl Default for AuthPolicy {
@@ -115,6 +117,7 @@ impl Default for AuthPolicy {
             silent_after_answer: false,
             sftp_rename_refuses_existing: false,
             sftp_extra_names: Vec::new(),
+            ignore_channel_requests: false,
         }
     }
 }
@@ -328,6 +331,9 @@ impl server::Handler for Connection {
         _modes: &[(russh::Pty, u32)],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.policy.ignore_channel_requests {
+            return Ok(());
+        }
         self.observed.lock().unwrap().pty = Some((term.to_owned(), col_width, row_height));
         session.channel_success(channel)?;
         Ok(())
@@ -404,6 +410,9 @@ impl server::Handler for Connection {
         name: &str,
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.policy.ignore_channel_requests {
+            return Ok(());
+        }
         let Some(open) = self.channels.remove(&channel) else {
             session.channel_failure(channel)?;
             return Ok(());
@@ -813,6 +822,7 @@ impl TestServer {
 pub struct Prompt {
     pub answer: AtomicBool,
     pub asked: Mutex<Vec<PresentedKey>>,
+    pub delay: Mutex<Duration>,
 }
 
 impl Prompt {
@@ -820,7 +830,13 @@ impl Prompt {
         Arc::new(Self {
             answer: AtomicBool::new(answer),
             asked: Mutex::new(Vec::new()),
+            delay: Mutex::default(),
         })
+    }
+
+    /// Takes this long over every answer.
+    pub fn delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
     }
 
     pub fn times_asked(&self) -> usize {
@@ -832,6 +848,8 @@ impl Prompt {
 impl HostKeyVerifier for Prompt {
     async fn confirm_new_host(&self, key: &PresentedKey) -> bool {
         self.asked.lock().unwrap().push(key.clone());
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         self.answer.load(Ordering::SeqCst)
     }
 }
@@ -1027,6 +1045,7 @@ pub fn options_with(server: &TestServer, credentials: Credentials) -> ConnectOpt
         username: USER.to_owned(),
         credentials,
         keepalive_secs: None,
+        channel_timeout_secs: None,
     }
 }
 

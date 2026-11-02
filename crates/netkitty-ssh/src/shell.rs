@@ -6,6 +6,7 @@ use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelWriteHalf, Pty};
 use tokio::sync::{Notify, mpsc};
 
+use crate::session::within;
 use crate::{Result, Session, SshError};
 
 /// Output events queued for the terminal widget before the reader stops pulling from the
@@ -86,24 +87,28 @@ pub(crate) async fn await_reply(
 
 impl Session {
     /// Opens a PTY and starts the user's shell. Fails with [`SshError::Refused`] if the
-    /// server declines either request.
+    /// server declines either request, and [`SshError::ChannelTimeout`] if it ignores one.
     pub async fn open_shell(&self, options: &PtyOptions) -> Result<ShellSession> {
-        let mut channel = self.handle.channel_open_session().await?;
         let mut early = Vec::new();
-        channel
-            .request_pty(
-                true,
-                &options.term,
-                options.cols,
-                options.rows,
-                options.pixel_width,
-                options.pixel_height,
-                &[(Pty::TTY_OP_END, 0)],
-            )
-            .await?;
-        await_reply(&mut channel, &mut early).await?;
-        channel.request_shell(true).await?;
-        await_reply(&mut channel, &mut early).await?;
+        let channel = within(self.channel_timeout, async {
+            let mut channel = self.handle.channel_open_session().await?;
+            channel
+                .request_pty(
+                    true,
+                    &options.term,
+                    options.cols,
+                    options.rows,
+                    options.pixel_width,
+                    options.pixel_height,
+                    &[(Pty::TTY_OP_END, 0)],
+                )
+                .await?;
+            await_reply(&mut channel, &mut early).await?;
+            channel.request_shell(true).await?;
+            await_reply(&mut channel, &mut early).await?;
+            Ok(channel)
+        })
+        .await?;
 
         let (mut reader, writer) = channel.split();
         let (events_tx, events) = mpsc::channel(OUTPUT_QUEUE);

@@ -32,6 +32,7 @@ fn to_port(port: u16) -> ConnectOptions {
         username: USER.to_owned(),
         credentials: Credentials::default(),
         keepalive_secs: None,
+        channel_timeout_secs: None,
     }
 }
 
@@ -330,6 +331,45 @@ async fn cancelling_after_success_leaves_the_connection_alone() {
         }
     }
     session.close().await.unwrap();
+}
+
+/// A human reading a fingerprint is not a slow network. Past the 20 second connect timeout.
+#[tokio::test]
+async fn a_slow_verifier_is_not_timed_out() {
+    let server = TestServer::start("host_a").await;
+    let verifier = Prompt::answering(true);
+    verifier.delay(Duration::from_secs(21));
+
+    let session = start_with(
+        options_with(&server, saved_password(PASSWORD)),
+        verifier.clone(),
+        Typist::silent(),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(verifier.times_asked(), 1);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_still_ends_a_slow_verifier_past_the_timeout() {
+    let server = TestServer::start("host_a").await;
+    let parked = Arc::new(Parked::default());
+    let cancel = CancelToken::new();
+    let call = start_with(
+        options_with(&server, saved_password(PASSWORD)),
+        parked.clone(),
+        Typist::silent(),
+        &cancel,
+    );
+    parked.wait_until_parked().await;
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    assert!(!call.is_finished(), "no timeout while a human decides");
+
+    cancel_and_expect_return(&cancel, call).await;
+    wait_for_release(&parked).await;
 }
 
 #[tokio::test]

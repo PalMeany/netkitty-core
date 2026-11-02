@@ -156,6 +156,7 @@ fn options(sshd: &Sshd, credentials: Credentials) -> ConnectOptions {
         username: std::env::var("USER").expect("USER"),
         credentials,
         keepalive_secs: Some(5),
+        channel_timeout_secs: None,
     }
 }
 

@@ -1,5 +1,6 @@
 use core::fmt;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use russh::{Disconnect, client};
 use tokio::net::TcpStream;
 
 use crate::auth::{self, AuthPrompter, Credentials, Target};
-use crate::cancel::{AttemptStream, CancelToken};
+use crate::cancel::{AttemptStream, CancelToken, HandshakeClock};
 use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
 use crate::known_hosts::{HostKeyVerifier, KnownHosts};
 use crate::{Result, SshError};
@@ -16,7 +17,12 @@ use crate::{Result, SshError};
 pub const DEFAULT_KEEPALIVE_SECS: u32 = 30;
 /// Unanswered keepalives before the connection counts as dead.
 const KEEPALIVE_MAX: usize = 3;
+/// Time on the network up to a finished key exchange. It stops while a human looks at a
+/// host key. Signing in has no limit, because a 2FA push can take minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a server gets to answer a channel request. Keepalives prove nothing about
+/// these, and may be off.
+const DEFAULT_CHANNEL_TIMEOUT_SECS: u32 = 30;
 
 #[derive(Debug)]
 pub struct ConnectOptions {
@@ -27,6 +33,9 @@ pub struct ConnectOptions {
     pub credentials: Credentials,
     /// `0` turns keepalive off. `None` uses [`DEFAULT_KEEPALIVE_SECS`].
     pub keepalive_secs: Option<u32>,
+    /// How long a server gets to answer when opening a shell or SFTP, or setting up a
+    /// remote forward. `None` uses 30 seconds.
+    pub channel_timeout_secs: Option<u32>,
 }
 
 /// An authenticated connection. Shells, SFTP and forwards all run on its channels, so
@@ -34,6 +43,7 @@ pub struct ConnectOptions {
 pub struct Session {
     pub(crate) handle: Arc<client::Handle<ClientHandler>>,
     pub(crate) remote_targets: RemoteTargets,
+    pub(crate) channel_timeout: Duration,
 }
 
 impl fmt::Debug for Session {
@@ -52,6 +62,13 @@ fn client_config(keepalive_secs: Option<u32>) -> client::Config {
         keepalive_max: KEEPALIVE_MAX,
         ..client::Config::default()
     }
+}
+
+/// Bounds a request that only a server can finish.
+pub(crate) async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| SshError::ChannelTimeout)?
 }
 
 /// Connects, verifies the host key and authenticates: publickey, then password, then
@@ -97,6 +114,7 @@ async fn establish(
 ) -> Result<Session> {
     let failure: HostKeyFailure = Arc::new(Mutex::new(None));
     let remote_targets: RemoteTargets = Arc::new(Mutex::new(HashMap::new()));
+    let clock = HandshakeClock::default();
     let handler = ClientHandler {
         host: options.host.clone(),
         port: options.port,
@@ -105,6 +123,7 @@ async fn establish(
         failure: failure.clone(),
         remote_targets: remote_targets.clone(),
         attempt: attempt.clone(),
+        clock: clock.clone(),
     };
     let config = Arc::new(client_config(options.keepalive_secs));
     let address = (options.host.as_str(), options.port);
@@ -117,10 +136,13 @@ async fn establish(
         let stream = AttemptStream::new(socket, attempt.clone());
         client::connect_stream(config, stream, handler).await
     };
-    let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Err(_) => return Err(SshError::ConnectTimeout),
-        Ok(Ok(handle)) => handle,
-        Ok(Err(error)) => {
+    let connected = tokio::select! {
+        () = clock.expired(CONNECT_TIMEOUT) => return Err(SshError::ConnectTimeout),
+        connected = connecting => connected,
+    };
+    let mut handle = match connected {
+        Ok(handle) => handle,
+        Err(error) => {
             let reason = failure
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -138,9 +160,13 @@ async fn establish(
         username: options.username,
     };
     auth::authenticate(&mut handle, target, options.credentials, prompter.as_ref()).await?;
+    let channel_timeout = options
+        .channel_timeout_secs
+        .unwrap_or(DEFAULT_CHANNEL_TIMEOUT_SECS);
     Ok(Session {
         handle: Arc::new(handle),
         remote_targets,
+        channel_timeout: Duration::from_secs(u64::from(channel_timeout)),
     })
 }
 

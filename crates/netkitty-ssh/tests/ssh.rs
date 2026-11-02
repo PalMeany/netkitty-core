@@ -156,6 +156,7 @@ fn debug_output_never_contains_credentials() {
         username: "u".to_owned(),
         credentials: saved_password(secret),
         keepalive_secs: None,
+        channel_timeout_secs: None,
     };
     assert!(!format!("{options:?}").contains(secret));
     let generated = generate_ed25519("k").unwrap();
@@ -397,6 +398,90 @@ async fn freezing_proxy(target: std::net::SocketAddr) -> (u16, Arc<tokio::sync::
         }
     });
     (port, freeze)
+}
+
+async fn silent_channels() -> (TestServer, netkitty_ssh::Session) {
+    let policy = AuthPolicy {
+        ignore_channel_requests: true,
+        ..AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let mut options = password_options(&server, PASSWORD);
+    options.channel_timeout_secs = Some(1);
+    options.keepalive_secs = Some(1);
+    let session = connect_with(options, Arc::default(), Prompt::answering(true))
+        .await
+        .unwrap();
+    (server, session)
+}
+
+/// Keepalives get answered, so nothing else would ever end these.
+#[tokio::test]
+async fn a_server_that_ignores_a_shell_request_times_out() {
+    let (_server, session) = silent_channels().await;
+    let result = timeout(WAIT, session.open_shell(&PtyOptions::new(80, 24)))
+        .await
+        .expect("must be bounded");
+    assert!(
+        matches!(result, Err(SshError::ChannelTimeout)),
+        "{:?}",
+        result.err().map(|error| error.to_string())
+    );
+    assert!(!session.is_closed(), "the connection itself is fine");
+}
+
+#[tokio::test]
+async fn a_server_that_ignores_an_sftp_request_times_out() {
+    let (_server, session) = silent_channels().await;
+    let result = timeout(WAIT, session.open_sftp())
+        .await
+        .expect("must be bounded");
+    assert!(
+        matches!(result, Err(SshError::ChannelTimeout)),
+        "{:?}",
+        result.err().map(|error| error.to_string())
+    );
+}
+
+/// With keepalive off, nothing but the timeouts notices a dead network.
+#[tokio::test]
+async fn with_keepalive_off_a_dead_network_cannot_hang_channel_requests() {
+    let server = TestServer::start("host_a").await;
+    let (port, freeze) = freezing_proxy(server.address).await;
+    let mut options = password_options(&server, PASSWORD);
+    options.port = port;
+    options.keepalive_secs = Some(0);
+    options.channel_timeout_secs = Some(1);
+    let session = connect_with(options, Arc::default(), Prompt::answering(true))
+        .await
+        .unwrap();
+    freeze.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let shell = timeout(WAIT, session.open_shell(&PtyOptions::new(80, 24))).await;
+    assert!(matches!(
+        shell.expect("must be bounded"),
+        Err(SshError::ChannelTimeout)
+    ));
+    let sftp = timeout(WAIT, session.open_sftp()).await;
+    assert!(matches!(
+        sftp.expect("must be bounded"),
+        Err(SshError::ChannelTimeout)
+    ));
+    let forward = timeout(
+        WAIT,
+        session.forward_remote(RemoteForward {
+            bind_address: "127.0.0.1".to_owned(),
+            bind_port: 0,
+            dest_address: "127.0.0.1".to_owned(),
+            dest_port: 1,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        forward.expect("must be bounded"),
+        Err(SshError::ChannelTimeout)
+    ));
 }
 
 #[tokio::test]

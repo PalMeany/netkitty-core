@@ -352,6 +352,7 @@ impl Inner {
             username: identity.username.clone(),
             credentials,
             keepalive_secs: host.keepalive_secs,
+            channel_timeout_secs: None,
         })
     }
 
@@ -1361,7 +1362,8 @@ impl NetKittyCore {
     /// Signing in has no time limit, because a 2FA push can take minutes, and cancelling
     /// the host language's task does not reach this call. `cancel` is how to stop it: it
     /// works at any stage, even while `verifier` or `prompter` is waiting for the user,
-    /// and fails with [`CoreError::Cancelled`]. The call abandons a foreign method still
+    /// and fails with [`CoreError::Cancelled`]. The connect timeout only runs while waiting
+    /// for the network, never for `verifier` or `prompter`. The call abandons a foreign method still
     /// running, which in Swift cancels the `Task` running it. A handle that is already
     /// cancelled opens no socket, and one cancelled after this returns does nothing.
     pub async fn connect_host(
@@ -1420,6 +1422,7 @@ impl NetKittyCore {
                     password: details.password.map(Zeroizing::new),
                 },
                 keepalive_secs: details.keepalive_secs,
+                channel_timeout_secs: None,
             };
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
