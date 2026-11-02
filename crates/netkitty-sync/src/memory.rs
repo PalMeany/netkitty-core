@@ -449,12 +449,16 @@ impl SyncStore for MemoryStore {
         Ok(())
     }
 
-    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<()> {
+    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<bool> {
         let summary = vault.summary;
-        let key = self
-            .account_key
-            .unwrap_vault_key(&self.account_id, &summary.id, &summary.wrapped_vault_key)
-            .map_err(err)?;
+        let key = self.account_key.unwrap_vault_key(
+            &self.account_id,
+            &summary.id,
+            &summary.wrapped_vault_key,
+        );
+        let Ok(key) = key else {
+            return Ok(false);
+        };
         self.vaults.insert(
             summary.id,
             Vault {
@@ -469,7 +473,7 @@ impl SyncStore for MemoryStore {
                 session: VaultSession::new(summary.id, key),
             },
         );
-        Ok(())
+        Ok(true)
     }
 
     fn create_personal_vault(&mut self) -> StoreResult<VaultUpload> {

@@ -153,6 +153,8 @@ fn report_to_js(report: &SyncReport) -> JsValue {
         "resynced": report.resynced,
         "reuploaded": report.reuploaded,
         "reconciled": report.reconciled,
+        "unreadableRows": report.unreadable_rows,
+        "vaultsRefused": report.vaults_refused,
         "rateLimited": report.rate_limited,
         "retryAfter": report.retry_after_secs,
     });

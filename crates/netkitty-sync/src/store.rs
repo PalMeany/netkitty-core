@@ -31,8 +31,9 @@ pub trait SyncStore: MaybeSend {
     /// Vaults created locally that the server has not seen yet.
     fn vaults_to_upload(&self) -> StoreResult<Vec<VaultUpload>>;
     fn mark_vault_on_server(&mut self, vault: &Uuid) -> StoreResult<()>;
-    /// Adds a vault from the server, refusing a wrapped key that does not open.
-    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<()>;
+    /// Adds a vault from the server. `Ok(false)` means its wrapped key does not open, so it
+    /// was left out.
+    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<bool>;
     /// Creates a fresh personal vault, for an account that has none yet.
     fn create_personal_vault(&mut self) -> StoreResult<VaultUpload>;
     fn vault_key(&self, vault: &Uuid) -> StoreResult<VaultKey>;

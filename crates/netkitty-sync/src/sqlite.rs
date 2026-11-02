@@ -37,9 +37,9 @@ impl SyncStore for Store {
         Store::mark_vault_on_server(self, vault).map_err(err)
     }
 
-    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<()> {
+    fn add_vault(&mut self, vault: RemoteVault) -> StoreResult<bool> {
         let summary = vault.summary;
-        Store::add_vault(
+        let added = Store::add_vault(
             self,
             &VaultRow {
                 id: summary.id,
@@ -49,8 +49,12 @@ impl SyncStore for Store {
                 cursor: 0,
                 on_server: true,
             },
-        )
-        .map_err(err)
+        );
+        match added {
+            Ok(()) => Ok(true),
+            Err(netkitty_store::StoreError::Crypto(_)) => Ok(false),
+            Err(error) => Err(err(error)),
+        }
     }
 
     fn create_personal_vault(&mut self) -> StoreResult<VaultUpload> {

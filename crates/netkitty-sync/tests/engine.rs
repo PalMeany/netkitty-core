@@ -2442,3 +2442,224 @@ async fn a_huge_retry_after_cannot_park_live_sync() {
     live.stop.send(()).unwrap();
     live.task.await.unwrap();
 }
+
+/// Base64 with unused trailing bits, which is what a browser found stopping a whole sync.
+const BAD_BASE64: &str = "AB";
+
+/// A vault with three items, seen by a device that has never synced it.
+async fn three_items_and_a_new_device(
+    fake: &FakeServer,
+    url: &ServerUrl,
+) -> (Device, Device, Vec<Uuid>) {
+    let email = unique_email();
+    let first = device("first", fake, url);
+    first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    let ids = (0..3)
+        .map(|index| first.add_host(&format!("host {index}")))
+        .collect();
+    first.sync().await;
+    let second = device("second", fake, url);
+    second.login(&email, PASSWORD, None).await.unwrap();
+    (first, second, ids)
+}
+
+#[tokio::test]
+async fn an_item_that_is_not_base64_is_refused_alone() {
+    let (fake, url) = server();
+    let (first, second, ids) = three_items_and_a_new_device(&fake, &url).await;
+    let vault = first.vault();
+    fake.tamper_item(&vault, &ids[1], false, BAD_BASE64);
+
+    let report = second.sync().await;
+    assert_eq!(report.pulled, 2);
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].item_id, ids[1]);
+    assert_eq!(report.refused[0].reason, RefusalReason::Tampered);
+    assert_eq!(second.label(&ids[0]).unwrap(), "host 0");
+    assert_eq!(second.label(&ids[2]).unwrap(), "host 2");
+    assert_eq!(second.label(&ids[1]), None);
+
+    // The cursor went past it, so this settles.
+    let again = second.sync().await;
+    assert_eq!((again.pulled, again.refused.len()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_row_with_a_bad_id_costs_only_that_row() {
+    let (fake, url) = server();
+    let (first, second, ids) = three_items_and_a_new_device(&fake, &url).await;
+    fake.add_raw_row(
+        &first.vault(),
+        json!({ "id": "not-a-uuid", "rev": 1, "seq": 2, "payload": "" }),
+    );
+
+    let report = second.sync().await;
+    assert_eq!(report.pulled, 3);
+    assert_eq!(report.unreadable_rows, 1);
+    assert_eq!(second.label(&ids[2]).unwrap(), "host 2");
+}
+
+#[tokio::test]
+async fn a_row_with_a_good_id_and_a_bad_field_is_refused_by_id() {
+    let (fake, url) = server();
+    let (first, second, _) = three_items_and_a_new_device(&fake, &url).await;
+    let bad = Uuid::from_u128(77);
+    fake.add_raw_row(
+        &first.vault(),
+        json!({ "id": bad, "rev": "one", "seq": 2, "payload": "" }),
+    );
+
+    let report = second.sync().await;
+    assert_eq!(report.pulled, 3);
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].item_id, bad);
+}
+
+#[tokio::test]
+async fn a_bad_timestamp_or_flag_does_not_cost_the_item() {
+    let (fake, url) = server();
+    let (first, second, ids) = three_items_and_a_new_device(&fake, &url).await;
+    let vault = first.vault();
+    let payload = b64::encode(
+        &first
+            .store()
+            .record(&vault, &ids[0])
+            .unwrap()
+            .unwrap()
+            .payload,
+    );
+    let extra = Uuid::from_u128(78);
+    fake.add_raw_row(
+        &vault,
+        json!({
+            "id": extra, "rev": 1, "seq": 9, "deleted": "maybe", "updated_at": 12, "payload": payload,
+        }),
+    );
+    let report = second.sync().await;
+    // It opens under no ID but its own, so it is refused for that and not for the fields.
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].item_id, extra);
+    assert_eq!(report.pulled, 3);
+}
+
+#[tokio::test]
+async fn a_conflict_answer_that_is_not_base64_is_refused_alone() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    first.add_host("one");
+    first.add_host("two");
+    fake.mangle_next_batch(|body| {
+        let id = body["results"][0]["id"].clone();
+        body["results"][0] = json!({
+            "id": id, "status": "conflict",
+            "current": { "id": id, "rev": 5, "seq": 5, "payload": BAD_BASE64 },
+        });
+    });
+
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 1);
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].reason, RefusalReason::Tampered);
+    assert_eq!(first.store().pending(&vault).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_conflict_answer_with_a_bad_id_is_refused_alone() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    first.add_host("one");
+    first.add_host("two");
+    fake.mangle_next_batch(|body| {
+        let id = body["results"][0]["id"].clone();
+        body["results"][0] = json!({
+            "id": id, "status": "conflict",
+            "current": { "id": "not-a-uuid", "rev": 5, "seq": 5, "payload": "" },
+        });
+    });
+
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 1);
+    assert_eq!(report.refused.len(), 1);
+}
+
+#[tokio::test]
+async fn a_batch_row_that_is_broken_costs_only_that_item() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let ids: Vec<Uuid> = (0..3)
+        .map(|index| first.add_host(&format!("host {index}")))
+        .collect();
+    fake.mangle_next_batch(|body| body["results"][1] = json!({ "id": 7, "status": "what" }));
+
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 2);
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(first.store().pending(&vault).unwrap().len(), 1);
+    assert!(ids.contains(&report.refused[0].item_id));
+}
+
+#[tokio::test]
+async fn an_ok_without_a_revision_costs_only_that_item() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    first.add_host("one");
+    first.add_host("two");
+    fake.mangle_next_batch(|body| {
+        body["results"][0].as_object_mut().unwrap().remove("rev");
+    });
+
+    let report = first.sync().await;
+    assert_eq!(report.pushed, 1);
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(first.store().pending(&vault).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_bad_vault_row_leaves_the_others_alone() {
+    let (fake, url) = server();
+    let (first, second, ids) = three_items_and_a_new_device(&fake, &url).await;
+    fake.add_raw_vault_row(json!({
+        "id": Uuid::from_u128(5), "role": "owner", "wrapped_vault_key": BAD_BASE64,
+        "wrapped_meta": "", "latest_seq": 0,
+    }));
+    fake.add_raw_vault_row(json!({ "id": "not-a-uuid" }));
+    fake.add_raw_vault_row(json!({
+        "id": Uuid::from_u128(6), "role": "owner", "wrapped_vault_key": "AAAA",
+        "wrapped_meta": "", "latest_seq": 0,
+    }));
+
+    let report = second.sync().await;
+    assert_eq!(report.vaults_refused, 3);
+    assert_eq!(report.pulled, 3);
+    assert_eq!(second.vault(), first.vault());
+    assert_eq!(second.label(&ids[0]).unwrap(), "host 0");
+}
+
+/// Making a fresh vault here would hide the one that could not be read.
+#[tokio::test]
+async fn an_unreadable_vault_list_does_not_start_a_new_vault() {
+    let (fake, url) = server();
+    let email = unique_email();
+    let first = device("first", &fake, &url);
+    first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    fake.add_raw_vault_row(json!({ "id": "not-a-uuid" }));
+    let second = device("second", &fake, &url);
+    second.login(&email, PASSWORD, None).await.unwrap();
+
+    let report = second.sync().await;
+    assert_eq!(report.vaults_refused, 1);
+    assert!(second.store().vaults().unwrap().is_empty());
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.method == "POST" && request.path == "/v1/vaults")
+    );
+}

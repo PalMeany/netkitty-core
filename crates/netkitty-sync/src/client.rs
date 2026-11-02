@@ -14,7 +14,7 @@ use crate::wire::{
     ChangesResponse, CreateVaultRequest, DeleteAccountRequest, DeviceInfo, InstanceInfo,
     InstanceLimits, LoginRequest, LoginResponse, PreloginRequest, PreloginResponse,
     RecoverCompleteRequest, RecoverRequest, RecoverResponse, RefreshRequest, RegisterResponse,
-    Registration, Tokens, TokensResponse, VaultSummary, VaultsResponse, VerifyEmailRequest,
+    Registration, Tokens, TokensResponse, VaultList, VerifyEmailRequest,
 };
 use crate::{Result, ServerUrl, SyncError};
 
@@ -403,9 +403,8 @@ impl ApiClient {
     }
 
     /// `GET /v1/vaults`.
-    pub async fn vaults(&self) -> Result<Vec<VaultSummary>> {
-        let response = self.authed(Method::Get, "/v1/vaults", None).await?;
-        Ok(parse_json::<VaultsResponse>(&response)?.vaults)
+    pub async fn vaults(&self) -> Result<VaultList> {
+        parse_json(&self.authed(Method::Get, "/v1/vaults", None).await?)
     }
 
     /// `POST /v1/vaults`.

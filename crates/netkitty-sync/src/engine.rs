@@ -61,6 +61,12 @@ pub struct SyncReport {
     pub reuploaded: usize,
     /// This was the vault's periodic pull from `0`.
     pub reconciled: bool,
+    /// Rows in `changes` too broken to tell which item they were for. Like `refused`, a
+    /// non-zero count means the server misbehaved.
+    pub unreadable_rows: usize,
+    /// Rows in `GET /v1/vaults` that would not parse or whose key did not open. The other
+    /// vaults sync, and no new vault is made in their place.
+    pub vaults_refused: usize,
     /// The server answered `429 rate_limited`. This is not a failure: what finished is
     /// stored, the rest is still pending, and a later sync carries on.
     pub rate_limited: bool,
@@ -81,6 +87,8 @@ impl SyncReport {
         self.resynced |= other.resynced;
         self.reuploaded += other.reuploaded;
         self.reconciled |= other.reconciled;
+        self.unreadable_rows += other.unreadable_rows;
+        self.vaults_refused += other.vaults_refused;
         self.rate_limited |= other.rate_limited;
         self.retry_after_secs = self.retry_after_secs.max(other.retry_after_secs);
     }
@@ -164,7 +172,7 @@ impl<S: SyncStore> SyncEngine<S> {
     pub async fn sync_all(&self) -> Result<SyncReport> {
         let _running = self.running.lock().await;
         let mut report = SyncReport::default();
-        let vault_ids = match self.reconcile_vaults().await {
+        let vault_ids = match self.reconcile_vaults(&mut report).await {
             Ok(vault_ids) => vault_ids,
             Err(error) => {
                 report.stopped_by(error)?;
@@ -186,9 +194,15 @@ impl<S: SyncStore> SyncEngine<S> {
         self.sync_vault_locked(vault_id).await
     }
 
-    async fn reconcile_vaults(&self) -> Result<Vec<Uuid>> {
+    async fn reconcile_vaults(&self, report: &mut SyncReport) -> Result<Vec<Uuid>> {
         let remote = self.api.vaults().await?;
-        let remote_ids: HashSet<Uuid> = remote.iter().map(|vault| vault.id).collect();
+        report.vaults_refused += remote.malformed.len();
+        let remote_ids: HashSet<Uuid> = remote
+            .vaults
+            .iter()
+            .map(|vault| vault.id)
+            .chain(remote.malformed.iter().copied().flatten())
+            .collect();
         let known: HashSet<Uuid> = self
             .store()
             .vault_ids()
@@ -196,11 +210,15 @@ impl<S: SyncStore> SyncEngine<S> {
             .into_iter()
             .collect();
 
-        for summary in remote {
+        for summary in remote.vaults {
             if !known.contains(&summary.id) {
-                self.store()
+                let added = self
+                    .store()
                     .add_vault(RemoteVault { summary })
                     .map_err(store_error)?;
+                if !added {
+                    report.vaults_refused += 1;
+                }
             }
         }
 
@@ -216,7 +234,8 @@ impl<S: SyncStore> SyncEngine<S> {
         }
 
         let mut ids = self.store().vault_ids().map_err(store_error)?;
-        if ids.is_empty() {
+        // Vaults that exist but could not be read are not a reason to start another.
+        if ids.is_empty() && report.vaults_refused == 0 {
             let upload = self.store().create_personal_vault().map_err(store_error)?;
             self.upload_vault(&upload).await?;
             ids.push(upload.id);
@@ -301,6 +320,18 @@ impl<S: SyncStore> SyncEngine<S> {
             for remote in &page.items {
                 seen.insert(remote.id);
                 self.receive(vault_id, key, remote, report)?;
+            }
+            for row in &page.malformed {
+                let Some(item_id) = *row else {
+                    report.unreadable_rows += 1;
+                    continue;
+                };
+                seen.insert(item_id);
+                report.refused.push(RefusedItem {
+                    vault_id: *vault_id,
+                    item_id,
+                    reason: RefusalReason::Tampered,
+                });
             }
             if !page.has_more {
                 since = if report.resynced {
@@ -557,13 +588,25 @@ impl<S: SyncStore> SyncEngine<S> {
             return Err(SyncError::Protocol("batch result count mismatch"));
         }
         for (sent, result) in chunk.iter().zip(&response.results) {
-            if sent.id != result.id {
+            if result.status != BatchStatus::Malformed && sent.id != result.id {
                 return Err(SyncError::Protocol("batch results out of order"));
             }
+            // The rest of the batch may be applied already, so a row that says nothing
+            // useful costs this item its turn and nothing else.
+            let refuse = |report: &mut SyncReport, skip: &mut HashSet<Uuid>| {
+                skip.insert(sent.id);
+                report.refused.push(RefusedItem {
+                    vault_id: *vault_id,
+                    item_id: sent.id,
+                    reason: RefusalReason::Tampered,
+                });
+            };
             match result.status {
+                BatchStatus::Malformed => refuse(report, skip),
                 BatchStatus::Ok => {
                     let (Some(rev), Some(seq)) = (result.rev, result.seq) else {
-                        return Err(SyncError::Protocol("batch ok without rev and seq"));
+                        refuse(report, skip);
+                        continue;
                     };
                     self.store()
                         .mark_pushed(vault_id, &sent.id, &sent.payload, rev, seq)

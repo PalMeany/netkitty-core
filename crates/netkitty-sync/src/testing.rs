@@ -54,6 +54,8 @@ struct FakeVault {
     items: BTreeMap<String, FakeItem>,
     /// `since` below this returns `410 resync_required`.
     horizon: u64,
+    /// Sent with every `changes` page, as a broken server would.
+    raw_rows: Vec<Value>,
 }
 
 struct FakeAccount {
@@ -110,6 +112,10 @@ struct State {
     fail_next: Vec<(u16, Value, Option<u64>)>,
     /// Like `fail_next`, for the next request whose path ends this way.
     fail_at: Option<(String, Reply)>,
+    /// Extra rows for `GET /v1/vaults`, as a broken server would send them.
+    raw_vault_rows: Vec<Value>,
+    /// Applied to the next batch response.
+    mangle_batch: Option<fn(&mut Value)>,
     log: Vec<LoggedRequest>,
     socket_refused: bool,
     socket_close_code: Option<u16>,
@@ -343,7 +349,7 @@ impl State {
             (Method::Get, ["v1", "vaults"]) => {
                 let index = self.session_for(bearer)?;
                 let account_id = self.sessions[index].account_id.clone();
-                let vaults: Vec<Value> = self
+                let mut vaults: Vec<Value> = self
                     .vaults
                     .iter()
                     .filter(|(_, vault)| vault.account_id == account_id)
@@ -355,6 +361,7 @@ impl State {
                         })
                     })
                     .collect();
+                vaults.extend(self.raw_vault_rows.iter().cloned());
                 Ok(ok(200, json!({ "vaults": vaults })))
             }
             (Method::Post, ["v1", "vaults"]) => {
@@ -400,8 +407,11 @@ impl State {
                 let limits = self.instance["limits"].clone();
                 let poisoned = self.poisoned.clone();
                 let vault = self.vault_of(&account_id, &vault_id)?;
-                let reply = batch(vault, body, &limits, &poisoned)?;
+                let mut reply = batch(vault, body, &limits, &poisoned)?;
                 let latest = vault.seq;
+                if let Some(change) = self.mangle_batch.take() {
+                    change(&mut reply.1);
+                }
                 if reply.1["results"]
                     .as_array()
                     .is_some_and(|results| results.iter().any(|r| r["status"] == "ok"))
@@ -622,7 +632,8 @@ fn changes(vault: &FakeVault, since: u64, limit: usize) -> Reply {
     let has_more = newer.len() > limit;
     newer.truncate(limit);
     let next_since = newer.last().map_or(since, |(_, item)| item.seq);
-    let items: Vec<Value> = newer.iter().map(|(id, item)| item.to_json(id)).collect();
+    let mut items: Vec<Value> = newer.iter().map(|(id, item)| item.to_json(id)).collect();
+    items.extend(vault.raw_rows.iter().cloned());
     ok(
         200,
         json!({
@@ -732,6 +743,8 @@ impl FakeServer {
                 page_size: 500,
                 fail_next: Vec::new(),
                 fail_at: None,
+                raw_vault_rows: Vec::new(),
+                mangle_batch: None,
                 log: Vec::new(),
                 socket_refused: false,
                 socket_close_code: None,
@@ -818,6 +831,36 @@ impl FakeServer {
     pub fn fail_next_at(&self, suffix: &str, status: u16, code: &str, retry_after: Option<u64>) {
         let (status, body, _) = fail(status, code);
         self.state().fail_at = Some((suffix.to_owned(), (status, body, retry_after)));
+    }
+
+    /// The ID of the one vault this server holds.
+    pub fn only_vault(&self) -> Uuid {
+        let state = self.state();
+        let mut ids = state.vaults.keys();
+        let id = ids.next().expect("a vault");
+        assert!(ids.next().is_none(), "more than one vault");
+        id.parse().expect("a vault ID")
+    }
+
+    /// Adds a row to every `changes` page of a vault, whatever it holds.
+    pub fn add_raw_row(&self, vault: &Uuid, row: Value) {
+        let mut state = self.state();
+        state
+            .vaults
+            .get_mut(&vault.to_string())
+            .expect("vault")
+            .raw_rows
+            .push(row);
+    }
+
+    /// Adds a row to `GET /v1/vaults`, whatever it holds.
+    pub fn add_raw_vault_row(&self, row: Value) {
+        self.state().raw_vault_rows.push(row);
+    }
+
+    /// Lets a test change the next batch response before it is sent.
+    pub fn mangle_next_batch(&self, change: fn(&mut Value)) {
+        self.state().mangle_batch = Some(change);
     }
 
     pub fn expire_access_tokens(&self) {

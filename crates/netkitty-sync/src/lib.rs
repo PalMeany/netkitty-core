@@ -44,5 +44,5 @@ pub use transport::{
 pub use wire::{
     AccountInfo, ApiDevice, BatchItem, BatchResponse, BatchResult, BatchStatus, ChangesResponse,
     DeviceInfo, InstanceInfo, InstanceLimits, LoginResponse, Platform, RemoteItem, ServerEvent,
-    Tokens, VaultSummary,
+    Tokens, VaultList, VaultSummary,
 };

@@ -940,3 +940,46 @@ async fn a_rate_limited_sync_reports_it_without_failing() {
     assert_eq!(report["rateLimited"], true);
     assert_eq!(report["retryAfter"], 9);
 }
+
+#[wasm_bindgen_test]
+async fn an_item_that_is_not_base64_is_refused_and_the_rest_load() {
+    let fake = FakeServer::new();
+    let first = client(&fake, "first");
+    let email = "rows@example.com";
+    first
+        .prepare_registration(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+        .unwrap();
+    first.complete_registration().await.unwrap();
+    first.sync().await.unwrap();
+    let vault = first.vault_id_for_tests().unwrap();
+    let mut ids = Vec::new();
+    for label in ["one", "two", "three"] {
+        let data = js(json!({ "label": label, "address": "h" }));
+        ids.push(first.create_item("host".to_owned(), data).unwrap());
+    }
+    first.sync().await.unwrap();
+    let bad: uuid::Uuid = ids[1].parse().unwrap();
+    fake.tamper_item(&vault, &bad, false, "AB");
+    fake.add_raw_row(&vault, json!({ "id": "not-a-uuid", "rev": 1, "seq": 1 }));
+
+    let second = client(&fake, "second");
+    second
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None, None)
+        .await
+        .unwrap();
+    let report = json_of(&second.sync().await.unwrap());
+    assert_eq!(report["tamperedRefused"], 1);
+    assert_eq!(report["unreadableRows"], 1);
+    assert_eq!(report["refused"][0]["itemId"], ids[1].as_str());
+    assert_eq!(report["pulled"], 2);
+    assert_eq!(second.items(Some("host".to_owned())).unwrap().length(), 2);
+
+    fake.add_raw_vault_row(json!({ "id": "not-a-uuid" }));
+    let report = json_of(&second.sync().await.unwrap());
+    assert_eq!(report["vaultsRefused"], 1);
+}

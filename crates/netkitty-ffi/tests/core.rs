@@ -560,6 +560,7 @@ async fn conflicts_are_listed_restored_and_dismissed() {
     assert!(first.core.list_conflicts().unwrap().is_empty());
 }
 
+#[derive(Default)]
 struct Delegate {
     synced: Mutex<Vec<SyncSummary>>,
     states: Mutex<Vec<LiveState>>,
@@ -608,10 +609,7 @@ async fn live_sync_runs_in_the_background() {
         .unwrap();
     second.core.sync_now().await.unwrap();
 
-    let delegate = Arc::new(Delegate {
-        synced: Mutex::new(Vec::new()),
-        states: Mutex::new(Vec::new()),
-    });
+    let delegate = Arc::new(Delegate::default());
     second.core.start_live(delegate.clone());
     wait_until(|| {
         delegate
@@ -626,6 +624,31 @@ async fn live_sync_runs_in_the_background() {
     first.core.sync_now().await.unwrap();
     wait_until(|| second.core.list_hosts().unwrap().len() == 1).await;
     second.core.stop_live();
+}
+
+#[tokio::test]
+async fn an_item_that_is_not_base64_is_refused_and_the_rest_load() {
+    let fake = FakeServer::new();
+    let (first, email, _) = registered(&fake, AccountSecurity::Password).await;
+    let id = first.core.save_host(new_host("broken", "h", 22)).unwrap();
+    first.core.save_host(new_host("good", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    let vault = fake.only_vault();
+    fake.tamper_item(&vault, &id.parse().unwrap(), false, "AB");
+
+    let second = app(&fake);
+    login(&second, &email, PASSWORD).await.unwrap();
+    let summary = second.core.sync_now().await.unwrap();
+    assert_eq!(summary.tampered_refused, 1);
+    let labels: Vec<String> = second
+        .core
+        .list_hosts()
+        .unwrap()
+        .into_iter()
+        .map(|host| host.label)
+        .collect();
+    assert!(labels.contains(&"good".to_owned()));
+    assert!(!labels.contains(&"broken".to_owned()));
 }
 
 struct Prompt {

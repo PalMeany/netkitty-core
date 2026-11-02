@@ -5,9 +5,34 @@
 use core::fmt;
 
 use netkitty_crypto::{KdfParams, b64};
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+
+/// For fields a server cannot be trusted with, where a bad value must not cost the rest of
+/// the row. It reads as the default.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+/// [`lenient`] for base64. Anything that does not decode reads as empty, which no envelope
+/// is, so the item is refused like any other that does not open.
+fn lenient_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .and_then(|text| b64::decode(text).ok())
+        .unwrap_or_default())
+}
+
+/// The UUID in a row's `id`, for a row that would not parse.
+fn row_id(row: &Value) -> Option<Uuid> {
+    row.get("id")?.as_str()?.parse().ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct InstanceLimits {
@@ -256,9 +281,35 @@ impl fmt::Debug for VaultSummary {
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct VaultsResponse {
+/// `GET /v1/vaults`, row by row: one bad row must not cost a device its other vaults.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawVaults")]
+pub struct VaultList {
     pub vaults: Vec<VaultSummary>,
+    /// Rows that would not parse, with their IDs where those could be read.
+    pub malformed: Vec<Option<Uuid>>,
+}
+
+#[derive(Deserialize)]
+struct RawVaults {
+    vaults: Vec<Value>,
+}
+
+impl From<RawVaults> for VaultList {
+    fn from(raw: RawVaults) -> Self {
+        let mut list = Self {
+            vaults: Vec::with_capacity(raw.vaults.len()),
+            malformed: Vec::new(),
+        };
+        for row in raw.vaults {
+            let id = row_id(&row);
+            match serde_json::from_value(row) {
+                Ok(vault) => list.vaults.push(vault),
+                Err(_) => list.malformed.push(id),
+            }
+        }
+        list
+    }
 }
 
 #[derive(Serialize)]
@@ -277,12 +328,12 @@ pub struct RemoteItem {
     pub id: Uuid,
     pub rev: u64,
     pub seq: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub deleted: bool,
-    /// Defaults to empty, so a missing payload is refused for that item alone.
-    #[serde(default, with = "b64::serde_bytes")]
+    /// Empty when missing or not base64, so that the item is refused alone.
+    #[serde(default, deserialize_with = "lenient_bytes")]
     pub payload: Vec<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub updated_at: Option<String>,
 }
 
@@ -297,12 +348,46 @@ impl fmt::Debug for RemoteItem {
     }
 }
 
+/// A page of `changes`, row by row. The fields around the rows are what a client pages with,
+/// so those have to parse, but one bad row must not cost it the others.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawChanges")]
 pub struct ChangesResponse {
     pub items: Vec<RemoteItem>,
+    /// Rows that would not parse, with their IDs where those could be read.
+    pub malformed: Vec<Option<Uuid>>,
     pub next_since: u64,
     pub has_more: bool,
     pub latest_seq: u64,
+}
+
+#[derive(Deserialize)]
+struct RawChanges {
+    items: Vec<Value>,
+    next_since: u64,
+    has_more: bool,
+    latest_seq: u64,
+}
+
+impl From<RawChanges> for ChangesResponse {
+    fn from(raw: RawChanges) -> Self {
+        let mut items = Vec::with_capacity(raw.items.len());
+        let mut malformed = Vec::new();
+        for row in raw.items {
+            let id = row_id(&row);
+            match serde_json::from_value(row) {
+                Ok(item) => items.push(item),
+                Err(_) => malformed.push(id),
+            }
+        }
+        Self {
+            items,
+            malformed,
+            next_since: raw.next_since,
+            has_more: raw.has_more,
+            latest_seq: raw.latest_seq,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -334,6 +419,9 @@ pub(crate) struct BatchRequest<'a> {
 pub enum BatchStatus {
     Ok,
     Conflict,
+    /// The row would not parse, so this item's outcome is unknown.
+    #[serde(skip)]
+    Malformed,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -348,10 +436,40 @@ pub struct BatchResult {
     pub current: Option<RemoteItem>,
 }
 
+impl BatchResult {
+    fn from_row(row: Value) -> Self {
+        let id = row_id(&row).unwrap_or_default();
+        serde_json::from_value(row).unwrap_or(Self {
+            id,
+            status: BatchStatus::Malformed,
+            rev: None,
+            seq: None,
+            current: None,
+        })
+    }
+}
+
+/// The result of a batch, row by row. The server may already have applied the rest of it.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawBatch")]
 pub struct BatchResponse {
     pub results: Vec<BatchResult>,
     pub latest_seq: u64,
+}
+
+#[derive(Deserialize)]
+struct RawBatch {
+    results: Vec<Value>,
+    latest_seq: u64,
+}
+
+impl From<RawBatch> for BatchResponse {
+    fn from(raw: RawBatch) -> Self {
+        Self {
+            results: raw.results.into_iter().map(BatchResult::from_row).collect(),
+            latest_seq: raw.latest_seq,
+        }
+    }
 }
 
 /// Messages on `/v1/events`.
