@@ -189,7 +189,7 @@ async fn the_account_quota_stops_the_push_without_failing_the_sync() {
     let (fake, url) = server();
     let (first, _) = pair(&fake, &url).await;
     let vault = first.vault();
-    let envelope_size = 1 + 24 + 256 + 16;
+    let envelope_size = 1 + 24 + 5888 + 16;
     fake.configure(|instance| {
         instance["limits"]["max_account_bytes"] = json!(envelope_size * 3);
     });
