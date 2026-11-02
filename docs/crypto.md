@@ -111,7 +111,7 @@ because a server could otherwise make a phone or browser tab run out of memory.
 
 Bounds leave a server free to change the salt, or to raise and lower parameters inside them,
 so a device remembers the `kdf` object per account. The pin is not secret, and it stays
-through a sign-out, except in the web client, which deletes its local data at sign-out, so its
+through a sign-out, except in the web client, which deletes its local data at sign-out, so the
 next sign-in there has no pin. A client compares the whole object after `prelogin`, including
 `secret_key`, before it derives anything. On a mismatch it stops, and nothing is sent.
 
