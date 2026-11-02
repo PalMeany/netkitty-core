@@ -162,6 +162,13 @@ fn padding_and_passwords() {
         code_of(&check_password_strength("short").unwrap_err()),
         "weak_password"
     );
+    for weak in ["1234567890", "password123", "qwertyuiop", "Password1!"] {
+        assert_eq!(
+            code_of(&check_password_strength(weak).unwrap_err()),
+            "weak_password"
+        );
+    }
+    check_password_strength("correct horse battery staple").unwrap();
 }
 
 #[wasm_bindgen_test]

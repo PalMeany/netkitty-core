@@ -192,7 +192,11 @@ Not protected against, in v1:
   everything.
 - **Weak passwords in password mode.** A stolen database permits offline guessing against
   `wrapped_account_key`. Argon2id slows this down but cannot stop it for a weak password,
-  so clients must enforce a strength check at registration. Secret key mode closes this.
+  so clients must enforce a strength check at registration. Secret key mode closes this. The
+  check is `check_password_strength` in `netkitty-crypto`: at least 10 characters and a zxcvbn
+  score of 3 or more, which means at least 10^8 guesses. zxcvbn's dictionaries ship in the
+  binary, so nothing is looked up over the network. It adds about 2.6 MB to the WASM file,
+  0.9 MB gzipped.
 - **Server omission.** The server can withhold updates or show different devices
   different states. There is no signed log in v1.
 - **Metadata.** The server sees the email, device names and platforms, IP addresses,
