@@ -354,6 +354,40 @@ async fn a_known_hosts_store_that_cannot_tell_blocks_the_connection() {
     assert_eq!(prompt.times_asked(), 0);
 }
 
+/// SHA-1 signatures are forgeable at a price, so a host key has to use `rsa-sha2-*`.
+#[tokio::test]
+async fn a_host_key_signed_with_sha1_is_refused() {
+    let policy = AuthPolicy {
+        only_sha1_host_key: true,
+        ..AuthPolicy::default()
+    };
+    let server = TestServer::start_with("id_rsa", policy).await;
+    let prompt = Prompt::answering(true);
+    let error = connect_with(
+        password_options(&server, PASSWORD),
+        Arc::default(),
+        prompt.clone(),
+    )
+    .await
+    .err()
+    .expect("no algorithm in common");
+    assert!(matches!(error, SshError::Connect(_)), "{error}");
+    assert_eq!(prompt.times_asked(), 0);
+}
+
+#[tokio::test]
+async fn an_rsa_host_key_with_sha2_still_works() {
+    let server = TestServer::start("id_rsa").await;
+    let session = connect_with(
+        password_options(&server, PASSWORD),
+        Arc::default(),
+        Prompt::answering(true),
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_different_algorithm_for_a_known_host_also_counts_as_changed() {
     let server = TestServer::start("host_a").await;

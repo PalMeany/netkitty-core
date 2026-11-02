@@ -1,10 +1,12 @@
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::{Disconnect, client};
+use russh::keys::Algorithm;
+use russh::{Disconnect, Preferred, client};
 use tokio::net::TcpStream;
 
 use crate::auth::{self, AuthPrompter, Credentials, Target};
@@ -60,8 +62,23 @@ fn client_config(keepalive_secs: Option<u32>) -> client::Config {
         ),
         keepalive_interval: (keepalive > 0).then(|| Duration::from_secs(u64::from(keepalive))),
         keepalive_max: KEEPALIVE_MAX,
+        preferred: Preferred {
+            key: Cow::Owned(host_key_algorithms()),
+            ..Preferred::DEFAULT
+        },
         ..client::Config::default()
     }
+}
+
+/// russh's list without `ssh-rsa`, which is a signature over SHA-1. An RSA host key stays
+/// usable through `rsa-sha2-256` and `rsa-sha2-512`.
+fn host_key_algorithms() -> Vec<Algorithm> {
+    Preferred::DEFAULT
+        .key
+        .iter()
+        .filter(|algorithm| **algorithm != Algorithm::Rsa { hash: None })
+        .cloned()
+        .collect()
 }
 
 /// Bounds a request that only a server can finish.

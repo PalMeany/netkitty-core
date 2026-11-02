@@ -103,6 +103,8 @@ pub struct AuthPolicy {
     pub ignore_channel_requests: bool,
     /// Turns away keyboard-interactive and then offers only `password`.
     pub offer_password_after_interactive: bool,
+    /// Signs its host key with nothing but SHA-1.
+    pub only_sha1_host_key: bool,
 }
 
 impl Default for AuthPolicy {
@@ -121,6 +123,7 @@ impl Default for AuthPolicy {
             sftp_extra_names: Vec::new(),
             ignore_channel_requests: false,
             offer_password_after_interactive: false,
+            only_sha1_host_key: false,
         }
     }
 }
@@ -788,6 +791,14 @@ impl TestServer {
         let config = Arc::new(server::Config {
             keys: vec![host_key(host_key_name)],
             methods: MethodSet::from(policy.advertised.as_slice()),
+            preferred: if policy.only_sha1_host_key {
+                russh::Preferred {
+                    key: Cow::Borrowed(&[russh::keys::Algorithm::Rsa { hash: None }]),
+                    ..russh::Preferred::DEFAULT
+                }
+            } else {
+                russh::Preferred::DEFAULT
+            },
             max_auth_attempts: policy.max_attempts.unwrap_or(10),
             auth_rejection_time: Duration::from_millis(1),
             auth_rejection_time_initial: Some(Duration::ZERO),
