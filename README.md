@@ -71,9 +71,10 @@ Add the xcframework and `netkitty_ffi.swift` to the app target, and link the `Se
 
 ## WebAssembly build
 
-Homebrew's Rust has no wasm32 target, and the scripts find a rustup toolchain on their own. [`scripts/wasm-env.sh`](scripts/wasm-env.sh) lists what to install.
+Homebrew's Rust has no wasm32 target, so the build needs a rustup toolchain and `wasm-bindgen-cli` at the version in `Cargo.lock`. The install script sets up both once per machine, under `~/.rustup` and `~/.cargo/netkitty-tools`, and the other scripts find them with no change to `PATH` or the shell config.
 
 ```sh
-scripts/build-wasm.sh  # build/wasm/bundler, for Vite and webpack
-scripts/test-wasm.sh   # wasm-bindgen tests in Node, then a real fetch and WebSocket run
+scripts/install-wasm-tools.sh # once, and again when wasm-bindgen changes in Cargo.lock
+scripts/build-wasm.sh         # build/wasm/bundler, for Vite and webpack
+scripts/test-wasm.sh          # wasm-bindgen tests in Node, then a real fetch and WebSocket run
 ```
