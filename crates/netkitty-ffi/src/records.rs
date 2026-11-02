@@ -103,15 +103,26 @@ impl ServerInfo {
     }
 }
 
-/// Shown once. The recovery code is never stored. Without it, a forgotten password or a
-/// lost secret key means the vault is unrecoverable, and the UI must say so plainly.
+/// Shown before anything is sent to the server. The recovery code is never stored.
+/// Without it, a forgotten password or a lost secret key means the vault is unrecoverable,
+/// and the UI must say so plainly.
 #[derive(uniffi::Record)]
 pub struct IssuedCredentials {
     pub recovery_code: String,
-    /// `NK1-…`, in secret key mode. Also kept in the `SecretStore` on this device.
+    /// `NK1-…`, in secret key mode.
     pub secret_key: Option<String>,
+}
+
+/// How a `complete_*` call that succeeded went. Credentials are in force, whatever else
+/// this says.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CredentialsCommitted {
     /// Email verification is on: confirm the address, then sign in.
     pub verification_pending: bool,
+    /// Why the `SecretStore` did not take what it should now hold, such as a cancelled
+    /// biometric prompt. It changes nothing on the server. Sign-in on this device will ask
+    /// for the secret key the user saved, and storing it then fixes this.
+    pub secret_store_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

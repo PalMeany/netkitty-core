@@ -9,9 +9,10 @@ use netkitty_model::{Item, ItemData, Visibility};
 use netkitty_sync::{
     ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LiveMode, LiveSync, LiveTransport,
     LoginOutcome, MemoryStore, MemoryStoreState, NewAccount, PasswordChange, Platform,
-    PreparedPasswordChange, PreparedRecovery, RecoveryTicket, SecurityMode, ServerUrl, SyncEngine,
-    SyncError, SyncListener, SyncReport, SyncStore, begin_recovery, commit_password_change,
-    commit_recovery, delete_account, login, prepare_password_change, prepare_recovery, register,
+    PreparedPasswordChange, PreparedRecovery, PreparedRegistration, RecoveryTicket, SecurityMode,
+    ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport, SyncStore, begin_recovery,
+    commit_password_change, commit_recovery, commit_registration, delete_account, login,
+    prepare_password_change, prepare_recovery, prepare_registration,
 };
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
@@ -56,6 +57,13 @@ impl Session {
     }
 }
 
+struct RegistrationInProgress {
+    email: String,
+    account_key: AccountKey,
+    device: DeviceInfo,
+    prepared: PreparedRegistration,
+}
+
 struct RecoveryInProgress {
     email: String,
     ticket: RecoveryTicket,
@@ -69,6 +77,7 @@ struct Shared {
     live: Arc<dyn LiveTransport>,
     device_name: String,
     session: RefCell<Option<Rc<Session>>>,
+    registration: RefCell<Option<RegistrationInProgress>>,
     recovery: RefCell<Option<RecoveryInProgress>>,
     password_change: RefCell<Option<PreparedPasswordChange>>,
     live_stop: RefCell<Option<oneshot::Sender<()>>>,
@@ -181,6 +190,7 @@ impl NetKittyClient {
                 live,
                 device_name,
                 session: RefCell::new(None),
+                registration: RefCell::new(None),
                 recovery: RefCell::new(None),
                 password_change: RefCell::new(None),
                 live_stop: RefCell::new(None),
@@ -294,10 +304,12 @@ impl NetKittyClient {
         to_js(&value)
     }
 
-    /// Creates an account and signs in, unless email verification is on. Returns
-    /// `{ accountId, recoveryCode, secretKey, verificationPending }`. Show the recovery
-    /// code and secret key once. Nothing here stores them.
-    pub async fn register(
+    /// First step of creating an account: makes the credentials and sends nothing. Returns
+    /// `{ accountId, recoveryCode, secretKey }`. Show them, have the user confirm that they
+    /// are saved, and only then call `completeRegistration`. Nothing here stores them.
+    /// Calling this again replaces them, so only the latest result counts.
+    #[wasm_bindgen(js_name = prepareRegistration)]
+    pub fn prepare_registration(
         &self,
         email: String,
         password: String,
@@ -308,8 +320,7 @@ impl NetKittyClient {
         let device = self.device(None)?;
         let account_id = random_uuid().map_err(from_crypto)?;
         let account_key = AccountKey::generate().map_err(from_crypto)?;
-        let outcome = register(
-            &self.shared.api,
+        let prepared = prepare_registration(
             account_id,
             &account_key,
             NewAccount {
@@ -320,27 +331,56 @@ impl NetKittyClient {
                 device: &device,
             },
         )
-        .await
         .map_err(from_sync)?;
-        if !outcome.verification_pending {
-            self.start_session(
-                &email,
-                device,
-                LoginOutcome {
-                    account_id,
-                    account_key,
-                },
-                None,
-            )?;
-        }
-        let result = credentials(&outcome.secrets);
+        let result = credentials(prepared.issued());
         Reflect::set(&result, &"accountId".into(), &account_id.to_string().into())?;
-        Reflect::set(
-            &result,
-            &"verificationPending".into(),
-            &outcome.verification_pending.into(),
-        )?;
+        *self.shared.registration.borrow_mut() = Some(RegistrationInProgress {
+            email,
+            account_key,
+            device,
+            prepared,
+        });
         Ok(result)
+    }
+
+    /// Sends the prepared registration, and signs in unless email verification is on.
+    /// Returns `{ verificationPending }`. Any failure but one with code
+    /// `credential_change_unknown` means nothing changed. When that error has `mayRetry`,
+    /// or after a rate limit, call this again: it resends exactly the same thing, and
+    /// never makes new secrets.
+    #[wasm_bindgen(js_name = completeRegistration)]
+    pub async fn complete_registration(&self) -> Result<JsValue, JsValue> {
+        let mut in_progress = self
+            .shared
+            .registration
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| invalid("call prepareRegistration first"))?;
+        let committed = commit_registration(&self.shared.api, &mut in_progress.prepared).await;
+        let verification_pending = match committed {
+            Ok(verification_pending) => verification_pending,
+            Err(error) => {
+                if in_progress.prepared.retryable() {
+                    *self.shared.registration.borrow_mut() = Some(in_progress);
+                }
+                return Err(from_sync(error));
+            }
+        };
+        if !verification_pending {
+            let RegistrationInProgress {
+                email,
+                account_key,
+                device,
+                prepared,
+            } = in_progress;
+            let outcome = LoginOutcome {
+                account_id: prepared.account_id(),
+                account_key,
+            };
+            self.start_session(&email, device, outcome, None)
+                .map_err(|_| change_unknown(false))?;
+        }
+        to_js(&serde_json::json!({ "verificationPending": verification_pending }))
     }
 
     /// `POST /v1/auth/verify-email`.
@@ -392,6 +432,7 @@ impl NetKittyClient {
         self.stop_live();
         self.shared.api.forget_tokens();
         *self.shared.session.borrow_mut() = None;
+        *self.shared.registration.borrow_mut() = None;
         *self.shared.recovery.borrow_mut() = None;
         *self.shared.password_change.borrow_mut() = None;
     }
@@ -453,7 +494,7 @@ impl NetKittyClient {
     /// or after a rate limit, call this again: it resends exactly the same thing.
     #[wasm_bindgen(js_name = completePasswordChange)]
     pub async fn complete_password_change(&self) -> Result<(), JsValue> {
-        let session = self.session()?;
+        self.session()?;
         let mut prepared = self
             .shared
             .password_change

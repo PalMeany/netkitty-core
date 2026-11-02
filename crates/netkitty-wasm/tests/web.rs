@@ -241,15 +241,15 @@ async fn full_flow_two_clients_edit_delete_lock() {
     let info = json_of(&first.instance().await.unwrap());
     assert_eq!(info["registration"], "open");
 
-    let created = first
-        .register(
-            email.to_owned(),
-            PASSWORD.to_owned(),
-            "password".to_owned(),
-            None,
-        )
-        .await
-        .unwrap();
+    let created = register(
+        &first,
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
     let created = json_of(&created);
     assert!(created["secretKey"].is_null());
     assert_eq!(created["verificationPending"], false);
@@ -304,15 +304,15 @@ async fn secret_key_mode_on_the_web_asks_every_time() {
     let fake = FakeServer::new();
     let email = "secret@example.com";
     let first = client(&fake, "one");
-    let created = first
-        .register(
-            email.to_owned(),
-            PASSWORD.to_owned(),
-            "password_and_secret_key".to_owned(),
-            None,
-        )
-        .await
-        .unwrap();
+    let created = register(
+        &first,
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password_and_secret_key".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
     let secret_key = json_of(&created)["secretKey"].as_str().unwrap().to_owned();
     first.sync().await.unwrap();
 
@@ -339,15 +339,15 @@ async fn saved_state_keeps_replay_protection_across_sessions() {
     let fake = FakeServer::new();
     let email = "state@example.com";
     let first = client(&fake, "one");
-    first
-        .register(
-            email.to_owned(),
-            PASSWORD.to_owned(),
-            "password".to_owned(),
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first,
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
     first.sync().await.unwrap();
     let id = first
         .create_item(
@@ -393,15 +393,15 @@ async fn recovery_flow() {
     let fake = FakeServer::new();
     let email = "recover@example.com";
     let first = client(&fake, "one");
-    let created = first
-        .register(
-            email.to_owned(),
-            PASSWORD.to_owned(),
-            "password".to_owned(),
-            None,
-        )
-        .await
-        .unwrap();
+    let created = register(
+        &first,
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
     let code = json_of(&created)["recoveryCode"]
         .as_str()
         .unwrap()
@@ -450,7 +450,8 @@ async fn registering_after_sign_out_makes_a_new_account() {
     let fake = FakeServer::new();
     let web = client(&fake, "one");
     let create = |address: &str| {
-        web.register(
+        register(
+            &web,
             address.to_owned(),
             PASSWORD.to_owned(),
             "password".to_owned(),
@@ -464,15 +465,36 @@ async fn registering_after_sign_out_makes_a_new_account() {
 }
 
 async fn account(fake: &FakeServer, email: &str, mode: &str) -> Value {
-    let created = client(fake, "owner")
-        .register(email.to_owned(), PASSWORD.to_owned(), mode.to_owned(), None)
-        .await
-        .unwrap();
+    let owner = client(fake, "owner");
+    let created = register(
+        &owner,
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        mode.to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
     json_of(&created)
 }
 
 fn text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
+}
+
+/// What registering used to return in one go.
+async fn register(
+    web: &NetKittyClient,
+    email: String,
+    password: String,
+    mode: String,
+    invite_code: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let shown = web.prepare_registration(email, password, mode, invite_code)?;
+    let committed = web.complete_registration().await?;
+    let pending = js_sys::Reflect::get(&committed, &"verificationPending".into())?;
+    js_sys::Reflect::set(&shown, &"verificationPending".into(), &pending)?;
+    Ok(shown)
 }
 
 fn may_retry(error: &JsValue) -> bool {
@@ -601,7 +623,8 @@ async fn recovering_another_account_stops_while_a_session_is_open() {
     let owner = "owner@example.com";
     let created = account(&fake, owner, "password").await;
     let web = client(&fake, "signed in");
-    web.register(
+    register(
+        &web,
         "other@example.com".to_owned(),
         PASSWORD.to_owned(),
         "password".to_owned(),
@@ -626,7 +649,8 @@ async fn a_lost_answer_to_a_password_change_then_a_refused_retry_keeps_the_new_k
     let fake = FakeServer::new();
     let email = "change@example.com";
     let web = client(&fake, "one");
-    web.register(
+    register(
+        &web,
         email.to_owned(),
         PASSWORD.to_owned(),
         "password".to_owned(),
@@ -669,7 +693,8 @@ async fn a_password_change_that_never_arrived_goes_through_on_the_retry() {
     let fake = FakeServer::new();
     let email = "never-changed@example.com";
     let web = client(&fake, "one");
-    web.register(
+    register(
+        &web,
         email.to_owned(),
         PASSWORD.to_owned(),
         "password".to_owned(),
@@ -704,7 +729,8 @@ async fn a_wrong_current_password_is_a_plain_failure() {
     let fake = FakeServer::new();
     let email = "wrong@example.com";
     let web = client(&fake, "one");
-    web.register(
+    register(
+        &web,
         email.to_owned(),
         PASSWORD.to_owned(),
         "password".to_owned(),
@@ -722,4 +748,76 @@ async fn a_wrong_current_password_is_a_plain_failure() {
     .unwrap();
     let error = web.complete_password_change().await.unwrap_err();
     assert_eq!(code_of(&error), "invalid_credentials");
+}
+
+#[wasm_bindgen_test]
+async fn a_lost_answer_to_register_then_a_refused_retry_leaves_what_was_shown_in_force() {
+    for mode in BOTH_MODES {
+        let fake = FakeServer::new();
+        let email = "lost-register@example.com";
+        let web = client(&fake, "one");
+        let shown = json_of(
+            &web.prepare_registration(email.to_owned(), PASSWORD.to_owned(), mode.to_owned(), None)
+                .unwrap(),
+        );
+        assert!(fake.requests().is_empty(), "preparing sends nothing");
+        fake.lose_response_to("/v1/auth/register");
+
+        let error = web.complete_registration().await.unwrap_err();
+        assert_eq!(code_of(&error), "credential_change_unknown");
+        assert!(may_retry(&error));
+        let error = web.complete_registration().await.unwrap_err();
+        assert_eq!(code_of(&error), "credential_change_unknown");
+        assert!(!may_retry(&error));
+        let bodies: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/v1/auth/register"))
+            .map(|request| request.body)
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+
+        web.login(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            text(&shown["secretKey"]),
+            None,
+        )
+        .await
+        .unwrap();
+        client(&fake, "later")
+            .begin_recovery(email.to_owned(), text(&shown["recoveryCode"]).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+#[wasm_bindgen_test]
+async fn a_registration_that_never_arrived_goes_through_on_the_retry() {
+    for mode in BOTH_MODES {
+        let fake = FakeServer::new();
+        let email = "never-registered@example.com";
+        let web = client(&fake, "one");
+        let shown = json_of(
+            &web.prepare_registration(email.to_owned(), PASSWORD.to_owned(), mode.to_owned(), None)
+                .unwrap(),
+        );
+        fake.lose_request_to("/v1/auth/register");
+
+        let error = web.complete_registration().await.unwrap_err();
+        assert!(may_retry(&error));
+        web.complete_registration().await.unwrap();
+        assert!(web.is_unlocked());
+
+        client(&fake, "two")
+            .login(
+                email.to_owned(),
+                PASSWORD.to_owned(),
+                text(&shown["secretKey"]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
 }

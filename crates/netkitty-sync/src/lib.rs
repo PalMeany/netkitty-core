@@ -26,9 +26,9 @@ pub mod testing;
 
 pub use account::{
     IssuedSecrets, LoginOutcome, NewAccount, PasswordChange, PreparedPasswordChange,
-    PreparedRecovery, RecoveryTicket, RegisterOutcome, SecurityMode, begin_recovery,
-    commit_password_change, commit_recovery, delete_account, login, prepare_password_change,
-    prepare_recovery, register,
+    PreparedRecovery, PreparedRegistration, RecoveryTicket, SecurityMode, begin_recovery,
+    commit_password_change, commit_recovery, commit_registration, delete_account, login,
+    prepare_password_change, prepare_recovery, prepare_registration,
 };
 pub use client::{ApiClient, TokenSink};
 pub use engine::{RefusalReason, RefusedItem, SyncEngine, SyncReport};

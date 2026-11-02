@@ -48,8 +48,10 @@ try {
   const info = await first.instance();
   check(info.service === "netkitty", "instance over real fetch");
 
-  const created = await first.register(email, password, "password_and_secret_key");
-  check(created.secretKey.startsWith("NK1-"), "register in secret key mode");
+  const created = first.prepareRegistration(email, password, "password_and_secret_key");
+  check(created.secretKey.startsWith("NK1-"), "credentials before anything is sent");
+  await first.completeRegistration();
+  check(first.isUnlocked(), "register in secret key mode");
   await first.sync();
 
   const id = first.createItem("host", { label: "from node", address: "192.0.2.1" });

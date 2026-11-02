@@ -165,7 +165,7 @@ The server stores `SHA-256(recovery_auth)`. A fast hash is correct here because
 
 Completing a recovery sets a new password, a new recovery code, and in secret key mode
 a new secret key. The user must hold them before they are sent, because nothing can bring
-them back if the server's response is lost. See "Rotating credentials" in
+them back if the server's response is lost. See "Issuing credentials" in
 [sync-protocol.md](sync-protocol.md).
 
 ## Keys on a device

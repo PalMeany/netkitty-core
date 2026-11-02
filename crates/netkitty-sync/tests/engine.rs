@@ -1126,29 +1126,11 @@ async fn email_verification_flow() {
     fake.configure(|instance| instance["email_verification"] = json!(true));
     let email = unique_email();
     let first = device("first", &fake, &url);
-    first.start_local();
-    let (account_id, account_key) = {
-        let store = first.store();
-        (
-            store.account_id().unwrap().unwrap(),
-            store.account_key().unwrap(),
-        )
-    };
-    let outcome = netkitty_sync::register(
-        &first.api,
-        account_id,
-        &account_key,
-        netkitty_sync::NewAccount {
-            email: &email,
-            password: PASSWORD,
-            mode: SecurityMode::Password,
-            invite_code: None,
-            device: &first.device,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(outcome.verification_pending);
+    let mut prepared = prepared_registration(&first, &email, SecurityMode::Password);
+    let pending = netkitty_sync::commit_registration(&first.api, &mut prepared)
+        .await
+        .unwrap();
+    assert!(pending);
     assert!(!first.api.has_session());
 
     let error = first.login(&email, PASSWORD, None).await.unwrap_err();
@@ -2122,4 +2104,152 @@ async fn a_password_change_that_never_arrived_goes_through_on_the_retry() {
             .await
             .unwrap();
     }
+}
+
+const REGISTER: &str = "/v1/auth/register";
+
+fn prepared_registration(
+    first: &Device,
+    email: &str,
+    mode: SecurityMode,
+) -> netkitty_sync::PreparedRegistration {
+    first.start_local();
+    let account_id = first.store().account_id().unwrap().unwrap();
+    let account_key = first.store().account_key().unwrap();
+    netkitty_sync::prepare_registration(
+        account_id,
+        &account_key,
+        netkitty_sync::NewAccount {
+            email,
+            password: PASSWORD,
+            mode,
+            invite_code: None,
+            device: &first.device,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_register_then_a_refused_retry_leaves_the_saved_credentials() {
+    for mode in MODES {
+        let (fake, url) = server();
+        let email = unique_email();
+        let first = device("first", &fake, &url);
+        let mut prepared = prepared_registration(&first, &email, mode);
+        assert!(fake.requests().is_empty(), "preparing sends nothing");
+        fake.lose_response_to(REGISTER);
+
+        let error = netkitty_sync::commit_registration(&first.api, &mut prepared)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: true }
+            ),
+            "{error}"
+        );
+        let error = netkitty_sync::commit_registration(&first.api, &mut prepared)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: false }
+            ),
+            "{error}"
+        );
+        let bodies = commit_bodies(&fake, REGISTER);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
+
+        let saved = prepared.issued();
+        let fresh = device("fresh", &fake, &url);
+        fresh
+            .login(&email, PASSWORD, saved.secret_key.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            netkitty_sync::begin_recovery(&fresh.api, &email, &saved.recovery_code)
+                .await
+                .is_ok(),
+            "the saved code is the live one"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_registration_that_never_arrived_goes_through_on_the_retry() {
+    for mode in MODES {
+        let (fake, url) = server();
+        let email = unique_email();
+        let first = device("first", &fake, &url);
+        let mut prepared = prepared_registration(&first, &email, mode);
+        fake.lose_request_to(REGISTER);
+
+        let error = netkitty_sync::commit_registration(&first.api, &mut prepared)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                SyncError::CredentialChangeUnknown { may_retry: true }
+            ),
+            "{error}"
+        );
+        netkitty_sync::commit_registration(&first.api, &mut prepared)
+            .await
+            .unwrap();
+
+        device("fresh", &fake, &url)
+            .login(&email, PASSWORD, prepared.issued().secret_key.as_ref())
+            .await
+            .unwrap();
+    }
+}
+
+/// With verification on, the server gives a repeat the same `202` as anything else.
+#[tokio::test]
+async fn a_lost_answer_to_register_with_verification_on_settles_as_pending() {
+    let (fake, url) = server();
+    fake.configure(|instance| instance["email_verification"] = json!(true));
+    let email = unique_email();
+    let first = device("first", &fake, &url);
+    let mut prepared = prepared_registration(&first, &email, SecurityMode::PasswordAndSecretKey);
+    fake.lose_response_to(REGISTER);
+
+    assert!(
+        netkitty_sync::commit_registration(&first.api, &mut prepared)
+            .await
+            .is_err()
+    );
+    let pending = netkitty_sync::commit_registration(&first.api, &mut prepared)
+        .await
+        .unwrap();
+    assert!(pending);
+}
+
+#[tokio::test]
+async fn registering_a_taken_address_is_a_plain_failure() {
+    let (fake, url) = server();
+    let email = unique_email();
+    device("first", &fake, &url)
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    let second = device("second", &fake, &url);
+    let mut prepared = prepared_registration(&second, &email, SecurityMode::Password);
+
+    let error = netkitty_sync::commit_registration(&second.api, &mut prepared)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, SyncError::Api(api) if api.status == 409),
+        "{error}"
+    );
+    assert!(!prepared.retryable());
 }

@@ -23,8 +23,8 @@ pub enum CoreError {
     WrongCredentials,
     #[error("the recovery code is wrong")]
     WrongRecoveryCode,
-    /// `complete_recovery` or `complete_password_change` sent the new credentials and no
-    /// clear answer came back, or the server took them and this device could not finish.
+    /// `complete_registration`, `complete_recovery` or `complete_password_change` sent the
+    /// credentials and no clear answer came back, or the server took them and this device could not finish.
     /// This is not a plain failure, because they may be in force, so the user must keep
     /// what they saved. With `may_retry`, call the same function again with the same
     /// object, which resends exactly the same thing and settles it. Otherwise tell the user

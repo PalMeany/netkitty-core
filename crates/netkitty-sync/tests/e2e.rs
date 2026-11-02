@@ -27,9 +27,10 @@ use netkitty_model::{Hlc, Host, Item, ItemData};
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::testing::FakeServer;
 use netkitty_sync::{
-    ApiCode, BatchItem, BatchStatus, HttpTransport, LiveMode, LiveSync, LiveTransport,
+    ApiCode, BatchItem, BatchStatus, HttpTransport, LiveMode, LiveSync, LiveTransport, NewAccount,
     SecurityMode, ServerUrl, SyncEngine, SyncError, SyncListener, SyncReport, begin_recovery,
-    commit_password_change, commit_recovery, delete_account, prepare_recovery,
+    commit_password_change, commit_recovery, commit_registration, delete_account, prepare_recovery,
+    prepare_registration,
 };
 use support::{
     Change, Device, NEW_PASSWORD, PASSWORD, change_password, complete_recovery, prepare_change,
@@ -217,7 +218,29 @@ async fn scenario_change_password(target: &Target) {
 async fn scenario_repeating_a_commit_is_refused(target: &Target, mode: SecurityMode) {
     let email = unique_email();
     let first = target.device("first");
-    let secrets = first.register(&email, PASSWORD, mode).await;
+    first.start_local();
+    let account_id = first.store().account_id().unwrap().unwrap();
+    let account_key = first.store().account_key().unwrap();
+    let new_account = NewAccount {
+        email: &email,
+        password: PASSWORD,
+        mode,
+        invite_code: None,
+        device: &first.device,
+    };
+    let mut prepared = prepare_registration(account_id, &account_key, new_account).unwrap();
+    commit_registration(&first.api, &mut prepared)
+        .await
+        .unwrap();
+    let repeat = commit_registration(&first.api, &mut prepared)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&repeat, SyncError::Api(api) if api.code == ApiCode::Conflict),
+        "{repeat}"
+    );
+    let secrets = support::copy_of(prepared.issued());
 
     let replacement = target.device("replacement");
     let ticket = begin_recovery(&replacement.api, &email, &secrets.recovery_code)

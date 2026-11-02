@@ -39,15 +39,6 @@ pub struct IssuedSecrets {
 }
 
 #[allow(missing_debug_implementations)]
-pub struct RegisterOutcome {
-    pub account_id: Uuid,
-    pub secrets: IssuedSecrets,
-    /// True when email verification is on. No session exists until the address is
-    /// confirmed and the user signs in.
-    pub verification_pending: bool,
-}
-
-#[allow(missing_debug_implementations)]
 pub struct LoginOutcome {
     pub account_id: Uuid,
     pub account_key: AccountKey,
@@ -73,14 +64,39 @@ fn check_strength(password: &str, mode: SecurityMode) -> Result<()> {
     Ok(())
 }
 
-/// Registers `account_key`, which for a local-only user is the key that already protects
-/// the vault, so nothing is re-encrypted. Upload the vault with a sync afterwards.
-pub async fn register(
-    api: &ApiClient,
+/// A registration that only exists on this device so far. Keep it until the commit has
+/// succeeded or it stops being [`retryable`](Self::retryable).
+#[allow(missing_debug_implementations)]
+pub struct PreparedRegistration {
+    request: Registration,
+    issued: IssuedSecrets,
+    commit: CommitState,
+}
+
+impl PreparedRegistration {
+    /// What to show the user, who must have saved it before the commit.
+    pub fn issued(&self) -> &IssuedSecrets {
+        &self.issued
+    }
+
+    pub fn account_id(&self) -> Uuid {
+        self.request.account_id
+    }
+
+    /// After a failed commit, whether committing again makes sense.
+    pub fn retryable(&self) -> bool {
+        self.commit.retryable
+    }
+}
+
+/// First registration step: makes the credentials, and sends nothing. The account key is
+/// `account_key`, which for a local-only user is the key that already protects the vault,
+/// so nothing is re-encrypted. See [`prepare_recovery`] for why this is two steps.
+pub fn prepare_registration(
     account_id: Uuid,
     account_key: &AccountKey,
     account: NewAccount<'_>,
-) -> Result<RegisterOutcome> {
+) -> Result<PreparedRegistration> {
     check_strength(account.password, account.mode)?;
     let secret_key = match account.mode {
         SecurityMode::Password => None,
@@ -92,7 +108,7 @@ pub async fn register(
     let keypair = X25519Keypair::generate()?;
     let recovery_code = RecoveryCode::generate()?;
 
-    let registration = Registration {
+    let request = Registration {
         account_id,
         email: account.email.trim().to_owned(),
         kdf,
@@ -106,20 +122,38 @@ pub async fn register(
         device: account.device.clone(),
         invite_code: account.invite_code.map(str::to_owned),
     };
-    let registered = api.register(&registration).await?;
-    let verification_pending = registered.is_none();
-    if registered.is_some_and(|returned| returned != account_id) {
-        api.clear_session();
-        return Err(SyncError::Protocol("register changed the account ID"));
-    }
-    Ok(RegisterOutcome {
-        account_id,
-        secrets: IssuedSecrets {
+    Ok(PreparedRegistration {
+        request,
+        issued: IssuedSecrets {
             recovery_code,
             secret_key,
         },
-        verification_pending,
+        commit: CommitState::default(),
     })
+}
+
+/// Second registration step: sends exactly what was prepared, however often it is repeated.
+/// Upload the vault with a sync afterwards. Returns true when email verification is on: no
+/// session exists until the address is confirmed and the user signs in.
+///
+/// Fails with [`SyncError::CredentialChangeUnknown`] if the server may have applied it. The
+/// repeat of an applied registration is refused as a conflict, or takes the same `202` as
+/// any other when verification is on, and the saved credentials are in force either way.
+pub async fn commit_registration(
+    api: &ApiClient,
+    prepared: &mut PreparedRegistration,
+) -> Result<bool> {
+    let account_id = prepared.request.account_id;
+    let registered = match api.register(&prepared.request).await {
+        Ok(registered) => registered,
+        Err(error) => return Err(prepared.commit.failed(error)),
+    };
+    if registered.is_some_and(|returned| returned != account_id) {
+        api.clear_session();
+        let error = SyncError::Protocol("register changed the account ID");
+        return Err(prepared.commit.failed(error));
+    }
+    Ok(registered.is_none())
 }
 
 fn recovery_blob(
@@ -170,7 +204,7 @@ pub async fn login(
     }
 }
 
-/// How the commit of prepared credentials stands. A commit that may have reached the
+/// How the commit of prepared credentials stands, for every flow that issues them. A commit that may have reached the
 /// server can only be repeated, never prepared again: if it was applied, the credentials
 /// the user saved are the live ones.
 #[derive(Default)]

@@ -9,8 +9,8 @@ use netkitty_store::Store;
 use netkitty_sync::{
     ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LoginOutcome, NewAccount, PasswordChange,
     Platform, PreparedPasswordChange, RecoveryTicket, Result, SecurityMode, ServerUrl, SyncEngine,
-    SyncReport, commit_password_change, commit_recovery, login, prepare_password_change,
-    prepare_recovery, register,
+    SyncReport, commit_password_change, commit_recovery, commit_registration, login,
+    prepare_password_change, prepare_recovery, prepare_registration,
 };
 use uuid::Uuid;
 
@@ -74,8 +74,7 @@ impl Device {
                 store.account_key().unwrap(),
             )
         };
-        let outcome = register(
-            &self.api,
+        let mut prepared = prepare_registration(
             account_id,
             &account_key,
             NewAccount {
@@ -85,12 +84,12 @@ impl Device {
                 invite_code: None,
                 device: &self.device,
             },
-        )
-        .await?;
+        )?;
+        commit_registration(&self.api, &mut prepared).await?;
         self.store()
             .mark_registered(self.api.server().as_str(), email)
             .unwrap();
-        Ok(outcome.secrets)
+        Ok(copy_of(prepared.issued()))
     }
 
     pub async fn login(

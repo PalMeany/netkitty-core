@@ -1,5 +1,8 @@
 //! The whole surface through the same types Swift sees, on fake transports.
 
+// `CoreError::HostKeyChanged` carries both fingerprints by value for the host language.
+#![allow(clippy::result_large_err)]
+
 #[path = "../../netkitty-ssh/tests/support/mod.rs"]
 mod ssh_support;
 
@@ -63,6 +66,31 @@ fn app(fake: &FakeServer) -> App {
     }
 }
 
+/// What registering used to return in one go.
+struct Registered {
+    recovery_code: String,
+    secret_key: Option<String>,
+}
+
+async fn register(
+    core: &NetKittyCore,
+    email: String,
+    password: String,
+    security: AccountSecurity,
+    invite_code: Option<String>,
+) -> Result<Registered, CoreError> {
+    let pending = core
+        .prepare_registration(email, password, security, invite_code)
+        .await?;
+    let shown = pending.credentials().unwrap();
+    let committed = core.complete_registration(pending).await?;
+    assert_eq!(committed.secret_store_failure, None);
+    Ok(Registered {
+        recovery_code: shown.recovery_code,
+        secret_key: shown.secret_key,
+    })
+}
+
 fn email() -> String {
     format!("{}@example.com", netkitty_crypto::random_uuid().unwrap())
 }
@@ -114,16 +142,15 @@ async fn local_vault_then_register_then_second_device() {
     assert_eq!(first.core.status().unwrap().pending_items, 1);
 
     let address = email();
-    let issued = first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    let issued = register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(is_valid_recovery_code(issued.recovery_code));
     assert!(issued.secret_key.is_none());
     let summary = first.core.sync_now().await.unwrap();
@@ -147,16 +174,15 @@ async fn local_vault_then_register_then_second_device() {
 async fn lock_unlock_restores_vault_and_session() {
     let fake = FakeServer::new();
     let first = app(&fake);
-    first
-        .core
-        .register(
-            email(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        email(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     first.core.sync_now().await.unwrap();
     first.core.save_host(new_host("web", "h", 22)).unwrap();
 
@@ -195,16 +221,15 @@ async fn secret_key_mode_prompts_then_remembers() {
     let fake = FakeServer::new();
     let first = app(&fake);
     let address = email();
-    let issued = first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::PasswordAndSecretKey,
-            None,
-        )
-        .await
-        .unwrap();
+    let issued = register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::PasswordAndSecretKey,
+        None,
+    )
+    .await
+    .unwrap();
     let secret_key = issued.secret_key.unwrap();
     assert!(secret_key.starts_with("NK1-"));
     assert!(is_valid_secret_key(secret_key.clone()));
@@ -263,10 +288,14 @@ async fn weak_password_and_bad_input_are_reported() {
     let fake = FakeServer::new();
     let first = app(&fake);
     assert!(matches!(
-        first
-            .core
-            .register(email(), "weak".to_owned(), AccountSecurity::Password, None)
-            .await,
+        register(
+            &first.core,
+            email(),
+            "weak".to_owned(),
+            AccountSecurity::Password,
+            None
+        )
+        .await,
         Err(CoreError::WeakPassword { .. })
     ));
     assert!(matches!(
@@ -282,16 +311,15 @@ async fn recovery_replaces_credentials_and_signs_in() {
     let fake = FakeServer::new();
     let first = app(&fake);
     let address = email();
-    let issued = first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::PasswordAndSecretKey,
-            None,
-        )
-        .await
-        .unwrap();
+    let issued = register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::PasswordAndSecretKey,
+        None,
+    )
+    .await
+    .unwrap();
     first
         .core
         .save_host(new_host("recovered", "h", 22))
@@ -345,16 +373,15 @@ async fn change_password_and_mode_through_the_surface() {
     let fake = FakeServer::new();
     let first = app(&fake);
     let address = email();
-    first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     let pending = first
         .core
         .prepare_password_change(
@@ -486,16 +513,15 @@ async fn conflicts_are_listed_restored_and_dismissed() {
     let fake = FakeServer::new();
     let first = app(&fake);
     let address = email();
-    first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     let id = first.core.save_host(new_host("base", "h", 22)).unwrap();
     first.core.sync_now().await.unwrap();
     let second = app(&fake);
@@ -564,16 +590,15 @@ async fn live_sync_runs_in_the_background() {
     let fake = FakeServer::new();
     let first = app(&fake);
     let address = email();
-    first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     first.core.sync_now().await.unwrap();
     let second = app(&fake);
     second
@@ -1072,16 +1097,15 @@ async fn deleting_the_account_keeps_the_vault_and_it_can_register_again() {
     let fake = FakeServer::new();
     let first = app(&fake);
     let address = email();
-    first
-        .core
-        .register(
-            address.clone(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     first.core.save_host(new_host("kept", "h", 22)).unwrap();
     first.core.sync_now().await.unwrap();
 
@@ -1095,16 +1119,15 @@ async fn deleting_the_account_keeps_the_vault_and_it_can_register_again() {
     assert_eq!(status.pending_items, 1, "everything uploads again");
     assert_eq!(first.core.list_hosts().unwrap().len(), 1);
 
-    first
-        .core
-        .register(
-            email(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        email(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(first.core.sync_now().await.unwrap().pushed, 1);
 }
 
@@ -1148,16 +1171,15 @@ async fn server_url_can_change_only_while_signed_out() {
         Err(CoreError::InvalidServerUrl { .. })
     ));
 
-    first
-        .core
-        .register(
-            email(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        email(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         first
             .core
@@ -1174,7 +1196,8 @@ async fn registering_after_sign_out_stops_before_the_network_until_the_vault_is_
     let register = |address: String| {
         let core = first.core.clone();
         async move {
-            core.register(
+            register(
+                &core,
                 address,
                 PASSWORD.to_owned(),
                 AccountSecurity::Password,
@@ -1215,16 +1238,15 @@ async fn a_local_vault_that_never_had_an_account_can_still_register() {
     let first = app(&fake);
     first.core.create_local_vault().await.unwrap();
     first.core.save_host(new_host("mine", "h", 22)).unwrap();
-    first
-        .core
-        .register(
-            email(),
-            PASSWORD.to_owned(),
-            AccountSecurity::Password,
-            None,
-        )
-        .await
-        .unwrap();
+    register(
+        &first.core,
+        email(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(first.core.sync_now().await.unwrap().pushed, 1);
 }
 
@@ -1594,17 +1616,18 @@ async fn cancelling_after_the_connect_returned_changes_nothing() {
 
 const NEW_PASSWORD: &str = "a brand new passphrase";
 
-async fn registered(
-    fake: &FakeServer,
-    security: AccountSecurity,
-) -> (App, String, IssuedCredentials) {
+async fn registered(fake: &FakeServer, security: AccountSecurity) -> (App, String, Registered) {
     let first = app(fake);
     let address = email();
-    let issued = first
-        .core
-        .register(address.clone(), PASSWORD.to_owned(), security, None)
-        .await
-        .unwrap();
+    let issued = register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        security,
+        None,
+    )
+    .await
+    .unwrap();
     first.core.save_host(new_host("kept", "h", 22)).unwrap();
     first.core.sync_now().await.unwrap();
     (first, address, issued)
@@ -2092,48 +2115,298 @@ async fn leaving_secret_key_mode_by_recovery_drops_the_held_key() {
         .unwrap();
 }
 
-/// `register` stays one step, and this pins down what that costs: the email, and in secret
-/// key mode the account, but no vault data.
+const REGISTER: &str = "/v1/auth/register";
+
+/// The server made the account and the answer was lost. This used to orphan the address.
 #[tokio::test]
-async fn a_lost_answer_to_register_keeps_the_local_vault() {
-    for security in [
-        AccountSecurity::Password,
-        AccountSecurity::PasswordAndSecretKey,
-    ] {
+async fn a_lost_answer_to_register_then_a_refused_retry_leaves_what_was_shown_in_force() {
+    for security in BOTH_MODES {
         let fake = FakeServer::new();
         let device = app(&fake);
         device.core.create_local_vault().await.unwrap();
         device.core.save_host(new_host("mine", "h", 22)).unwrap();
         let address = email();
-        fake.lose_response_to("/v1/auth/register");
+        let pending = device
+            .core
+            .prepare_registration(address.clone(), PASSWORD.to_owned(), security, None)
+            .await
+            .unwrap();
+        assert!(fake.requests().is_empty(), "preparing sends nothing");
+        let shown = pending.credentials().unwrap();
+        fake.lose_response_to(REGISTER);
 
         assert!(matches!(
-            device
-                .core
-                .register(address.clone(), PASSWORD.to_owned(), security, None)
-                .await,
-            Err(CoreError::Network { .. })
+            device.core.complete_registration(pending.clone()).await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: true })
         ));
-        assert_eq!(device.core.list_hosts().unwrap().len(), 1);
+        let again = pending.credentials().unwrap();
+        assert_eq!(again.recovery_code, shown.recovery_code, "nothing new");
+        assert_eq!(again.secret_key, shown.secret_key, "nothing new");
         assert!(matches!(
-            device
-                .core
-                .register(address.clone(), PASSWORD.to_owned(), security, None)
-                .await,
-            Err(CoreError::Server { status: 409, .. })
+            device.core.complete_registration(pending.clone()).await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: false })
         ));
-        assert_eq!(device.core.list_hosts().unwrap().len(), 1);
+        let bodies = commit_bodies(&fake, REGISTER);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same material, byte for byte");
 
-        let signing_in = device.core.login(address, PASSWORD.to_owned(), None).await;
-        match security {
-            AccountSecurity::Password => {
-                signing_in.unwrap();
-                assert_eq!(device.core.sync_now().await.unwrap().pushed, 1);
-            }
-            AccountSecurity::PasswordAndSecretKey => {
-                assert!(matches!(signing_in, Err(CoreError::SecretKeyRequired)));
-                assert_eq!(device.core.list_hosts().unwrap().len(), 1);
-            }
+        // The way out keeps the vault, and uploads it.
+        device
+            .core
+            .login(address.clone(), PASSWORD.to_owned(), shown.secret_key)
+            .await
+            .unwrap();
+        assert_eq!(device.core.sync_now().await.unwrap().pushed, 1);
+        let later = app(&fake);
+        later
+            .core
+            .begin_recovery(address, shown.recovery_code)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_registration_that_never_arrived_goes_through_on_the_retry_with_the_same_secrets() {
+    for security in BOTH_MODES {
+        let fake = FakeServer::new();
+        let device = app(&fake);
+        let address = email();
+        let pending = device
+            .core
+            .prepare_registration(address.clone(), PASSWORD.to_owned(), security, None)
+            .await
+            .unwrap();
+        let shown = pending.credentials().unwrap();
+        fake.lose_request_to(REGISTER);
+
+        assert!(matches!(
+            device.core.complete_registration(pending.clone()).await,
+            Err(CoreError::CredentialChangeUnknown { may_retry: true })
+        ));
+        device
+            .core
+            .complete_registration(pending.clone())
+            .await
+            .unwrap();
+        assert!(device.core.status().unwrap().signed_in);
+        assert!(matches!(
+            device.core.complete_registration(pending).await,
+            Err(CoreError::InvalidInput { .. })
+        ));
+
+        let second = app(&fake);
+        second
+            .core
+            .login(address, PASSWORD.to_owned(), shown.secret_key)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_registration_prepared_for_a_vault_that_is_gone_does_not_commit() {
+    let fake = FakeServer::new();
+    let device = app(&fake);
+    let pending = device
+        .core
+        .prepare_registration(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    device.core.remove_vault_from_device().await.unwrap();
+    device.core.create_local_vault().await.unwrap();
+
+    assert!(matches!(
+        device.core.complete_registration(pending).await,
+        Err(CoreError::InvalidInput { .. })
+    ));
+    assert!(fake.requests().is_empty(), "nothing reached the server");
+}
+
+/// A `SecretStore` that refuses some writes, like a cancelled biometric prompt.
+#[derive(Default)]
+struct RefusingSecrets {
+    inner: MemorySecrets,
+    refused_prefix: Mutex<Option<&'static str>>,
+}
+
+impl SecretStore for RefusingSecrets {
+    fn get(&self, key: String) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: String, value: Vec<u8>) -> Result<(), CoreError> {
+        let refused = *self.refused_prefix.lock().unwrap();
+        if refused.is_some_and(|prefix| key.starts_with(prefix)) {
+            return Err(CoreError::SecretStore {
+                reason: "the user cancelled the biometric prompt".to_owned(),
+            });
         }
+        self.inner.set(key, value)
+    }
+    fn delete(&self, key: String) -> Result<(), CoreError> {
+        self.inner.delete(key)
+    }
+}
+
+struct RefusingApp {
+    core: Arc<NetKittyCore>,
+    secrets: Arc<RefusingSecrets>,
+    _dir: tempfile::TempDir,
+}
+
+fn refusing_app(fake: &FakeServer) -> RefusingApp {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(RefusingSecrets::default());
+    let core = NetKittyCore::for_testing(
+        dir.path().join("vault.db").to_str().unwrap(),
+        secrets.clone(),
+        Arc::new(fake.clone()),
+        Arc::new(fake.live()),
+        URL,
+    )
+    .unwrap();
+    RefusingApp {
+        core,
+        secrets,
+        _dir: dir,
+    }
+}
+
+impl RefusingApp {
+    fn refuse(&self, prefix: Option<&'static str>) {
+        *self.secrets.refused_prefix.lock().unwrap() = prefix;
+    }
+}
+
+fn assert_refusal_reported(committed: &CredentialsCommitted) {
+    let failure = committed.secret_store_failure.as_deref().unwrap();
+    assert!(failure.contains("biometric"), "{failure}");
+}
+
+#[tokio::test]
+async fn a_refused_secret_store_write_after_register_is_reported_and_loses_nothing() {
+    let fake = FakeServer::new();
+    let device = refusing_app(&fake);
+    let address = email();
+    let pending = device
+        .core
+        .prepare_registration(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+            None,
+        )
+        .await
+        .unwrap();
+    let shown = pending.credentials().unwrap();
+    device.refuse(Some("secret_key."));
+
+    let committed = device.core.complete_registration(pending).await.unwrap();
+    assert_refusal_reported(&committed);
+    assert!(device.core.status().unwrap().signed_in);
+
+    // Sign-in here asks for the key the user saved, which then gets stored.
+    device.refuse(None);
+    device.core.logout().await.unwrap();
+    assert!(matches!(
+        device
+            .core
+            .login(address.clone(), PASSWORD.to_owned(), None)
+            .await,
+        Err(CoreError::SecretKeyRequired)
+    ));
+    device
+        .core
+        .login(address.clone(), PASSWORD.to_owned(), shown.secret_key)
+        .await
+        .unwrap();
+    device.core.logout().await.unwrap();
+    device
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_secret_store_write_after_a_password_change_is_reported_and_loses_nothing() {
+    let fake = FakeServer::new();
+    let device = refusing_app(&fake);
+    let address = email();
+    let pending = device
+        .core
+        .prepare_registration(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    device.core.complete_registration(pending).await.unwrap();
+
+    let pending = device
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    let shown = pending.new_secret_key();
+    device.refuse(Some("secret_key."));
+
+    let committed = device.core.complete_password_change(pending).await.unwrap();
+    assert_refusal_reported(&committed);
+
+    let second = app(&fake);
+    second
+        .core
+        .login(address, NEW_PASSWORD.to_owned(), shown)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_secret_store_write_after_a_recovery_is_reported_and_loses_nothing() {
+    for refused in ["secret_key.", "account_key"] {
+        let fake = FakeServer::new();
+        let (_first, address, issued) =
+            registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+        let device = refusing_app(&fake);
+        let pending = device
+            .core
+            .begin_recovery(address.clone(), issued.recovery_code.clone())
+            .await
+            .unwrap();
+        let shown = device
+            .core
+            .prepare_recovery(
+                pending.clone(),
+                NEW_PASSWORD.to_owned(),
+                AccountSecurity::PasswordAndSecretKey,
+            )
+            .await
+            .unwrap();
+        device.refuse(Some(refused));
+
+        let committed = device.core.complete_recovery(pending).await.unwrap();
+        assert_refusal_reported(&committed);
+        assert!(device.core.status().unwrap().signed_in);
+        device.core.sync_now().await.unwrap();
+        assert_eq!(device.core.list_hosts().unwrap()[0].label, "kept");
+
+        let second = app(&fake);
+        second
+            .core
+            .login(address, NEW_PASSWORD.to_owned(), shown.secret_key)
+            .await
+            .unwrap();
     }
 }

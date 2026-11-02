@@ -81,8 +81,8 @@ pub enum SyncError {
     WrongCredentials,
     #[error("the recovery code is wrong")]
     WrongRecoveryCode,
-    /// A password change or recovery was sent and no clear answer came back, so the new
-    /// credentials may or may not be in force. Only the user holds them by now. With
+    /// A registration, password change or recovery was sent and no clear answer came back,
+    /// so the new credentials may or may not be in force. Only the user holds them by now. With
     /// `may_retry`, committing the same prepared credentials again settles it. Without
     /// it, the way to find out is signing in with them.
     #[error("the server may or may not have applied the change")]

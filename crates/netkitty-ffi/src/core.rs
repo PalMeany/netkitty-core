@@ -13,9 +13,9 @@ use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::{
     ApiClient, DEFAULT_SERVER_URL, DeviceInfo, HttpTransport, IssuedSecrets, LiveSync,
     LiveTransport, NewAccount, PasswordChange, Platform, PreparedPasswordChange, PreparedRecovery,
-    RecoveryTicket, SecurityMode, ServerUrl, SyncEngine, Tokens, begin_recovery,
-    commit_password_change, commit_recovery, delete_account, login, prepare_password_change,
-    prepare_recovery, register,
+    PreparedRegistration, RecoveryTicket, SecurityMode, ServerUrl, SyncEngine, Tokens,
+    begin_recovery, commit_password_change, commit_recovery, commit_registration, delete_account,
+    login, prepare_password_change, prepare_recovery, prepare_registration,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -29,9 +29,9 @@ use crate::runtime::{on_runtime, spawn};
 use crate::ssh::{CancelHandle, SshConnection};
 use crate::{
     AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictEntry, CoreError,
-    CoreStatus, DeviceRecord, DirectConnection, GroupRecord, HostRecord, IdentityRecord,
-    IssuedCredentials, KnownHostRecord, PortForwardRecord, PresentedHostKey, ServerInfo,
-    SnippetRecord, SshKeyFacts, SshKeyRecord, SyncSummary,
+    CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection, GroupRecord, HostRecord,
+    IdentityRecord, IssuedCredentials, KnownHostRecord, PortForwardRecord, PresentedHostKey,
+    ServerInfo, SnippetRecord, SshKeyFacts, SshKeyRecord, SyncSummary,
 };
 
 /// The API client and engine for one server URL.
@@ -54,6 +54,25 @@ struct Inner {
 #[derive(uniffi::Object)]
 pub struct NetKittyCore {
     inner: Arc<Inner>,
+}
+
+/// A registration that exists only on this device. Show [`Self::credentials`], and then
+/// pass it to `complete_registration`, or drop it to abandon it. After an unknown outcome,
+/// keep it: the same object is how to retry.
+#[derive(uniffi::Object)]
+pub struct PendingRegistration {
+    email: String,
+    prepared: Mutex<Option<PreparedRegistration>>,
+}
+
+#[uniffi::export]
+impl PendingRegistration {
+    /// What the user must save before `complete_registration`. `None` once it is finished.
+    pub fn credentials(&self) -> Option<IssuedCredentials> {
+        locked(&self.prepared)
+            .as_ref()
+            .map(|prepared| shown_credentials(prepared.issued()))
+    }
 }
 
 struct RecoveryState {
@@ -102,15 +121,20 @@ fn used_already() -> CoreError {
     }
 }
 
-fn shown_credentials(issued: &IssuedSecrets, pending: bool) -> IssuedCredentials {
+fn shown_credentials(issued: &IssuedSecrets) -> IssuedCredentials {
     IssuedCredentials {
         recovery_code: issued.recovery_code.to_display_string().to_string(),
         secret_key: issued
             .secret_key
             .as_ref()
             .map(|key| key.to_display_string().to_string()),
-        verification_pending: pending,
     }
+}
+
+/// A `SecretStore` write after a commit. The credentials are in force and the user has
+/// them, so a refused write is something to report, not a failure.
+fn soft(result: Result<(), CoreError>) -> Option<String> {
+    result.err().map(|error| error.to_string())
 }
 
 fn utf8(bytes: Vec<u8>) -> Result<String, CoreError> {
@@ -190,6 +214,23 @@ impl Inner {
         Ok(())
     }
 
+    /// Like [`Self::adopt`] after the server has committed: only the local store can fail
+    /// this, and a refused `SecretStore` write comes back as the result.
+    fn adopt_committed(
+        &self,
+        email: &str,
+        account_id: Uuid,
+        account_key: &AccountKey,
+    ) -> Result<Option<String>, CoreError> {
+        let mut store = self.store();
+        store.adopt_account(account_id, account_key)?;
+        store.mark_registered(self.remote().api.server().as_str(), email)?;
+        Ok(soft(self.secrets.set(
+            KEY_ACCOUNT.to_owned(),
+            account_key.expose_secret().to_vec(),
+        )))
+    }
+
     fn restore_session(&self) -> Result<(), CoreError> {
         let access = self.secrets.get(KEY_ACCESS_TOKEN.to_owned())?;
         let refresh = self.secrets.get(KEY_REFRESH_TOKEN.to_owned())?;
@@ -213,18 +254,6 @@ impl Inner {
             .set(KEY_ACCOUNT.to_owned(), account_key.expose_secret().to_vec())?;
         store.mark_registered(self.remote().api.server().as_str(), email)?;
         Ok(())
-    }
-
-    fn deliver(
-        &self,
-        email: &str,
-        issued: IssuedSecrets,
-        pending: bool,
-    ) -> Result<IssuedCredentials, CoreError> {
-        if let Some(key) = &issued.secret_key {
-            self.store_secret_key(email, key)?;
-        }
-        Ok(shown_credentials(&issued, pending))
     }
 
     fn stop_live(&self) {
@@ -644,20 +673,24 @@ impl NetKittyCore {
         self.inner.store().lock();
     }
 
-    /// Creates an account. A device with a local vault keeps it: the same keys are
-    /// wrapped for the server, nothing is re-encrypted, and `sync_now` uploads it.
+    /// First step of creating an account. It makes the credentials and sends nothing. Show
+    /// [`PendingRegistration::credentials`], have the user confirm that they are saved, and
+    /// only then call `complete_registration`.
+    ///
+    /// A device with a local vault keeps it: the same keys are wrapped for the server,
+    /// nothing is re-encrypted, and `sync_now` uploads it.
     ///
     /// A vault that already belongs to an account fails with
-    /// [`CoreError::LocalVaultExists`] before any network call, signed in or not. That is
-    /// the same error as signing in to another account, with the same way out:
+    /// [`CoreError::LocalVaultExists`], signed in or not. That is the same error as signing
+    /// in to another account, with the same way out:
     /// [`Self::remove_vault_from_device`], and then this call again.
-    pub async fn register(
+    pub async fn prepare_registration(
         &self,
         email: String,
         password: String,
         security: AccountSecurity,
         invite_code: Option<String>,
-    ) -> Result<IssuedCredentials, CoreError> {
+    ) -> Result<Arc<PendingRegistration>, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
             let password = Zeroizing::new(password);
@@ -668,9 +701,7 @@ impl NetKittyCore {
                 let id = store.account_id()?.ok_or(CoreError::NotInitialized)?;
                 (id, store.account_key()?)
             };
-            let remote = inner.remote();
-            let outcome = register(
-                &remote.api,
+            let prepared = prepare_registration(
                 account_id,
                 &account_key,
                 NewAccount {
@@ -680,12 +711,63 @@ impl NetKittyCore {
                     invite_code: invite_code.as_deref(),
                     device: &inner.device,
                 },
-            )
-            .await?;
-            inner
+            )?;
+            Ok(Arc::new(PendingRegistration {
+                email,
+                prepared: Mutex::new(Some(prepared)),
+            }))
+        })
+        .await
+    }
+
+    /// Sends a prepared registration. Any failure but
+    /// [`CoreError::CredentialChangeUnknown`] means nothing changed. After a `may_retry`
+    /// failure or a rate limit, call this again with the same object: it resends exactly
+    /// the same thing, and never makes new secrets.
+    pub async fn complete_registration(
+        &self,
+        pending: Arc<PendingRegistration>,
+    ) -> Result<CredentialsCommitted, CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            let mut prepared = {
+                let mut slot = locked(&pending.prepared);
+                let current = slot.as_ref().ok_or_else(used_already)?;
+                {
+                    let store = inner.store();
+                    store.check_can_register()?;
+                    if store.account_id()? != Some(current.account_id()) {
+                        return Err(CoreError::InvalidInput {
+                            reason: "the vault on this device changed, so prepare again".to_owned(),
+                        });
+                    }
+                }
+                slot.take().ok_or_else(used_already)?
+            };
+            let remote = inner.remote();
+            let verification_pending = match commit_registration(&remote.api, &mut prepared).await {
+                Ok(verification_pending) => verification_pending,
+                Err(error) => {
+                    if prepared.retryable() {
+                        *locked(&pending.prepared) = Some(prepared);
+                    }
+                    return Err(error.into());
+                }
+            };
+            // The server has it now and the user holds the credentials, so whatever fails
+            // from here on is fixed by signing in.
+            let marked = inner
                 .store()
-                .mark_registered(remote.api.server().as_str(), &email)?;
-            inner.deliver(&email, outcome.secrets, outcome.verification_pending)
+                .mark_registered(remote.api.server().as_str(), &pending.email);
+            if marked.is_err() {
+                remote.api.clear_session();
+                return Err(CoreError::CredentialChangeUnknown { may_retry: false });
+            }
+            let key = prepared.issued().secret_key.as_ref();
+            Ok(CredentialsCommitted {
+                verification_pending,
+                secret_store_failure: soft(inner.keep_secret_key(&pending.email, key)),
+            })
         })
         .await
     }
@@ -790,7 +872,7 @@ impl NetKittyCore {
     pub async fn complete_password_change(
         &self,
         pending: Arc<PendingPasswordChange>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<CredentialsCommitted, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
             let mut prepared = locked(&pending.prepared).take().ok_or_else(used_already)?;
@@ -801,9 +883,12 @@ impl NetKittyCore {
                 }
                 return Err(error.into());
             }
-            inner
-                .keep_secret_key(&pending.email, prepared.secret_key())
-                .map_err(|_| CoreError::CredentialChangeUnknown { may_retry: false })
+            Ok(CredentialsCommitted {
+                verification_pending: false,
+                secret_store_failure: soft(
+                    inner.keep_secret_key(&pending.email, prepared.secret_key()),
+                ),
+            })
         })
         .await
     }
@@ -859,7 +944,7 @@ impl NetKittyCore {
                 return Err(CoreError::CredentialChangeUnknown { may_retry: true });
             }
             let prepared = prepare_recovery(&state.ticket, &new_password, security.into())?;
-            let shown = shown_credentials(prepared.issued(), false);
+            let shown = shown_credentials(prepared.issued());
             state.prepared = Some(prepared);
             Ok(shown)
         })
@@ -871,7 +956,10 @@ impl NetKittyCore {
     /// means nothing changed, and the user can start over with `begin_recovery` and the old
     /// recovery code. After a `may_retry` failure or a rate limit, call this again with the
     /// same object: it resends exactly the same thing, and never makes new secrets.
-    pub async fn complete_recovery(&self, recovery: Arc<PendingRecovery>) -> Result<(), CoreError> {
+    pub async fn complete_recovery(
+        &self,
+        recovery: Arc<PendingRecovery>,
+    ) -> Result<CredentialsCommitted, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
             let RecoveryState { ticket, prepared } = {
@@ -905,13 +993,17 @@ impl NetKittyCore {
             };
             // The server has it now and the user holds the credentials, so whatever fails
             // from here on is fixed by signing in.
-            let key = prepared.issued().secret_key.as_ref();
-            let finished = inner
-                .adopt(&recovery.email, outcome.account_id, &outcome.account_key)
-                .and_then(|()| inner.keep_secret_key(&recovery.email, key));
-            finished.map_err(|_| {
+            let adopted =
+                inner.adopt_committed(&recovery.email, outcome.account_id, &outcome.account_key);
+            let account_key_failure = adopted.map_err(|_| {
                 remote.api.clear_session();
                 CoreError::CredentialChangeUnknown { may_retry: false }
+            })?;
+            let key = prepared.issued().secret_key.as_ref();
+            let secret_key_failure = soft(inner.keep_secret_key(&recovery.email, key));
+            Ok(CredentialsCommitted {
+                verification_pending: false,
+                secret_store_failure: account_key_failure.or(secret_key_failure),
             })
         })
         .await

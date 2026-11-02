@@ -293,12 +293,18 @@ struct Smoke {
 
         // The two-step credential flows, which need a server to run. This proves that
         // they exist with these shapes.
+        let _: (String, String, AccountSecurity, String?) async throws -> PendingRegistration =
+            core.prepareRegistration
+        let _: (PendingRegistration) async throws -> CredentialsCommitted =
+            core.completeRegistration
+        let _: (PendingRegistration) -> () -> IssuedCredentials? = PendingRegistration.credentials
         let _: (PendingRecovery, String, AccountSecurity) async throws -> IssuedCredentials =
             core.prepareRecovery
-        let _: (PendingRecovery) async throws -> Void = core.completeRecovery
+        let _: (PendingRecovery) async throws -> CredentialsCommitted = core.completeRecovery
         let _: (String, String, AccountSecurity) async throws -> PendingPasswordChange =
             core.preparePasswordChange
-        let _: (PendingPasswordChange) async throws -> Void = core.completePasswordChange
+        let _: (PendingPasswordChange) async throws -> CredentialsCommitted =
+            core.completePasswordChange
         let _: (PendingPasswordChange) -> () -> String? = PendingPasswordChange.newSecretKey
         let _: CoreError = .CredentialChangeUnknown(mayRetry: true)
 
