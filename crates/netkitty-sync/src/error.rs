@@ -141,6 +141,17 @@ impl SyncError {
         }
     }
 
+    /// The same error once the prepared credentials are gone, as after a lock: an outcome
+    /// that is unknown can no longer be retried, only settled by signing in.
+    pub fn without_retry(self) -> Self {
+        match self {
+            Self::CredentialChangeUnknown { .. } => {
+                Self::CredentialChangeUnknown { may_retry: false }
+            }
+            other => other,
+        }
+    }
+
     pub(crate) fn is_code(&self, code: &ApiCode) -> bool {
         matches!(self, Self::Api(error) if error.code == *code)
     }

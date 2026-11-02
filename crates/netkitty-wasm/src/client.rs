@@ -115,6 +115,9 @@ struct Shared {
     live_stop: RefCell<Option<oneshot::Sender<()>>>,
     /// Set while live sync runs, so that local writes go up on their own.
     live_writes: RefCell<Option<LocalWrites>>,
+    /// Moves every time the session is discarded. A flow is out of its slot while it waits
+    /// for the server, so this is how it finds out that it has to end there.
+    generation: Cell<u64>,
 }
 
 /// One signed-in web session. See the crate documentation.
@@ -253,6 +256,7 @@ impl NetKittyClient {
                 password_change: RefCell::new(None),
                 live_stop: RefCell::new(None),
                 live_writes: RefCell::new(None),
+                generation: Cell::new(0),
             }),
         }
     }
@@ -329,7 +333,12 @@ impl NetKittyClient {
         }
     }
 
+    fn locked_since(&self, generation: u64) -> bool {
+        self.shared.generation.get() != generation
+    }
+
     fn discard_session(&self) {
+        self.shared.generation.set(self.shared.generation.get() + 1);
         self.stop_live();
         self.shared.api.forget_tokens();
         *self.shared.session.borrow_mut() = None;
@@ -451,6 +460,7 @@ impl NetKittyClient {
     /// never makes new secrets.
     #[wasm_bindgen(js_name = completeRegistration)]
     pub async fn complete_registration(&self) -> Result<JsValue, JsValue> {
+        let generation = self.shared.generation.get();
         let mut in_progress = self
             .shared
             .registration
@@ -460,6 +470,9 @@ impl NetKittyClient {
         let committed = commit_registration(&self.shared.api, &mut in_progress.prepared).await;
         let verification_pending = match committed {
             Ok(verification_pending) => verification_pending,
+            Err(error) if self.locked_since(generation) => {
+                return Err(from_sync(error.without_retry()));
+            }
             Err(error) => {
                 if in_progress.prepared.retryable() {
                     *self.shared.registration.borrow_mut() = Some(in_progress);
@@ -467,7 +480,12 @@ impl NetKittyClient {
                 return Err(from_sync(error));
             }
         };
-        if !verification_pending {
+        if self.locked_since(generation) {
+            self.shared.api.clear_session();
+            if !verification_pending {
+                return Err(change_unknown(false));
+            }
+        } else if !verification_pending {
             let RegistrationInProgress {
                 email,
                 account_key,
@@ -522,6 +540,7 @@ impl NetKittyClient {
         saved_state: Option<String>,
         accept_kdf_change: Option<bool>,
     ) -> Result<(), JsValue> {
+        let generation = self.shared.generation.get();
         let password = Zeroizing::new(password);
         let held = parse_secret_key(secret_key)?;
         let state = Self::saved_state(saved_state)?;
@@ -544,6 +563,10 @@ impl NetKittyClient {
         )
         .await
         .map_err(from_sync)?;
+        if self.locked_since(generation) {
+            self.shared.api.clear_session();
+            return Err(coded("locked", "locked during sign-in"));
+        }
         self.start_session(&email, device, outcome, state)
     }
 
@@ -623,6 +646,7 @@ impl NetKittyClient {
         new_password: String,
         mode: String,
     ) -> Result<Option<String>, JsValue> {
+        let generation = self.shared.generation.get();
         let current_password = Zeroizing::new(current_password);
         let new_password = Zeroizing::new(new_password);
         let session = self.session()?;
@@ -656,6 +680,9 @@ impl NetKittyClient {
         )
         .await
         .map_err(from_sync)?;
+        if self.locked_since(generation) {
+            return Err(coded("locked", "locked while preparing the change"));
+        }
         let shown = prepared
             .generated_secret_key()
             .map(|key| key.to_display_string().to_string());
@@ -668,6 +695,7 @@ impl NetKittyClient {
     /// or after a rate limit, call this again: it resends exactly the same thing.
     #[wasm_bindgen(js_name = completePasswordChange)]
     pub async fn complete_password_change(&self) -> Result<(), JsValue> {
+        let generation = self.shared.generation.get();
         let session = self.session()?;
         let mut prepared = self
             .shared
@@ -681,10 +709,14 @@ impl NetKittyClient {
         let committed = commit_password_change(&self.shared.api, &mut prepared).await;
         match committed {
             Ok(()) => {
+                if self.locked_since(generation) {
+                    self.shared.api.forget_tokens();
+                }
                 let pin = KdfPin::new(&session.email, prepared.kdf().clone());
                 session.store().set_kdf_pin(pin);
                 Ok(())
             }
+            Err(error) if self.locked_since(generation) => Err(from_sync(error.without_retry())),
             Err(error) => {
                 if prepared.retryable() {
                     *self.shared.password_change.borrow_mut() = Some(prepared);
@@ -703,11 +735,15 @@ impl NetKittyClient {
         email: String,
         recovery_code: String,
     ) -> Result<(), JsValue> {
+        let generation = self.shared.generation.get();
         let recovery_code = Zeroizing::new(recovery_code);
         let code = RecoveryCode::parse(&recovery_code).map_err(from_crypto)?;
         let ticket = begin_recovery(&self.shared.api, &email, &code)
             .await
             .map_err(from_sync)?;
+        if self.locked_since(generation) {
+            return Err(coded("locked", "locked during recovery"));
+        }
         self.check_session_allows(ticket.account_id)?;
         let device = self.device(None)?;
         *self.shared.recovery.borrow_mut() = Some(RecoveryInProgress {
@@ -754,6 +790,7 @@ impl NetKittyClient {
     /// new secrets.
     #[wasm_bindgen(js_name = completeRecovery)]
     pub async fn complete_recovery(&self) -> Result<(), JsValue> {
+        let generation = self.shared.generation.get();
         let (email, ticket, device, mut prepared) = {
             let mut recovery = self.shared.recovery.borrow_mut();
             let in_progress = recovery
@@ -776,6 +813,9 @@ impl NetKittyClient {
         let committed = commit_recovery(&self.shared.api, &ticket, &mut prepared, &device).await;
         let outcome = match committed {
             Ok(outcome) => outcome,
+            Err(error) if self.locked_since(generation) => {
+                return Err(from_sync(error.without_retry()));
+            }
             Err(error) => {
                 if prepared.retryable() {
                     *self.shared.recovery.borrow_mut() = Some(RecoveryInProgress {
@@ -788,6 +828,10 @@ impl NetKittyClient {
                 return Err(from_sync(error));
             }
         };
+        if self.locked_since(generation) {
+            self.shared.api.clear_session();
+            return Err(change_unknown(false));
+        }
         self.start_session(&email, device, outcome, None)
             .map_err(|_| change_unknown(false))
     }

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use async_trait::async_trait;
@@ -55,6 +56,9 @@ struct Inner {
     live_writes: Mutex<Option<LocalWrites>>,
     /// Flows in progress, which hold credentials and are emptied on lock.
     pending: Mutex<Vec<Weak<dyn Wipe>>>,
+    /// Moves on every lock, before anything is wiped. A flow is out of its slot while it
+    /// waits for the server, so this is how it finds out that it has to end there.
+    lock_generation: AtomicU64,
 }
 
 /// Something that holds credentials for a while, and drops them on lock.
@@ -265,6 +269,7 @@ impl Inner {
         &self,
         email: &str,
         outcome: &LoginOutcome,
+        generation: u64,
     ) -> Result<Option<String>, CoreError> {
         let LoginOutcome {
             account_id,
@@ -273,6 +278,9 @@ impl Inner {
             ..
         } = outcome;
         let mut store = self.store();
+        if self.locked_since(generation) {
+            return Err(CoreError::Locked);
+        }
         store.adopt_account(*account_id, account_key)?;
         store.mark_registered(self.remote().api.server().as_str(), email)?;
         store.set_kdf_pin(&KdfPin::new(email, kdf.clone()))?;
@@ -293,8 +301,13 @@ impl Inner {
         Ok(())
     }
 
-    fn adopt(&self, email: &str, outcome: &LoginOutcome) -> Result<(), CoreError> {
+    /// Unlocks, so it refuses once a lock has come through. The check is under the store's
+    /// mutex, so a lock either comes first or finds the store unlocked and locks it.
+    fn adopt(&self, email: &str, outcome: &LoginOutcome, generation: u64) -> Result<(), CoreError> {
         let mut store = self.store();
+        if self.locked_since(generation) {
+            return Err(CoreError::Locked);
+        }
         store.adopt_account(outcome.account_id, &outcome.account_key)?;
         self.secrets.set(
             KEY_ACCOUNT.to_owned(),
@@ -312,13 +325,27 @@ impl Inner {
         }
     }
 
-    /// Registers a flow in progress, so that locking empties it.
-    fn track<T: Wipe + 'static>(&self, flow: Arc<T>) -> Arc<T> {
+    fn lock_generation(&self) -> u64 {
+        self.lock_generation.load(Ordering::SeqCst)
+    }
+
+    fn locked_since(&self, generation: u64) -> bool {
+        self.lock_generation() != generation
+    }
+
+    /// Registers a flow in progress, so that locking empties it. One that a lock overtook
+    /// never gets registered. The check is under the same mutex as the lock's sweep, so one
+    /// or the other always catches it.
+    fn track<T: Wipe + 'static>(&self, flow: Arc<T>, generation: u64) -> Result<Arc<T>, CoreError> {
         let mut pending = locked(&self.pending);
+        if self.locked_since(generation) {
+            flow.wipe();
+            return Err(CoreError::Locked);
+        }
         pending.retain(|flow| flow.strong_count() > 0);
         let weak = Arc::downgrade(&flow);
         pending.push(weak);
-        flow
+        Ok(flow)
     }
 
     fn note_write(&self) {
@@ -662,6 +689,7 @@ impl NetKittyCore {
                 live_stop: Mutex::new(None),
                 live_writes: Mutex::new(None),
                 pending: Mutex::new(Vec::new()),
+                lock_generation: AtomicU64::new(0),
             }),
         }))
     }
@@ -814,9 +842,14 @@ impl NetKittyCore {
     /// recovery or password change in progress is emptied too, and using it afterwards
     /// fails: after an unknown outcome, signing in with what the user saved settles it.
     ///
+    /// That includes a flow waiting for the server right now. A sign-in or recovery that
+    /// the server accepted during the lock does not unlock anything: sign-in fails with
+    /// [`CoreError::Locked`], and recovery with `CredentialChangeUnknown` without `may_retry`.
+    ///
     /// Open SSH sessions and forwards stay up, because an idle lock must not kill running
     /// jobs. Hide them in the UI until unlocked.
     pub fn lock(&self) {
+        self.inner.lock_generation.fetch_add(1, Ordering::SeqCst);
         for flow in locked(&self.inner.pending).drain(..) {
             if let Some(flow) = flow.upgrade() {
                 flow.wipe();
@@ -847,6 +880,7 @@ impl NetKittyCore {
         invite_code: Option<String>,
     ) -> Result<Arc<PendingRegistration>, CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
             let password = Zeroizing::new(password);
             let (account_id, account_key, new_account) = {
@@ -868,11 +902,14 @@ impl NetKittyCore {
                     device: &inner.device,
                 },
             )?;
-            Ok(inner.track(Arc::new(PendingRegistration {
-                email,
-                new_account_key: Mutex::new(new_account.then_some(account_key)),
-                prepared: Mutex::new(Some(prepared)),
-            })))
+            inner.track(
+                Arc::new(PendingRegistration {
+                    email,
+                    new_account_key: Mutex::new(new_account.then_some(account_key)),
+                    prepared: Mutex::new(Some(prepared)),
+                }),
+                generation,
+            )
         })
         .await
     }
@@ -886,14 +923,15 @@ impl NetKittyCore {
         pending: Arc<PendingRegistration>,
     ) -> Result<CredentialsCommitted, CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
+            let new_account = locked(&pending.new_account_key).is_some();
             let mut prepared = {
                 let mut slot = locked(&pending.prepared);
                 let current = slot.as_ref().ok_or_else(used_already)?;
                 {
                     let store = inner.store();
                     store.check_can_register()?;
-                    let new_account = locked(&pending.new_account_key).is_some();
                     let expected = (!new_account).then(|| current.account_id());
                     if store.account_id()? != expected {
                         return Err(CoreError::InvalidInput {
@@ -907,17 +945,30 @@ impl NetKittyCore {
             let verification_pending = match commit_registration(&remote.api, &mut prepared).await {
                 Ok(verification_pending) => verification_pending,
                 Err(error) => {
+                    let mut slot = locked(&pending.prepared);
+                    if inner.locked_since(generation) {
+                        return Err(error.without_retry().into());
+                    }
                     if prepared.retryable() {
-                        *locked(&pending.prepared) = Some(prepared);
+                        *slot = Some(prepared);
                     }
                     return Err(error.into());
                 }
             };
             // The server has it now and the user holds the credentials, so whatever fails
             // from here on is fixed by signing in.
-            let new_account_key = locked(&pending.new_account_key).take();
             let marked = {
                 let mut store = inner.store();
+                let new_account_key = locked(&pending.new_account_key).take();
+                if inner.locked_since(generation) {
+                    // Making a vault here would unlock one, and its key went with the lock.
+                    if new_account {
+                        drop(store);
+                        remote.api.clear_session();
+                        return Err(CoreError::CredentialChangeUnknown { may_retry: false });
+                    }
+                    remote.api.forget_tokens();
+                }
                 let created = match &new_account_key {
                     Some(key) => store
                         .create_local_as(prepared.account_id(), key)
@@ -931,11 +982,12 @@ impl NetKittyCore {
                     .and_then(|()| {
                         store.set_kdf_pin(&KdfPin::new(&pending.email, prepared.kdf().clone()))
                     })
+                    .map(|()| new_account_key)
             };
-            if marked.is_err() {
+            let Ok(new_account_key) = marked else {
                 remote.api.clear_session();
                 return Err(CoreError::CredentialChangeUnknown { may_retry: false });
-            }
+            };
             let account_key_failure = new_account_key.and_then(|key| {
                 soft(
                     inner
@@ -976,6 +1028,7 @@ impl NetKittyCore {
         secret_key: Option<String>,
     ) -> Result<(), CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
             let password = Zeroizing::new(password);
             let typed = secret_key
@@ -996,7 +1049,7 @@ impl NetKittyCore {
                 &inner.device,
             )
             .await?;
-            if let Err(error) = inner.adopt(&email, &outcome) {
+            if let Err(error) = inner.adopt(&email, &outcome, generation) {
                 remote.api.clear_session();
                 return Err(error);
             }
@@ -1049,6 +1102,7 @@ impl NetKittyCore {
         security: AccountSecurity,
     ) -> Result<Arc<PendingPasswordChange>, CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
             let current_password = Zeroizing::new(current_password);
             let new_password = Zeroizing::new(new_password);
@@ -1073,10 +1127,13 @@ impl NetKittyCore {
                 },
             )
             .await?;
-            Ok(inner.track(Arc::new(PendingPasswordChange {
-                email,
-                prepared: Mutex::new(Some(prepared)),
-            })))
+            inner.track(
+                Arc::new(PendingPasswordChange {
+                    email,
+                    prepared: Mutex::new(Some(prepared)),
+                }),
+                generation,
+            )
         })
         .await
     }
@@ -1090,18 +1147,31 @@ impl NetKittyCore {
         pending: Arc<PendingPasswordChange>,
     ) -> Result<CredentialsCommitted, CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
             let mut prepared = locked(&pending.prepared).take().ok_or_else(used_already)?;
             if let Err(error) = inner.expect_kdf(prepared.kdf()) {
-                *locked(&pending.prepared) = Some(prepared);
+                let mut slot = locked(&pending.prepared);
+                if !inner.locked_since(generation) {
+                    *slot = Some(prepared);
+                }
                 return Err(error);
             }
             let api = inner.remote().api.clone();
             if let Err(error) = commit_password_change(&api, &mut prepared).await {
+                let mut slot = locked(&pending.prepared);
+                if inner.locked_since(generation) {
+                    return Err(error.without_retry().into());
+                }
                 if prepared.retryable() {
-                    *locked(&pending.prepared) = Some(prepared);
+                    *slot = Some(prepared);
                 }
                 return Err(error.into());
+            }
+            // This unlocks nothing, so it finishes even after a lock, as long as the tokens
+            // the commit brought back do not stay in memory.
+            if inner.locked_since(generation) {
+                api.forget_tokens();
             }
             // The new parameters are allowed already, so failing here only leaves the old
             // ones allowed as well.
@@ -1129,17 +1199,21 @@ impl NetKittyCore {
         recovery_code: String,
     ) -> Result<Arc<PendingRecovery>, CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
             let code = RecoveryCode::parse(&Zeroizing::new(recovery_code))?;
             let ticket = begin_recovery(&inner.remote().api, &email, &code).await?;
             inner.store().check_can_adopt(ticket.account_id)?;
-            Ok(inner.track(Arc::new(PendingRecovery {
-                email,
-                state: Mutex::new(Some(RecoveryState {
-                    ticket,
-                    prepared: None,
-                })),
-            })))
+            inner.track(
+                Arc::new(PendingRecovery {
+                    email,
+                    state: Mutex::new(Some(RecoveryState {
+                        ticket,
+                        prepared: None,
+                    })),
+                }),
+                generation,
+            )
         })
         .await
     }
@@ -1185,6 +1259,7 @@ impl NetKittyCore {
         recovery: Arc<PendingRecovery>,
     ) -> Result<CredentialsCommitted, CoreError> {
         let inner = self.inner.clone();
+        let generation = inner.lock_generation();
         on_runtime(async move {
             let RecoveryState { ticket, prepared } = {
                 let mut state = locked(&recovery.state);
@@ -1201,10 +1276,13 @@ impl NetKittyCore {
             };
             let mut prepared = prepared.ok_or_else(used_already)?;
             if let Err(error) = inner.expect_kdf(prepared.kdf()) {
-                *locked(&recovery.state) = Some(RecoveryState {
-                    ticket,
-                    prepared: Some(prepared),
-                });
+                let mut slot = locked(&recovery.state);
+                if !inner.locked_since(generation) {
+                    *slot = Some(RecoveryState {
+                        ticket,
+                        prepared: Some(prepared),
+                    });
+                }
                 return Err(error);
             }
             let remote = inner.remote();
@@ -1213,8 +1291,12 @@ impl NetKittyCore {
             let outcome = match committed {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    let mut slot = locked(&recovery.state);
+                    if inner.locked_since(generation) {
+                        return Err(error.without_retry().into());
+                    }
                     if prepared.retryable() {
-                        *locked(&recovery.state) = Some(RecoveryState {
+                        *slot = Some(RecoveryState {
                             ticket,
                             prepared: Some(prepared),
                         });
@@ -1224,7 +1306,7 @@ impl NetKittyCore {
             };
             // The server has it now and the user holds the credentials, so whatever fails
             // from here on is fixed by signing in.
-            let adopted = inner.adopt_committed(&recovery.email, &outcome);
+            let adopted = inner.adopt_committed(&recovery.email, &outcome, generation);
             let account_key_failure = adopted.map_err(|_| {
                 remote.api.clear_session();
                 CoreError::CredentialChangeUnknown { may_retry: false }

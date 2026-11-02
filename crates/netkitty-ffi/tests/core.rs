@@ -1125,6 +1125,198 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+type Hook = Box<dyn Fn() + Send + Sync>;
+
+/// Runs a hook the moment the answer to one request is back, while the flow that sent it
+/// still waits for it. `lost` drops that answer as well.
+struct LockOnReply {
+    inner: FakeServer,
+    path: &'static str,
+    armed: AtomicBool,
+    lost: bool,
+    hook: Mutex<Option<Hook>>,
+}
+
+#[async_trait]
+impl netkitty_sync::HttpTransport for LockOnReply {
+    async fn send(
+        &self,
+        request: netkitty_sync::HttpRequest,
+    ) -> Result<netkitty_sync::HttpResponse, netkitty_sync::TransportError> {
+        let hit = request.url.ends_with(self.path);
+        let reply = netkitty_sync::HttpTransport::send(&self.inner, request).await;
+        if !hit || !self.armed.swap(false, Ordering::SeqCst) {
+            return reply;
+        }
+        if let Some(hook) = &*self.hook.lock().unwrap() {
+            hook();
+        }
+        if self.lost {
+            return Err(netkitty_sync::TransportError("connection lost".to_owned()));
+        }
+        reply
+    }
+}
+
+fn lock_during(fake: &FakeServer, path: &'static str, lost: bool) -> App {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let live = fake.live();
+    let tap = Arc::new(LockOnReply {
+        inner: fake.clone(),
+        path,
+        armed: AtomicBool::new(true),
+        lost,
+        hook: Mutex::new(None),
+    });
+    let core = NetKittyCore::for_testing(
+        dir.path().join("vault.db").to_str().unwrap(),
+        secrets.clone(),
+        tap.clone(),
+        Arc::new(live.clone()),
+        URL,
+    )
+    .unwrap();
+    let locking = core.clone();
+    *tap.hook.lock().unwrap() = Some(Box::new(move || locking.lock()));
+    App {
+        core,
+        secrets,
+        live,
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn a_lock_during_recovery_stays_locked() {
+    let fake = FakeServer::new();
+    let (first, address, issued) = registered(&fake, AccountSecurity::Password).await;
+    first
+        .core
+        .save_host(new_host("web", "web.test", 22))
+        .unwrap();
+    first.core.sync_now().await.unwrap();
+
+    let device = lock_during(&fake, RECOVER_COMPLETE, false);
+    let recovery = device
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+    device
+        .core
+        .prepare_recovery(
+            recovery.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+
+    let error = device.core.complete_recovery(recovery).await.err().unwrap();
+    assert!(matches!(
+        error,
+        CoreError::CredentialChangeUnknown { may_retry: false }
+    ));
+    let status = device.core.status().unwrap();
+    assert!(!status.unlocked && !status.signed_in);
+    assert!(matches!(
+        device.core.sync_now().await,
+        Err(CoreError::Locked)
+    ));
+    assert!(device.core.list_hosts().is_err());
+
+    login(&device, &address, NEW_PASSWORD).await.unwrap();
+    device.core.sync_now().await.unwrap();
+    let hosts = device.core.list_hosts().unwrap();
+    assert!(hosts.iter().any(|host| host.label == "web"));
+}
+
+#[tokio::test]
+async fn a_lock_during_a_failed_commit_keeps_nothing() {
+    let fake = FakeServer::new();
+    let device = lock_during(&fake, CHANGE_PASSWORD, true);
+    let address = email();
+    register(
+        &device.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
+    let change = device
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+        )
+        .await
+        .unwrap();
+    let error = device
+        .core
+        .complete_password_change(change.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error,
+        CoreError::CredentialChangeUnknown { may_retry: false }
+    ));
+    assert!(change.new_secret_key().is_none(), "the lock took it");
+    assert!(!device.core.status().unwrap().unlocked);
+}
+
+#[tokio::test]
+async fn a_lock_during_a_first_registration_leaves_sign_in_to_settle_it() {
+    let fake = FakeServer::new();
+    let device = lock_during(&fake, "/v1/auth/register", false);
+    let address = email();
+    let pending = device
+        .core
+        .prepare_registration(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    let error = device
+        .core
+        .complete_registration(pending)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error,
+        CoreError::CredentialChangeUnknown { may_retry: false }
+    ));
+    let status = device.core.status().unwrap();
+    assert!(!status.has_vault && !status.unlocked && !status.signed_in);
+    assert_eq!(status.account_id, None);
+
+    login(&device, &address, PASSWORD).await.unwrap();
+    device.core.sync_now().await.unwrap();
+    let status = device.core.status().unwrap();
+    assert!(status.has_vault && status.unlocked && status.signed_in);
+}
+
+#[tokio::test]
+async fn a_lock_during_sign_in_stays_locked() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let _ = first.core.logout().await;
+    let device = lock_during(&fake, "/v1/auth/login", false);
+    let error = login(&device, &address, PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::Locked), "{error}");
+    let status = device.core.status().unwrap();
+    assert!(!status.unlocked && !status.signed_in);
+    login(&device, &address, PASSWORD).await.unwrap();
+}
+
 /// A secret key account leaving that mode, where the answer got lost. Rule 5 of Issuing
 /// credentials says that signing in settles it, so it has to work either way.
 #[tokio::test]

@@ -1196,6 +1196,128 @@ async fn a_write_blocks_lock_until_it_is_exported_or_pushed() {
     assert!(!web.is_unlocked());
 }
 
+/// Locks the moment the answer to one request is back, while the flow that sent it still
+/// waits for it, as a tab going idle would.
+struct LockOnReply {
+    inner: FakeServer,
+    path: &'static str,
+    client: RefCell<Option<Rc<NetKittyClient>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl netkitty_sync::HttpTransport for LockOnReply {
+    async fn send(
+        &self,
+        request: netkitty_sync::HttpRequest,
+    ) -> Result<netkitty_sync::HttpResponse, netkitty_sync::TransportError> {
+        let hit = request.url.ends_with(self.path);
+        let reply = netkitty_sync::HttpTransport::send(&self.inner, request).await;
+        if hit && let Some(client) = self.client.borrow_mut().take() {
+            client.lock(Some(true)).unwrap();
+        }
+        reply
+    }
+}
+
+fn locking_client(fake: &FakeServer, path: &'static str) -> Rc<NetKittyClient> {
+    let tap = Arc::new(LockOnReply {
+        inner: fake.clone(),
+        path,
+        client: RefCell::new(None),
+    });
+    let web = Rc::new(NetKittyClient::with_transports(
+        ServerUrl::parse("https://fake.test").unwrap(),
+        tap.clone(),
+        Arc::new(fake.live()),
+        "locking".to_owned(),
+    ));
+    *tap.client.borrow_mut() = Some(web.clone());
+    web
+}
+
+#[wasm_bindgen_test]
+async fn a_lock_during_sign_in_stays_locked() {
+    let fake = FakeServer::new();
+    let first = client(&fake, "first");
+    first
+        .prepare_registration(
+            "lock-login@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+        .unwrap();
+    first.complete_registration().await.unwrap();
+
+    let web = locking_client(&fake, "/v1/auth/login");
+    let error = web
+        .login(
+            "lock-login@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(code_of(&error), "locked");
+    assert!(!web.is_unlocked());
+}
+
+#[wasm_bindgen_test]
+async fn a_lock_during_a_first_registration_stays_locked() {
+    let fake = FakeServer::new();
+    let web = locking_client(&fake, "/v1/auth/register");
+    web.prepare_registration(
+        "lock-register@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    let error = web.complete_registration().await.err().unwrap();
+    assert_eq!(code_of(&error), "credential_change_unknown");
+    assert!(!may_retry(&error));
+    assert!(!web.is_unlocked());
+    web.login(
+        "lock-register@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn a_lock_during_recovery_stays_locked() {
+    let fake = FakeServer::new();
+    let first = client(&fake, "first");
+    let shown = first
+        .prepare_registration(
+            "lock-recover@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            "password".to_owned(),
+            None,
+        )
+        .unwrap();
+    first.complete_registration().await.unwrap();
+    let code = json_of(&shown)["recoveryCode"].as_str().unwrap().to_owned();
+
+    let web = locking_client(&fake, "/v1/auth/recover/complete");
+    web.begin_recovery("lock-recover@example.com".to_owned(), code)
+        .await
+        .unwrap();
+    web.prepare_recovery(NEW_PASSPHRASE.to_owned(), "password".to_owned())
+        .unwrap();
+    let error = web.complete_recovery().await.err().unwrap();
+    assert_eq!(code_of(&error), "credential_change_unknown");
+    assert!(!may_retry(&error));
+    assert!(!web.is_unlocked());
+}
+
 /// Stands in for a server that takes a request and never answers.
 fn silent_fetch() -> JsValue {
     let global = js_sys::global();
