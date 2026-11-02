@@ -91,6 +91,7 @@ pub fn generate_recovery_code() -> Result<String, JsValue> {
 #[wasm_bindgen(js_name = deriveAuthKey)]
 pub fn derive_auth_key(
     password: &str,
+    email: &str,
     kdf: JsValue,
     secret_key: Option<String>,
 ) -> Result<String, JsValue> {
@@ -99,7 +100,7 @@ pub fn derive_auth_key(
         .map(|text| SecretKey::parse(&text))
         .transpose()
         .map_err(from_crypto)?;
-    let master = derive_login_keys(password, &kdf, held.as_ref()).map_err(from_crypto)?;
+    let master = derive_login_keys(password, email, &kdf, held.as_ref()).map_err(from_crypto)?;
     let auth = master.auth_key().map_err(from_crypto)?;
     Ok(auth.to_b64().to_string())
 }

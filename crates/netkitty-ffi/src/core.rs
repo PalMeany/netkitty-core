@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use futures::channel::oneshot;
-use netkitty_crypto::{AccountKey, RecoveryCode, SecretKey, check_password_strength};
+use netkitty_crypto::{
+    AccountKey, KdfParams, KdfPin, RecoveryCode, SecretKey, check_password_strength,
+};
 use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
 use netkitty_ssh::{
     CancelToken, ConnectOptions, Credentials, KeyCredential, KnownHosts, PresentedKey, connect,
@@ -12,10 +14,10 @@ use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
 use netkitty_sync::{
     ApiClient, DEFAULT_SERVER_URL, DeviceInfo, HttpTransport, IssuedSecrets, LiveSync,
-    LiveTransport, NewAccount, PasswordChange, Platform, PreparedPasswordChange, PreparedRecovery,
-    PreparedRegistration, RecoveryTicket, SecurityMode, ServerUrl, SyncEngine, Tokens,
-    begin_recovery, commit_password_change, commit_recovery, commit_registration, delete_account,
-    login, prepare_password_change, prepare_recovery, prepare_registration,
+    LiveTransport, LoginOutcome, NewAccount, PasswordChange, Platform, PreparedPasswordChange,
+    PreparedRecovery, PreparedRegistration, RecoveryTicket, SecurityMode, ServerUrl, SyncEngine,
+    Tokens, begin_recovery, commit_password_change, commit_recovery, commit_registration,
+    delete_account, login, prepare_password_change, prepare_recovery, prepare_registration,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -195,6 +197,17 @@ impl Inner {
         }
     }
 
+    /// Adds parameters this device is about to put in force, before they are sent. If the
+    /// answer gets lost and they turn out to be live, this device must not refuse them.
+    fn expect_kdf(&self, kdf: &KdfParams) -> Result<(), CoreError> {
+        let mut store = self.store();
+        if let Some(mut pin) = store.kdf_pin()? {
+            pin.expect(kdf.clone());
+            store.set_kdf_pin(&pin)?;
+        }
+        Ok(())
+    }
+
     fn account_email(&self) -> Result<String, CoreError> {
         self.store().email()?.ok_or(CoreError::NotSignedIn)
     }
@@ -219,12 +232,17 @@ impl Inner {
     fn adopt_committed(
         &self,
         email: &str,
-        account_id: Uuid,
-        account_key: &AccountKey,
+        outcome: &LoginOutcome,
     ) -> Result<Option<String>, CoreError> {
+        let LoginOutcome {
+            account_id,
+            account_key,
+            kdf,
+        } = outcome;
         let mut store = self.store();
-        store.adopt_account(account_id, account_key)?;
+        store.adopt_account(*account_id, account_key)?;
         store.mark_registered(self.remote().api.server().as_str(), email)?;
+        store.set_kdf_pin(&KdfPin::new(email, kdf.clone()))?;
         Ok(soft(self.secrets.set(
             KEY_ACCOUNT.to_owned(),
             account_key.expose_secret().to_vec(),
@@ -242,17 +260,15 @@ impl Inner {
         Ok(())
     }
 
-    fn adopt(
-        &self,
-        email: &str,
-        account_id: Uuid,
-        account_key: &AccountKey,
-    ) -> Result<(), CoreError> {
+    fn adopt(&self, email: &str, outcome: &LoginOutcome) -> Result<(), CoreError> {
         let mut store = self.store();
-        store.adopt_account(account_id, account_key)?;
-        self.secrets
-            .set(KEY_ACCOUNT.to_owned(), account_key.expose_secret().to_vec())?;
+        store.adopt_account(outcome.account_id, &outcome.account_key)?;
+        self.secrets.set(
+            KEY_ACCOUNT.to_owned(),
+            outcome.account_key.expose_secret().to_vec(),
+        )?;
         store.mark_registered(self.remote().api.server().as_str(), email)?;
+        store.set_kdf_pin(&KdfPin::new(email, outcome.kdf.clone()))?;
         Ok(())
     }
 
@@ -791,9 +807,14 @@ impl NetKittyCore {
             };
             // The server has it now and the user holds the credentials, so whatever fails
             // from here on is fixed by signing in.
-            let marked = inner
-                .store()
-                .mark_registered(remote.api.server().as_str(), &pending.email);
+            let marked = {
+                let mut store = inner.store();
+                store
+                    .mark_registered(remote.api.server().as_str(), &pending.email)
+                    .and_then(|()| {
+                        store.set_kdf_pin(&KdfPin::new(&pending.email, prepared.kdf().clone()))
+                    })
+            };
             if marked.is_err() {
                 remote.api.clear_session();
                 return Err(CoreError::CredentialChangeUnknown { may_retry: false });
@@ -833,9 +854,17 @@ impl NetKittyCore {
                 None => inner.held_secret_key(&email)?,
             };
             let remote = inner.remote();
-            let outcome =
-                login(&remote.api, &email, &password, held.as_ref(), &inner.device).await?;
-            if let Err(error) = inner.adopt(&email, outcome.account_id, &outcome.account_key) {
+            let pin = inner.store().kdf_pin()?;
+            let outcome = login(
+                &remote.api,
+                &email,
+                &password,
+                held.as_ref(),
+                pin.as_ref(),
+                &inner.device,
+            )
+            .await?;
+            if let Err(error) = inner.adopt(&email, &outcome) {
                 remote.api.clear_session();
                 return Err(error);
             }
@@ -845,6 +874,14 @@ impl NetKittyCore {
             Ok(())
         })
         .await
+    }
+
+    /// Forgets what this device knows about the account's key derivation settings, so that
+    /// the next sign-in takes what the server offers. Only for the user's explicit answer to
+    /// [`CoreError::KdfChanged`], saying that they changed their password or recovered the
+    /// account on another device. Bounds are still checked.
+    pub fn accept_kdf_change(&self) -> Result<(), CoreError> {
+        Ok(self.inner.store().clear_kdf_pin()?)
     }
 
     /// Ends this device's session. The local vault stays usable offline.
@@ -874,10 +911,10 @@ impl NetKittyCore {
             let new_password = Zeroizing::new(new_password);
             let email = inner.account_email()?;
             let held = inner.held_secret_key(&email)?;
-            let (account_id, account_key) = {
+            let (account_id, account_key, pin) = {
                 let store = inner.store();
                 let id = store.account_id()?.ok_or(CoreError::NotInitialized)?;
-                (id, store.account_key()?)
+                (id, store.account_key()?, store.kdf_pin()?)
             };
             let prepared = prepare_password_change(
                 &inner.remote().api,
@@ -885,6 +922,7 @@ impl NetKittyCore {
                     email: &email,
                     current_password: &current_password,
                     held_secret_key: held.as_ref(),
+                    kdf_pin: pin.as_ref(),
                     account_id: &account_id,
                     account_key: &account_key,
                     new_password: &new_password,
@@ -911,6 +949,10 @@ impl NetKittyCore {
         let inner = self.inner.clone();
         on_runtime(async move {
             let mut prepared = locked(&pending.prepared).take().ok_or_else(used_already)?;
+            if let Err(error) = inner.expect_kdf(prepared.kdf()) {
+                *locked(&pending.prepared) = Some(prepared);
+                return Err(error);
+            }
             let api = inner.remote().api.clone();
             if let Err(error) = commit_password_change(&api, &mut prepared).await {
                 if prepared.retryable() {
@@ -918,6 +960,10 @@ impl NetKittyCore {
                 }
                 return Err(error.into());
             }
+            // The new parameters are allowed already, so failing here only leaves the old
+            // ones allowed as well.
+            let pin = KdfPin::new(&pending.email, prepared.kdf().clone());
+            let _ = inner.store().set_kdf_pin(&pin);
             Ok(CredentialsCommitted {
                 verification_pending: false,
                 secret_store_failure: soft(
@@ -1011,6 +1057,13 @@ impl NetKittyCore {
                 state.take().ok_or_else(used_already)?
             };
             let mut prepared = prepared.ok_or_else(used_already)?;
+            if let Err(error) = inner.expect_kdf(prepared.kdf()) {
+                *locked(&recovery.state) = Some(RecoveryState {
+                    ticket,
+                    prepared: Some(prepared),
+                });
+                return Err(error);
+            }
             let remote = inner.remote();
             let committed =
                 commit_recovery(&remote.api, &ticket, &mut prepared, &inner.device).await;
@@ -1028,8 +1081,7 @@ impl NetKittyCore {
             };
             // The server has it now and the user holds the credentials, so whatever fails
             // from here on is fixed by signing in.
-            let adopted =
-                inner.adopt_committed(&recovery.email, outcome.account_id, &outcome.account_key);
+            let adopted = inner.adopt_committed(&recovery.email, &outcome);
             let account_key_failure = adopted.map_err(|_| {
                 remote.api.clear_session();
                 CoreError::CredentialChangeUnknown { may_retry: false }
@@ -1074,8 +1126,16 @@ impl NetKittyCore {
             let password = Zeroizing::new(password);
             let email = inner.account_email()?;
             let held = inner.held_secret_key(&email)?;
+            let pin = inner.store().kdf_pin()?;
             inner.stop_live();
-            delete_account(&inner.remote().api, &email, &password, held.as_ref()).await?;
+            delete_account(
+                &inner.remote().api,
+                &email,
+                &password,
+                held.as_ref(),
+                pin.as_ref(),
+            )
+            .await?;
             inner.store().detach_from_server()?;
             inner.secrets.delete(secret_key_name(&email))
         })

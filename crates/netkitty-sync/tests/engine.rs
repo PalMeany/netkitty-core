@@ -1163,7 +1163,7 @@ async fn account_and_device_endpoints() {
     first.api.healthz().await.unwrap();
 
     let email = first.store().email().unwrap().unwrap();
-    netkitty_sync::delete_account(&first.api, &email, PASSWORD, None)
+    netkitty_sync::delete_account(&first.api, &email, PASSWORD, None, None)
         .await
         .unwrap();
     assert!(!first.api.has_session());
@@ -1649,7 +1649,7 @@ async fn memory_device(
         name: "browser".to_owned(),
         platform: netkitty_sync::Platform::Web,
     };
-    let outcome = netkitty_sync::login(&api, email, PASSWORD, None, &device)
+    let outcome = netkitty_sync::login(&api, email, PASSWORD, None, None, &device)
         .await
         .unwrap();
     let store = Arc::new(Mutex::new(MemoryStore::new(
@@ -1723,7 +1723,7 @@ async fn memory_store_snapshot_keeps_replay_protection_across_sessions() {
         name: "browser".to_owned(),
         platform: netkitty_sync::Platform::Web,
     };
-    netkitty_sync::login(&api, &email, PASSWORD, None, &device)
+    netkitty_sync::login(&api, &email, PASSWORD, None, None, &device)
         .await
         .unwrap();
     let store = Arc::new(Mutex::new(restored));
@@ -2252,4 +2252,34 @@ async fn registering_a_taken_address_is_a_plain_failure() {
         "{error}"
     );
     assert!(!prepared.retryable());
+}
+
+/// The audit's case: parameters a server could pick to make `auth_key` cheap.
+#[tokio::test]
+async fn the_old_floor_for_kdf_parameters_is_refused() {
+    let (fake, url) = server();
+    let email = unique_email();
+    device("first", &fake, &url)
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    fake.override_prelogin(Some(json!({
+        "alg": "argon2id", "m_kib": 32768, "t": 2, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
+    })));
+    fake.clear_requests();
+
+    let error = device("second", &fake, &url)
+        .login(&email, PASSWORD, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, SyncError::Crypto(CryptoError::KdfOutOfBounds { .. })),
+        "{error}"
+    );
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/v1/auth/login"))
+    );
 }

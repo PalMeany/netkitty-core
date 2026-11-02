@@ -1,7 +1,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, HashMap};
 
-use netkitty_crypto::{AccountKey, VaultKey, b64, random_uuid};
+use netkitty_crypto::{AccountKey, KdfParams, KdfPin, VaultKey, b64, random_uuid};
 use netkitty_model::{
     ConflictRecord, Hlc, HlcClock, Item, ItemData, ItemRecord, VaultMeta, VaultSession, open_item,
 };
@@ -54,12 +54,19 @@ pub struct MemoryStoreState {
     account_id: Uuid,
     device_id: Uuid,
     vaults: Vec<SavedVault>,
+    #[serde(default)]
+    kdf_pin: Option<KdfPin>,
 }
 
 impl MemoryStoreState {
     /// The device this state belongs to, reused when a session resumes from it.
     pub fn device_id(&self) -> Uuid {
         self.device_id
+    }
+
+    /// What this device remembers of the account's KDF, to check at the next sign-in.
+    pub fn kdf_pin(&self) -> Option<&KdfPin> {
+        self.kdf_pin.as_ref()
     }
 }
 
@@ -93,6 +100,7 @@ pub struct MemoryStore {
     vaults: HashMap<Uuid, Vault>,
     next_conflict: i64,
     now_ms: fn() -> u64,
+    kdf_pin: Option<KdfPin>,
 }
 
 impl fmt::Debug for MemoryStore {
@@ -123,6 +131,7 @@ impl MemoryStore {
             vaults: HashMap::new(),
             next_conflict: 1,
             now_ms,
+            kdf_pin: None,
         }
     }
 
@@ -134,6 +143,7 @@ impl MemoryStore {
         now_ms: fn() -> u64,
     ) -> StoreResult<Self> {
         let mut store = Self::new(state.account_id, state.device_id, account_key, now_ms);
+        store.kdf_pin = state.kdf_pin;
         for saved in state.vaults {
             let key = store
                 .account_key
@@ -228,6 +238,22 @@ impl MemoryStore {
             account_id: self.account_id,
             device_id: self.device_id,
             vaults,
+            kdf_pin: self.kdf_pin.clone(),
+        }
+    }
+
+    pub fn kdf_pin(&self) -> Option<&KdfPin> {
+        self.kdf_pin.as_ref()
+    }
+
+    pub fn set_kdf_pin(&mut self, pin: KdfPin) {
+        self.kdf_pin = Some(pin);
+    }
+
+    /// Adds parameters this device is about to put in force.
+    pub fn expect_kdf(&mut self, kdf: KdfParams) {
+        if let Some(pin) = &mut self.kdf_pin {
+            pin.expect(kdf);
         }
     }
 

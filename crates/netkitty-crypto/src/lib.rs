@@ -23,8 +23,8 @@ pub use aad::{
 pub use envelope::{ENVELOPE_VERSION, MIN_ENVELOPE_LEN, NONCE_LEN, TAG_LEN, open, seal};
 pub use error::{CryptoError, Result};
 pub use kdf::{
-    DEFAULT_M_KIB, DEFAULT_P, DEFAULT_T, KDF_ALG, KdfParams, MAX_M_KIB, MAX_P, MAX_SALT_LEN, MAX_T,
-    MIN_M_KIB, MIN_P, MIN_SALT_LEN, MIN_T,
+    DEFAULT_M_KIB, DEFAULT_P, DEFAULT_T, KDF_ALG, KdfParams, KdfPin, MAX_M_KIB, MAX_P,
+    MAX_SALT_LEN, MAX_T, MIN_M_KIB, MIN_P, MIN_SALT_LEN, MIN_T, normalize_email,
 };
 pub use keys::{
     AccountKey, AuthKey, MasterKey, SecretKey, StretchedKey, VaultKey, WrapKey, derive_login_keys,

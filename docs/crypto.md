@@ -20,7 +20,7 @@ Use the RustCrypto implementations. Do not write primitives by hand.
 ## Key hierarchy
 
 ```
-password ─Argon2id(salt, params)─▶ stretched_key ─┐
+password ─Argon2id(argon2_salt, params)─▶ stretched_key ─┐
                       secret_key (optional mode) ─┴─▶ master_key
                                       ├─HKDF "netkitty/v1/auth"─▶ auth_key ──▶ sent to server
                                       └─HKDF "netkitty/v1/wrap"─▶ wrap_key
@@ -40,11 +40,20 @@ recovery_code ─HKDF "netkitty/v1/recovery"─▶ recovery_key ─wraps─▶ a
 ### Password handling
 
 1. Normalize the password with Unicode NFKC, then encode as UTF-8.
-2. Derive `stretched_key` with Argon2id using the account's `kdf` object.
-3. Derive `master_key` according to the account's security mode (below).
+2. Derive `argon2_salt`, the first 16 bytes of
+   `SHA-256("netkitty/v1/salt" || normalized_email || kdf.salt)`. `normalized_email` is the
+   email trimmed and lowercased, as the server stores it.
+3. Derive `stretched_key` with Argon2id using `argon2_salt` and the parameters of the
+   account's `kdf` object.
+4. Derive `master_key` according to the account's security mode (below).
 
-The email is not an input, so users can change it without re-wrapping anything. The
-salt is 16 random bytes, generated at registration.
+`kdf.salt` is 16 random bytes, generated at registration. It comes from the server at
+sign-in, so the email is mixed in: a server that hands every account the same salt still
+cannot precompute one table that covers all of them. The server's identity is deliberately
+not mixed in, because that would break moving an account to another server.
+
+The email is therefore an input. Changing it would mean a password change under the new
+address, and no flow does that today.
 
 ### Security modes
 
@@ -88,10 +97,32 @@ these bounds before deriving anything, and show an error rather than falling bac
 
 | Parameter | Minimum | Maximum |
 | --- | --- | --- |
-| `m_kib` | 32768 | 1048576 |
-| `t` | 2 | 10 |
-| `p` | 1 | 8 |
+| `m_kib` | 65536 | 262144 |
+| `t` | 3 | 6 |
+| `p` | 1 | 4 |
 | salt length | 16 bytes | 32 bytes |
+
+The minimum is the default, since no honest account uses less. The maximum protects clients,
+because a server could otherwise make a phone or browser tab run out of memory.
+
+### KDF pinning
+
+Bounds leave a server free to change the salt, or to raise and lower parameters inside them,
+so a device remembers the `kdf` object per account. The pin is not secret, and it stays
+through a sign-out. A client compares the whole object after `prelogin`, including
+`secret_key`, before it derives anything. On a mismatch it stops, and nothing is sent.
+
+A difference is legitimate after a password change or recovery on another device, and a
+device cannot tell that from an attack, so the only way past it is the user saying they did
+that. This applies to every flow that sends `auth_key`: sign-in, password change and account
+deletion.
+
+A device's own password change or recovery adds the new `kdf` to the pin before it is sent.
+If the answer gets lost and the change turns out to be live, the device allows it. A
+successful sign-in or commit reduces the pin to the parameters in force.
+
+The pin protects devices that have signed in before. A new device has nothing to compare
+with, and the web client only has one if it is given its saved state.
 
 ### Server-side verifier
 

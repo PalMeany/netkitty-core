@@ -2,7 +2,7 @@
 //! and sends only what `crypto.md` allows to leave the device.
 
 use netkitty_crypto::{
-    AccountKey, CryptoError, KdfParams, RecoveryCode, SecretKey, X25519Keypair,
+    AccountKey, CryptoError, KdfParams, KdfPin, RecoveryCode, SecretKey, X25519Keypair,
     check_password_strength, derive_login_keys, derive_master_key, stretch_password,
 };
 use uuid::Uuid;
@@ -42,6 +42,8 @@ pub struct IssuedSecrets {
 pub struct LoginOutcome {
     pub account_id: Uuid,
     pub account_key: AccountKey,
+    /// The parameters that opened the account, for the device to pin.
+    pub kdf: KdfParams,
 }
 
 /// Kept between the two recovery steps. Dropping it abandons the recovery.
@@ -49,6 +51,7 @@ pub struct LoginOutcome {
 pub struct RecoveryTicket {
     pub account_id: Uuid,
     pub account_key: AccountKey,
+    email: String,
     recovery_token: Zeroizing<String>,
 }
 
@@ -83,6 +86,11 @@ impl PreparedRegistration {
         self.request.account_id
     }
 
+    /// The parameters the account will have.
+    pub fn kdf(&self) -> &KdfParams {
+        &self.request.kdf
+    }
+
     /// After a failed commit, whether committing again makes sense.
     pub fn retryable(&self) -> bool {
         self.commit.retryable
@@ -109,7 +117,7 @@ pub fn prepare_registration(
         SecurityMode::PasswordAndSecretKey => Some(SecretKey::generate()?),
     };
     let kdf = KdfParams::generate(secret_key.is_some())?;
-    let stretched = stretch_password(account.password, &kdf)?;
+    let stretched = stretch_password(account.password, account.email, &kdf)?;
     let master = derive_master_key(&stretched, secret_key.as_ref())?;
     let keypair = X25519Keypair::generate()?;
     let recovery_code = RecoveryCode::generate()?;
@@ -175,22 +183,37 @@ fn recovery_blob(
     })
 }
 
+/// The account's KDF parameters, unless they differ from what this device has pinned. This
+/// runs before anything is derived: `auth_key` is what a server would be changing them for.
+async fn pinned_kdf(api: &ApiClient, email: &str, pin: Option<&KdfPin>) -> Result<KdfParams> {
+    let kdf = api.prelogin(email).await?;
+    match pin {
+        Some(pin) if !pin.allows(email, &kdf) => Err(SyncError::KdfChanged),
+        _ => Ok(kdf),
+    }
+}
+
 /// Signs in and unwraps the account key.
 ///
 /// `held_secret_key` is the key this device holds for the account, if any, and it is used
 /// whatever the server's flag says. With no key held and the flag set, this returns
 /// [`CryptoError::SecretKeyRequired`] so that the UI can ask for it. KDF parameters are
 /// bounds-checked before anything is derived.
+///
+/// `pin` is what this device remembers of the account's KDF. Parameters it does not allow
+/// fail with [`SyncError::KdfChanged`], and nothing is sent. The way past that is the user
+/// saying they changed their password elsewhere, and calling this without the pin.
 pub async fn login(
     api: &ApiClient,
     email: &str,
     password: &str,
     held_secret_key: Option<&SecretKey>,
+    pin: Option<&KdfPin>,
     device: &DeviceInfo,
 ) -> Result<LoginOutcome> {
     let email = email.trim();
-    let kdf = api.prelogin(email).await?;
-    let master = derive_login_keys(password, &kdf, held_secret_key)?;
+    let kdf = pinned_kdf(api, email, pin).await?;
+    let master = derive_login_keys(password, email, &kdf, held_secret_key)?;
     let response = api
         .login(email, master.auth_key()?.to_b64(), device)
         .await?;
@@ -201,6 +224,7 @@ pub async fn login(
         Ok(account_key) => Ok(LoginOutcome {
             account_id: response.account_id,
             account_key,
+            kdf,
         }),
         Err(_) => {
             // Without the account key this session is useless, so do not keep it.
@@ -248,6 +272,8 @@ pub struct PasswordChange<'a> {
     pub current_password: &'a str,
     /// The key this device holds, if the account is in secret key mode.
     pub held_secret_key: Option<&'a SecretKey>,
+    /// What this device remembers of the account's KDF, as for [`login`].
+    pub kdf_pin: Option<&'a KdfPin>,
     pub account_id: &'a Uuid,
     pub account_key: &'a AccountKey,
     pub new_password: &'a str,
@@ -266,6 +292,11 @@ pub struct PreparedPasswordChange {
 }
 
 impl PreparedPasswordChange {
+    /// The parameters the account will have.
+    pub fn kdf(&self) -> &KdfParams {
+        &self.request.kdf
+    }
+
     /// A key made for this change. The user must have it before the commit.
     pub fn generated_secret_key(&self) -> Option<&SecretKey> {
         self.secret_key.as_ref().filter(|_| self.generated)
@@ -301,14 +332,16 @@ pub async fn prepare_password_change(
         email,
         current_password,
         held_secret_key,
+        kdf_pin,
         account_id,
         account_key,
         new_password,
         new_mode,
     } = change;
     check_strength(new_password, new_mode)?;
-    let current_kdf = api.prelogin(email.trim()).await?;
-    let current = derive_login_keys(current_password, &current_kdf, held_secret_key)?;
+    let email = email.trim();
+    let current_kdf = pinned_kdf(api, email, kdf_pin).await?;
+    let current = derive_login_keys(current_password, email, &current_kdf, held_secret_key)?;
 
     let (secret_key, generated) = match (new_mode, held_secret_key) {
         (SecurityMode::Password, _) => (None, false),
@@ -316,7 +349,7 @@ pub async fn prepare_password_change(
         (SecurityMode::PasswordAndSecretKey, None) => (Some(SecretKey::generate()?), true),
     };
     let kdf = KdfParams::generate(secret_key.is_some())?;
-    let stretched = stretch_password(new_password, &kdf)?;
+    let stretched = stretch_password(new_password, email, &kdf)?;
     let master = derive_master_key(&stretched, secret_key.as_ref())?;
     Ok(PreparedPasswordChange {
         request: ChangePasswordRequest {
@@ -351,9 +384,11 @@ pub async fn delete_account(
     email: &str,
     password: &str,
     held_secret_key: Option<&SecretKey>,
+    kdf_pin: Option<&KdfPin>,
 ) -> Result<()> {
-    let kdf = api.prelogin(email.trim()).await?;
-    let master = derive_login_keys(password, &kdf, held_secret_key)?;
+    let email = email.trim();
+    let kdf = pinned_kdf(api, email, kdf_pin).await?;
+    let master = derive_login_keys(password, email, &kdf, held_secret_key)?;
     api.delete_account(master.auth_key()?.to_b64()).await
 }
 
@@ -364,9 +399,10 @@ pub async fn begin_recovery(
     email: &str,
     code: &RecoveryCode,
 ) -> Result<RecoveryTicket> {
+    let email = email.trim();
     let response = api
         .recover(&RecoverRequest {
-            email: email.trim(),
+            email,
             recovery_auth: code.recovery_auth()?.to_b64(),
         })
         .await?;
@@ -380,6 +416,7 @@ pub async fn begin_recovery(
     Ok(RecoveryTicket {
         account_id: response.account_id,
         account_key,
+        email: email.to_owned(),
         recovery_token: Zeroizing::new(response.recovery_token),
     })
 }
@@ -397,6 +434,11 @@ pub struct PreparedRecovery {
 }
 
 impl PreparedRecovery {
+    /// The parameters the account will have.
+    pub fn kdf(&self) -> &KdfParams {
+        &self.kdf
+    }
+
     /// What to show the user, who must have saved it before the commit.
     pub fn issued(&self) -> &IssuedSecrets {
         &self.issued
@@ -432,7 +474,7 @@ pub fn prepare_recovery(
     };
     let recovery_code = RecoveryCode::generate()?;
     let kdf = KdfParams::generate(secret_key.is_some())?;
-    let stretched = stretch_password(new_password, &kdf)?;
+    let stretched = stretch_password(new_password, &ticket.email, &kdf)?;
     let master = derive_master_key(&stretched, secret_key.as_ref())?;
     Ok(PreparedRecovery {
         new_auth_key: master.auth_key()?.to_b64(),
@@ -478,5 +520,6 @@ pub async fn commit_recovery(
     Ok(LoginOutcome {
         account_id: ticket.account_id,
         account_key: ticket.account_key.duplicate(),
+        kdf: prepared.kdf.clone(),
     })
 }

@@ -81,6 +81,11 @@ pub enum SyncError {
     WrongCredentials,
     #[error("the recovery code is wrong")]
     WrongRecoveryCode,
+    /// The server offered key derivation settings this device does not know for the
+    /// account. A password change or recovery on another device does that, and so would a
+    /// server after a weaker `auth_key`, so only the user can say which it was.
+    #[error("the account's key derivation settings changed")]
+    KdfChanged,
     /// A registration, password change or recovery was sent and no clear answer came back,
     /// so the new credentials may or may not be in force. Only the user holds them by now. With
     /// `may_retry`, committing the same prepared credentials again settles it. Without

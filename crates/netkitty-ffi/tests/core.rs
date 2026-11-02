@@ -1002,6 +1002,134 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
     ));
 }
 
+async fn login(app: &App, email: &str, password: &str) -> Result<(), CoreError> {
+    app.core
+        .login(email.to_owned(), password.to_owned(), None)
+        .await
+}
+
+async fn change_password(app: &App, current: &str, new: &str) -> Result<(), CoreError> {
+    let pending = app
+        .core
+        .prepare_password_change(
+            current.to_owned(),
+            new.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await?;
+    app.core.complete_password_change(pending).await.map(|_| ())
+}
+
+/// The parameters are what a server would change to get a cheaper `auth_key`, so the check
+/// has to come before one is made, and signing out must not forget them.
+#[tokio::test]
+async fn a_changed_kdf_is_refused_before_any_auth_key_goes_out() {
+    let fake = FakeServer::new();
+    let (app, email, _) = registered(&fake, AccountSecurity::Password).await;
+    app.core.logout().await.unwrap();
+    fake.clear_requests();
+
+    fake.override_prelogin(Some(json!({
+        "alg": "argon2id", "m_kib": 65536, "t": 3, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
+    })));
+    let error = login(&app, &email, PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::KdfChanged), "{error}");
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/v1/auth/login"))
+    );
+
+    fake.override_prelogin(None);
+    login(&app, &email, PASSWORD).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_password_changed_elsewhere_takes_the_users_word() {
+    let fake = FakeServer::new();
+    let (first, email, _) = registered(&fake, AccountSecurity::Password).await;
+    first.core.logout().await.unwrap();
+
+    let second = app(&fake);
+    login(&second, &email, PASSWORD).await.unwrap();
+    change_password(&second, PASSWORD, NEW_PASSWORD)
+        .await
+        .unwrap();
+
+    let error = login(&first, &email, NEW_PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::KdfChanged), "{error}");
+    first.core.accept_kdf_change().unwrap();
+    login(&first, &email, NEW_PASSWORD).await.unwrap();
+
+    first.core.logout().await.unwrap();
+    login(&first, &email, NEW_PASSWORD).await.unwrap();
+}
+
+#[tokio::test]
+async fn accepting_a_kdf_change_does_not_lift_the_bounds() {
+    let fake = FakeServer::new();
+    let (app, email, _) = registered(&fake, AccountSecurity::Password).await;
+    app.core.logout().await.unwrap();
+    fake.override_prelogin(Some(json!({
+        "alg": "argon2id", "m_kib": 32768, "t": 2, "p": 1,
+        "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
+    })));
+    app.core.accept_kdf_change().unwrap();
+    let error = login(&app, &email, PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::KdfRejected { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn this_devices_own_password_change_needs_no_confirmation() {
+    let fake = FakeServer::new();
+    let (app, email, _) = registered(&fake, AccountSecurity::Password).await;
+    change_password(&app, PASSWORD, NEW_PASSWORD).await.unwrap();
+    let _ = app.core.logout().await;
+    login(&app, &email, NEW_PASSWORD).await.unwrap();
+}
+
+/// A lost answer leaves the device not knowing, so what it sent has to count already.
+#[tokio::test]
+async fn a_password_change_with_a_lost_answer_needs_no_confirmation() {
+    let fake = FakeServer::new();
+    let (app, email, _) = registered(&fake, AccountSecurity::Password).await;
+    fake.lose_response_to(CHANGE_PASSWORD);
+    let error = change_password(&app, PASSWORD, NEW_PASSWORD)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::CredentialChangeUnknown { .. }),
+        "{error}"
+    );
+    let _ = app.core.logout().await;
+    login(&app, &email, NEW_PASSWORD).await.unwrap();
+}
+
+#[tokio::test]
+async fn this_devices_own_recovery_needs_no_confirmation() {
+    let fake = FakeServer::new();
+    let (app, email, registered) = registered(&fake, AccountSecurity::Password).await;
+    let _ = app.core.logout().await;
+    let recovery = app
+        .core
+        .begin_recovery(email.clone(), registered.recovery_code.clone())
+        .await
+        .unwrap();
+    app.core
+        .prepare_recovery(
+            recovery.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    app.core.complete_recovery(recovery).await.unwrap();
+    let _ = app.core.logout().await;
+    login(&app, &email, NEW_PASSWORD).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_host_pinned_in_the_vault_stays_pinned_under_another_case() {
     let fake = FakeServer::new();
@@ -2077,6 +2205,7 @@ async fn preparing_a_password_change_changes_nothing_until_it_completes() {
     second.core.logout().await.unwrap();
 
     first.core.complete_password_change(pending).await.unwrap();
+    second.core.accept_kdf_change().unwrap();
     assert!(matches!(
         second.core.login(address, PASSWORD.to_owned(), None).await,
         Err(CoreError::WrongCredentials)

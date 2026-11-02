@@ -69,8 +69,10 @@
   },
   "kdf": [
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "0d1a3c6523c8f06e4e0af9c515aa5b5448cfebd6838f2d52c3d8b6ef8ddc3c2e"
+        "argon2_salt_hex": "0d17d0c629727a8d65cdc48bce2a58df",
+        "stretched_key_hex": "88880ee341d45dce839fe8024b84c3e44655b8f8aadae1813f6716465635de30"
       },
       "m_kib": 65536,
       "name": "defaults, ascii password",
@@ -80,70 +82,108 @@
       "t": 3
     },
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "a3eaeba89d069458afff8b7d965ea12de292418ded91b305cb494aa56d361b50"
+        "argon2_salt_hex": "0d17d0c629727a8d65cdc48bce2a58df",
+        "stretched_key_hex": "a0323274661ceec88d735b10ce6ee4ae9716c3ec662c0212d7f0e0911266be6d"
       },
-      "m_kib": 32768,
-      "name": "minimum bounds",
-      "p": 1,
+      "m_kib": 262144,
+      "name": "upper bounds",
+      "p": 4,
       "password": "correct horse battery staple",
       "salt_hex": "000102030405060708090a0b0c0d0e0f",
-      "t": 2
+      "t": 6
     },
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "e79aa0f1f52113b64d3a5c767fcb8612fbbfa8ba4c8ced81fff2545296be148b"
+        "argon2_salt_hex": "8ede5c5a5c21a15a6f001f3f4f4788bc",
+        "stretched_key_hex": "511aa17c91186e2a68755b0e1f8a5c6c6ce8443dc5e010f40b2644b875919b3d"
       },
-      "m_kib": 32768,
+      "m_kib": 65536,
       "name": "parallelism 2, 32-byte salt",
       "p": 2,
       "password": "correct horse battery staple",
       "salt_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-      "t": 2
+      "t": 3
     },
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "cac781484fb81afd56b2e4fba5cd12a902198db7ee4cdb65c90841fc21a11416"
+        "argon2_salt_hex": "0d17d0c629727a8d65cdc48bce2a58df",
+        "stretched_key_hex": "7d7861f1a76fdd918127d68d762a09ce92498e76fc91896fc905cd89ec3db432"
       },
-      "m_kib": 32768,
+      "m_kib": 65536,
       "name": "NFKC: ligature U+FB01 stretches like fi",
       "p": 1,
       "password": "ﬁsh and chips",
       "salt_hex": "000102030405060708090a0b0c0d0e0f",
-      "t": 2
+      "t": 3
     },
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "cac781484fb81afd56b2e4fba5cd12a902198db7ee4cdb65c90841fc21a11416"
+        "argon2_salt_hex": "0d17d0c629727a8d65cdc48bce2a58df",
+        "stretched_key_hex": "7d7861f1a76fdd918127d68d762a09ce92498e76fc91896fc905cd89ec3db432"
       },
-      "m_kib": 32768,
+      "m_kib": 65536,
       "name": "NFKC: plain fi, same result as the previous vector",
       "p": 1,
       "password": "fish and chips",
       "salt_hex": "000102030405060708090a0b0c0d0e0f",
-      "t": 2
+      "t": 3
     },
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "240e0e3de2e3287f19ab0fe75c981830f54bfe51939f429adcaaa6fe9b11557c"
+        "argon2_salt_hex": "8ed7b1c20140c07373436ae6b2e6487e",
+        "stretched_key_hex": "8bf206c83e3fe6235b1573d427f145fabdd7b96da83afada6683ca9b22123cf4"
       },
-      "m_kib": 32768,
+      "m_kib": 65536,
       "name": "NFKC: composed and decomposed e-acute agree",
       "p": 1,
       "password": "café au lait",
       "salt_hex": "ffeeddccbbaa99887766554433221100",
-      "t": 2
+      "t": 3
     },
     {
+      "email": "user@example.com",
       "expected": {
-        "stretched_key_hex": "62b8ee0c777173f36fe4bb1f0f6bac913ae2683449e9d8701f5c53fdff058baf"
+        "argon2_salt_hex": "8ed7b1c20140c07373436ae6b2e6487e",
+        "stretched_key_hex": "aa10780784a3f58c5be46889bd5cf2d673e8bfaca4cc592c67cf5366c361aa29"
       },
-      "m_kib": 32768,
+      "m_kib": 65536,
       "name": "non-ascii password",
       "p": 1,
       "password": "пароль-кошка-猫",
       "salt_hex": "ffeeddccbbaa99887766554433221100",
-      "t": 2
+      "t": 3
+    },
+    {
+      "email": "other@example.com",
+      "expected": {
+        "argon2_salt_hex": "38056a08d96c3cb3af960ecd6ca5865e",
+        "stretched_key_hex": "00e93d05142471464ecf2bc7f8c57c9139fa2316aaee86ef01d3b447f25a4f52"
+      },
+      "m_kib": 65536,
+      "name": "another account: same password and salt, different result",
+      "p": 1,
+      "password": "correct horse battery staple",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "t": 3
+    },
+    {
+      "email": "  User@Example.COM ",
+      "expected": {
+        "argon2_salt_hex": "0d17d0c629727a8d65cdc48bce2a58df",
+        "stretched_key_hex": "88880ee341d45dce839fe8024b84c3e44655b8f8aadae1813f6716465635de30"
+      },
+      "m_kib": 65536,
+      "name": "email spelling: trimmed and lowercased, same result as the first vector",
+      "p": 1,
+      "password": "correct horse battery staple",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f",
+      "t": 3
     }
   ],
   "padding": [

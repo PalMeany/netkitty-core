@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::channel::oneshot;
 use js_sys::{Array, Function, JSON, Object, Reflect};
-use netkitty_crypto::{AccountKey, RecoveryCode, SecretKey, random_uuid};
+use netkitty_crypto::{AccountKey, KdfPin, RecoveryCode, SecretKey, random_uuid};
 use netkitty_model::{Item, ItemData, Visibility};
 use netkitty_sync::{
     ApiClient, DeviceInfo, HttpTransport, IssuedSecrets, LiveMode, LiveSync, LiveTransport,
@@ -219,11 +219,12 @@ impl NetKittyClient {
         outcome: LoginOutcome,
         saved_state: Option<MemoryStoreState>,
     ) -> Result<(), JsValue> {
-        let store = match saved_state {
+        let mut store = match saved_state {
             Some(state) => MemoryStore::restore(state, outcome.account_key.duplicate(), now_ms)
                 .map_err(|reason| coded("store", &reason))?,
             None => MemoryStore::new(outcome.account_id, device.id, outcome.account_key, now_ms),
         };
+        store.set_kdf_pin(KdfPin::new(email, outcome.kdf));
         let store = Arc::new(Mutex::new(store));
         let engine = Arc::new(SyncEngine::new(self.shared.api.clone(), store.clone()));
         *self.shared.session.borrow_mut() = Some(Rc::new(Session {
@@ -386,6 +387,7 @@ impl NetKittyClient {
             let outcome = LoginOutcome {
                 account_id: prepared.account_id(),
                 account_key,
+                kdf: prepared.kdf().clone(),
             };
             self.start_session(&email, device, outcome, None)
                 .map_err(|_| change_unknown(false))?;
@@ -406,13 +408,17 @@ impl NetKittyClient {
     /// Signs in. In secret key mode the web client asks for the key at every sign-in, so
     /// a missing one throws with code `secret_key_required`. `saved_state` is a string
     /// from `exportState`; passing it keeps the cursor and replay protection across
-    /// sessions, and supplies the device ID.
+    /// sessions, and supplies the device ID. It also holds the account's KDF settings as
+    /// this device last saw them: different ones throw with code `kdf_changed` and nothing
+    /// is sent. Ask the user whether they changed their password or recovered the account
+    /// elsewhere. If they did, call this again with `accept_kdf_change` set.
     pub async fn login(
         &self,
         email: String,
         password: String,
         secret_key: Option<String>,
         saved_state: Option<String>,
+        accept_kdf_change: Option<bool>,
     ) -> Result<(), JsValue> {
         let held = secret_key
             .map(|text| SecretKey::parse(&text))
@@ -424,9 +430,20 @@ impl NetKittyClient {
             None => None,
         };
         let device = self.device(device_id)?;
-        let outcome = login(&self.shared.api, &email, &password, held.as_ref(), &device)
-            .await
-            .map_err(from_sync)?;
+        let pin = state
+            .as_ref()
+            .and_then(MemoryStoreState::kdf_pin)
+            .filter(|_| !accept_kdf_change.unwrap_or(false));
+        let outcome = login(
+            &self.shared.api,
+            &email,
+            &password,
+            held.as_ref(),
+            pin,
+            &device,
+        )
+        .await
+        .map_err(from_sync)?;
         self.start_session(&email, device, outcome, state)
     }
 
@@ -488,13 +505,17 @@ impl NetKittyClient {
             .map(|text| SecretKey::parse(&text))
             .transpose()
             .map_err(from_crypto)?;
-        let account_key = session.store().account_key_copy();
+        let (account_key, pin) = {
+            let store = session.store();
+            (store.account_key_copy(), store.kdf_pin().cloned())
+        };
         let prepared = prepare_password_change(
             &self.shared.api,
             PasswordChange {
                 email: &session.email,
                 current_password: &current_password,
                 held_secret_key: held.as_ref(),
+                kdf_pin: pin.as_ref(),
                 account_id: &session.account_id,
                 account_key: &account_key,
                 new_password: &new_password,
@@ -515,18 +536,30 @@ impl NetKittyClient {
     /// or after a rate limit, call this again: it resends exactly the same thing.
     #[wasm_bindgen(js_name = completePasswordChange)]
     pub async fn complete_password_change(&self) -> Result<(), JsValue> {
-        self.session()?;
+        let session = self.session()?;
         let mut prepared = self
             .shared
             .password_change
             .borrow_mut()
             .take()
             .ok_or_else(|| invalid("call preparePasswordChange first"))?;
+        // Allowed before it is sent: if the answer gets lost and this turns out to be live,
+        // a state exported from here must not refuse it.
+        session.store().expect_kdf(prepared.kdf().clone());
         let committed = commit_password_change(&self.shared.api, &mut prepared).await;
-        if committed.is_err() && prepared.retryable() {
-            *self.shared.password_change.borrow_mut() = Some(prepared);
+        match committed {
+            Ok(()) => {
+                let pin = KdfPin::new(&session.email, prepared.kdf().clone());
+                session.store().set_kdf_pin(pin);
+                Ok(())
+            }
+            Err(error) => {
+                if prepared.retryable() {
+                    *self.shared.password_change.borrow_mut() = Some(prepared);
+                }
+                Err(from_sync(error))
+            }
         }
-        committed.map_err(from_sync)
     }
 
     /// First recovery step: checks the code with the server. Throws with code
@@ -675,9 +708,16 @@ impl NetKittyClient {
             .map(|text| SecretKey::parse(&text))
             .transpose()
             .map_err(from_crypto)?;
-        delete_account(&self.shared.api, &session.email, &password, held.as_ref())
-            .await
-            .map_err(from_sync)?;
+        let pin = session.store().kdf_pin().cloned();
+        delete_account(
+            &self.shared.api,
+            &session.email,
+            &password,
+            held.as_ref(),
+            pin.as_ref(),
+        )
+        .await
+        .map_err(from_sync)?;
         self.lock();
         Ok(())
     }

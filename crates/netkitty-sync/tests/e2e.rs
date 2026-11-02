@@ -101,9 +101,15 @@ async fn scenario_two_devices(target: &Target, mode: SecurityMode) {
     second.sync().await;
     assert!(second.is_deleted(&host));
 
-    delete_account(&first.api, &email, PASSWORD, secrets.secret_key.as_ref())
-        .await
-        .unwrap();
+    delete_account(
+        &first.api,
+        &email,
+        PASSWORD,
+        secrets.secret_key.as_ref(),
+        None,
+    )
+    .await
+    .unwrap();
 }
 
 /// A conflict between two devices: the newer HLC wins, the loser is kept locally.

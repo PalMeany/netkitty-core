@@ -1,4 +1,4 @@
-use netkitty_crypto::{AccountKey, VaultKey, random_uuid};
+use netkitty_crypto::{AccountKey, KdfParams, KdfPin, VaultKey, random_uuid};
 use netkitty_model::{
     CURRENT_SCHEMA, Group, Host, Item, ItemData, ItemRecord, ModelError, Visibility, open_item,
     seal_item,
@@ -515,4 +515,25 @@ fn wiping_a_signed_out_vault_allows_registering_under_a_new_account() {
         .create_local(&AccountKey::generate().unwrap())
         .unwrap();
     assert_ne!(store.account_id().unwrap(), before);
+}
+
+#[test]
+fn the_kdf_pin_outlasts_a_sign_out_but_not_the_account() {
+    let pin = KdfPin::new("a@example.com", KdfParams::generate(false).unwrap());
+    let (mut store, _, _) = new_store();
+    assert_eq!(store.kdf_pin().unwrap(), None);
+    store.set_kdf_pin(&pin).unwrap();
+    store.mark_signed_out().unwrap();
+    assert_eq!(store.kdf_pin().unwrap(), Some(pin.clone()));
+
+    store.detach_from_server().unwrap();
+    assert_eq!(store.kdf_pin().unwrap(), None);
+
+    store.set_kdf_pin(&pin).unwrap();
+    store.clear_kdf_pin().unwrap();
+    assert_eq!(store.kdf_pin().unwrap(), None);
+
+    store.set_kdf_pin(&pin).unwrap();
+    store.wipe().unwrap();
+    assert_eq!(store.kdf_pin().unwrap(), None);
 }

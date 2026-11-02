@@ -98,7 +98,7 @@ secret_32!(
 
 /// Normalizes the password with NFKC and runs Argon2id. Bounds are checked first, so
 /// parameters from the server cannot reach Argon2 unvalidated.
-pub fn stretch_password(password: &str, kdf: &KdfParams) -> Result<StretchedKey> {
+pub fn stretch_password(password: &str, email: &str, kdf: &KdfParams) -> Result<StretchedKey> {
     kdf.validate()?;
     let normalized = Zeroizing::new(password.nfkc().collect::<String>());
     let params = argon2::Params::new(kdf.m_kib, kdf.t, kdf.p, Some(KEY_LEN))
@@ -106,7 +106,7 @@ pub fn stretch_password(password: &str, kdf: &KdfParams) -> Result<StretchedKey>
     let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut out = StretchedKey([0u8; KEY_LEN]);
     argon
-        .hash_password_into(normalized.as_bytes(), &kdf.salt, &mut out.0)
+        .hash_password_into(normalized.as_bytes(), &kdf.argon2_salt(email), &mut out.0)
         .map_err(|_| CryptoError::Kdf)?;
     Ok(out)
 }
@@ -133,6 +133,7 @@ pub fn derive_master_key(
 /// whatever the flag says. Without a held key, a `true` flag asks the user for it.
 pub fn derive_login_keys(
     password: &str,
+    email: &str,
     kdf: &KdfParams,
     held_secret_key: Option<&SecretKey>,
 ) -> Result<MasterKey> {
@@ -140,7 +141,7 @@ pub fn derive_login_keys(
     if kdf.secret_key && held_secret_key.is_none() {
         return Err(CryptoError::SecretKeyRequired);
     }
-    let stretched = stretch_password(password, kdf)?;
+    let stretched = stretch_password(password, email, kdf)?;
     derive_master_key(&stretched, held_secret_key)
 }
 
@@ -290,6 +291,8 @@ mod tests {
         RecoveryKey: core::fmt::Debug, core::fmt::Display, serde::Serialize, Clone
     );
 
+    const EMAIL: &str = "user@example.com";
+
     fn kdf(secret_key: bool) -> KdfParams {
         KdfParams {
             secret_key,
@@ -299,10 +302,17 @@ mod tests {
     }
 
     #[test]
+    fn the_same_password_and_salt_differ_between_accounts() {
+        let a = stretch_password("a password", EMAIL, &kdf(false)).unwrap();
+        let b = stretch_password("a password", "other@example.com", &kdf(false)).unwrap();
+        assert_ne!(a.expose_secret(), b.expose_secret());
+    }
+
+    #[test]
     fn nfkc_equivalent_passwords_derive_the_same_key() {
         // U+FB01 LATIN SMALL LIGATURE FI normalizes to "fi" under NFKC.
-        let a = stretch_password("\u{fb01}sh password", &kdf(false)).unwrap();
-        let b = stretch_password("fish password", &kdf(false)).unwrap();
+        let a = stretch_password("\u{fb01}sh password", EMAIL, &kdf(false)).unwrap();
+        let b = stretch_password("fish password", EMAIL, &kdf(false)).unwrap();
         assert_eq!(a.expose_secret(), b.expose_secret());
     }
 
@@ -314,11 +324,11 @@ mod tests {
             ..kdf(false)
         };
         assert!(matches!(
-            stretch_password("password", &weak),
+            stretch_password("password", EMAIL, &weak),
             Err(CryptoError::KdfOutOfBounds { name: "m_kib" })
         ));
         assert!(matches!(
-            derive_login_keys("password", &weak, None),
+            derive_login_keys("password", EMAIL, &weak, None),
             Err(CryptoError::KdfOutOfBounds { name: "m_kib" })
         ));
     }
@@ -333,18 +343,18 @@ mod tests {
     #[test]
     fn a_held_secret_key_is_used_whatever_the_server_flag_says() {
         let secret = SecretKey::from_bytes([1; 32]);
-        let honest = derive_login_keys("password one", &kdf(true), Some(&secret)).unwrap();
+        let honest = derive_login_keys("password one", EMAIL, &kdf(true), Some(&secret)).unwrap();
         // A malicious server reports `false` to obtain a password-only auth_key.
-        let lied_to = derive_login_keys("password one", &kdf(false), Some(&secret)).unwrap();
+        let lied_to = derive_login_keys("password one", EMAIL, &kdf(false), Some(&secret)).unwrap();
         assert_eq!(honest.expose_secret(), lied_to.expose_secret());
-        let password_only = derive_login_keys("password one", &kdf(false), None).unwrap();
+        let password_only = derive_login_keys("password one", EMAIL, &kdf(false), None).unwrap();
         assert_ne!(lied_to.expose_secret(), password_only.expose_secret());
     }
 
     #[test]
     fn a_true_flag_without_a_held_key_asks_for_it() {
         assert!(matches!(
-            derive_login_keys("password one", &kdf(true), None),
+            derive_login_keys("password one", EMAIL, &kdf(true), None),
             Err(CryptoError::SecretKeyRequired)
         ));
     }

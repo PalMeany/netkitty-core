@@ -61,6 +61,12 @@ pub enum CoreError {
     NotFound,
     #[error("invalid input: {reason}")]
     InvalidInput { reason: String },
+    /// The server offered key derivation settings this device does not know for the account,
+    /// and nothing was sent. A password change or recovery on another device causes this,
+    /// and so could a server after something easier to guess. Ask whether the user did that.
+    /// If they did, call [`crate::NetKittyCore::accept_kdf_change`] and try again.
+    #[error("the account's key derivation settings changed")]
+    KdfChanged,
     /// From signing in to another account, recovering another account, or registering on a
     /// device whose vault already belongs to an account. A vault that was never synced
     /// counts. Vaults do not merge: after the user agrees, call
@@ -213,6 +219,7 @@ impl From<SyncError> for CoreError {
                 reason: reason.to_owned(),
             },
             SyncError::WrongCredentials => Self::WrongCredentials,
+            SyncError::KdfChanged => Self::KdfChanged,
             SyncError::WrongRecoveryCode => Self::WrongRecoveryCode,
             SyncError::CredentialChangeUnknown { may_retry } => {
                 Self::CredentialChangeUnknown { may_retry }

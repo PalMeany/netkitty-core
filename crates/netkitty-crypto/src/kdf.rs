@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::rng::random_bytes;
 use crate::{CryptoError, Result, b64};
@@ -8,14 +9,23 @@ pub const DEFAULT_M_KIB: u32 = 65536;
 pub const DEFAULT_T: u32 = 3;
 pub const DEFAULT_P: u32 = 1;
 
-pub const MIN_M_KIB: u32 = 32768;
-pub const MAX_M_KIB: u32 = 1048576;
-pub const MIN_T: u32 = 2;
-pub const MAX_T: u32 = 10;
+// The floor is the default: no honest account uses less, and anything below it only helps a
+// server that wants a cheap `auth_key` to guess against.
+pub const MIN_M_KIB: u32 = DEFAULT_M_KIB;
+pub const MAX_M_KIB: u32 = 262144;
+pub const MIN_T: u32 = DEFAULT_T;
+pub const MAX_T: u32 = 6;
 pub const MIN_P: u32 = 1;
-pub const MAX_P: u32 = 8;
+pub const MAX_P: u32 = 4;
 pub const MIN_SALT_LEN: usize = 16;
 pub const MAX_SALT_LEN: usize = 32;
+const ARGON2_SALT_LEN: usize = 16;
+const SALT_DOMAIN: &[u8] = b"netkitty/v1/salt";
+
+/// The form of an email the salt depends on, which is the server's: trimmed and lowercased.
+pub fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
 
 /// The account's `kdf` object. Public by design: the server stores and returns it.
 ///
@@ -66,6 +76,49 @@ impl KdfParams {
             return Err(out_of_bounds("salt"));
         }
         Ok(())
+    }
+
+    /// The salt Argon2 runs with. It mixes in the email, so a server handing every account
+    /// the same `salt` still cannot precompute one table for all of them.
+    pub fn argon2_salt(&self, email: &str) -> [u8; ARGON2_SALT_LEN] {
+        let digest = Sha256::new()
+            .chain_update(SALT_DOMAIN)
+            .chain_update(normalize_email(email).as_bytes())
+            .chain_update(&self.salt)
+            .finalize();
+        let mut salt = [0; ARGON2_SALT_LEN];
+        salt.copy_from_slice(&digest[..ARGON2_SALT_LEN]);
+        salt
+    }
+}
+
+/// What a device remembers of an account's KDF, so that a server cannot quietly hand it new
+/// parameters at the next sign-in. Parameters the device chose itself are added before they
+/// are sent, so an answer that gets lost cannot lock the device out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfPin {
+    email: String,
+    accepted: Vec<KdfParams>,
+}
+
+impl KdfPin {
+    pub fn new(email: &str, kdf: KdfParams) -> Self {
+        Self {
+            email: normalize_email(email),
+            accepted: vec![kdf],
+        }
+    }
+
+    /// Whether a server may offer `kdf` for `email`. A pin says nothing about other accounts.
+    pub fn allows(&self, email: &str, kdf: &KdfParams) -> bool {
+        self.email != normalize_email(email) || self.accepted.contains(kdf)
+    }
+
+    /// Adds parameters this device is about to put in force.
+    pub fn expect(&mut self, kdf: KdfParams) {
+        if !self.accepted.contains(&kdf) {
+            self.accepted.push(kdf);
+        }
     }
 }
 
@@ -170,6 +223,52 @@ mod tests {
         ];
         for (case, name) in cases {
             assert_eq!(case.validate(), Err(CryptoError::KdfOutOfBounds { name }));
+        }
+    }
+
+    #[test]
+    fn the_salt_depends_on_the_email_and_not_on_its_spelling() {
+        let kdf = params();
+        assert_eq!(
+            kdf.argon2_salt("user@example.com"),
+            kdf.argon2_salt("  User@Example.COM\n")
+        );
+        assert_ne!(
+            kdf.argon2_salt("user@example.com"),
+            kdf.argon2_salt("other@example.com")
+        );
+    }
+
+    #[test]
+    fn a_pin_allows_only_what_it_holds_for_that_account() {
+        let other = KdfParams {
+            salt: vec![2; 16],
+            ..params()
+        };
+        let mut pin = KdfPin::new("user@example.com", params());
+        assert!(pin.allows("USER@example.com", &params()));
+        assert!(!pin.allows("user@example.com", &other));
+        assert!(pin.allows("someone.else@example.com", &other));
+
+        pin.expect(other.clone());
+        assert!(pin.allows("user@example.com", &other));
+        assert!(pin.allows("user@example.com", &params()));
+    }
+
+    #[test]
+    fn a_pin_covers_every_field() {
+        let pin = KdfPin::new("user@example.com", params());
+        for changed in [
+            KdfParams {
+                t: DEFAULT_T + 1,
+                ..params()
+            },
+            KdfParams {
+                secret_key: true,
+                ..params()
+            },
+        ] {
+            assert!(!pin.allows("user@example.com", &changed));
         }
     }
 

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use netkitty_crypto::{AccountKey, CryptoError, VaultKey, random_uuid};
+use netkitty_crypto::{AccountKey, CryptoError, KdfPin, VaultKey, random_uuid};
 use netkitty_model::{
     ConflictRecord, HlcClock, Item, ItemData, ItemRecord, Result as ModelResult, VaultMeta,
     VaultSession, open_item,
@@ -18,6 +18,7 @@ const KEY_ACCOUNT: &str = "account_id";
 const KEY_REGISTERED: &str = "registered";
 const KEY_SERVER: &str = "server_url";
 const KEY_EMAIL: &str = "email";
+const KEY_KDF_PIN: &str = "kdf_pin";
 
 const ITEM_COLUMNS: &str = "id, rev, seq, deleted, payload, updated_at, dirty";
 
@@ -223,6 +224,30 @@ impl Store {
         self.meta_set(KEY_REGISTERED, "1")
     }
 
+    /// What this device remembers of the account's KDF. Signing out keeps it, because the
+    /// next sign-in is what it protects.
+    pub fn kdf_pin(&self) -> Result<Option<KdfPin>> {
+        self.meta_get(KEY_KDF_PIN)?
+            .map(|text| {
+                serde_json::from_str(&text).map_err(|_| StoreError::Corrupt("unreadable KDF pin"))
+            })
+            .transpose()
+    }
+
+    pub fn set_kdf_pin(&mut self, pin: &KdfPin) -> Result<()> {
+        let text =
+            serde_json::to_string(pin).map_err(|_| StoreError::Corrupt("unwritable KDF pin"))?;
+        self.meta_set(KEY_KDF_PIN, &text)
+    }
+
+    /// Forgets the pin, so that the next sign-in takes what the server offers. This is the
+    /// user's call, after they confirm a change they made elsewhere.
+    pub fn clear_kdf_pin(&mut self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [KEY_KDF_PIN])?;
+        Ok(())
+    }
+
     /// Records a sign-out. The vault stays usable offline, and signing in again resumes.
     pub fn mark_signed_out(&mut self) -> Result<()> {
         self.conn
@@ -241,6 +266,7 @@ impl Store {
             .execute("DELETE FROM meta WHERE key = ?1", [KEY_SERVER])?;
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", [KEY_EMAIL])?;
+        self.clear_kdf_pin()?;
         self.mark_signed_out()
     }
 

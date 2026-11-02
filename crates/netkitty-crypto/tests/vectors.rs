@@ -45,8 +45,12 @@ fn kdf_from(vector: &Value, secret_key: bool) -> KdfParams {
 /// Computes the `expected` section of a vector from its inputs.
 fn compute_kdf(vector: &Value) -> Value {
     let kdf = kdf_from(vector, false);
-    let stretched = stretch_password(text(&vector["password"]), &kdf).unwrap();
-    json!({ "stretched_key_hex": hex::encode(stretched.expose_secret()) })
+    let stretched =
+        stretch_password(text(&vector["password"]), text(&vector["email"]), &kdf).unwrap();
+    json!({
+        "argon2_salt_hex": hex::encode(kdf.argon2_salt(text(&vector["email"]))),
+        "stretched_key_hex": hex::encode(stretched.expose_secret()),
+    })
 }
 
 fn compute_master(vector: &Value) -> Value {

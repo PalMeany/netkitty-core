@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::*;
 
+const NEW_PASSPHRASE: &str = "an entirely different passphrase";
 const PASSWORD: &str = "correct horse battery staple";
 
 fn js(value: Value) -> JsValue {
@@ -60,8 +61,12 @@ fn kdf_vectors_reproduce_in_wasm() {
         salt,
         secret_key: false,
     };
-    let stretched =
-        netkitty_crypto::stretch_password(vector["password"].as_str().unwrap(), &kdf).unwrap();
+    let stretched = netkitty_crypto::stretch_password(
+        vector["password"].as_str().unwrap(),
+        vector["email"].as_str().unwrap(),
+        &kdf,
+    )
+    .unwrap();
     assert_eq!(
         hex_of(stretched.expose_secret()),
         vector["expected"]["stretched_key_hex"].as_str().unwrap()
@@ -132,15 +137,15 @@ fn kdf_bounds_are_enforced_at_the_surface() {
         "kdf_rejected"
     );
     assert_eq!(
-        code_of(&derive_auth_key(PASSWORD, weak, None).unwrap_err()),
+        code_of(&derive_auth_key(PASSWORD, "user@example.com", weak, None).unwrap_err()),
         "kdf_rejected"
     );
     let flagged = js(json!({
-        "alg": "argon2id", "m_kib": 32768, "t": 2, "p": 1,
+        "alg": "argon2id", "m_kib": 65536, "t": 3, "p": 1,
         "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": true,
     }));
     assert_eq!(
-        code_of(&derive_auth_key(PASSWORD, flagged, None).unwrap_err()),
+        code_of(&derive_auth_key(PASSWORD, "user@example.com", flagged, None).unwrap_err()),
         "secret_key_required"
     );
 }
@@ -273,7 +278,7 @@ async fn full_flow_two_clients_edit_delete_lock() {
 
     let second = client(&fake, "tab two");
     second
-        .login(email.to_owned(), PASSWORD.to_owned(), None, None)
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None, None)
         .await
         .unwrap();
     assert_eq!(json_of(&second.sync().await.unwrap())["pulled"], 1);
@@ -325,7 +330,7 @@ async fn secret_key_mode_on_the_web_asks_every_time() {
 
     let second = client(&fake, "two");
     let error = second
-        .login(email.to_owned(), PASSWORD.to_owned(), None, None)
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None, None)
         .await
         .unwrap_err();
     assert_eq!(code_of(&error), "secret_key_required");
@@ -334,6 +339,7 @@ async fn secret_key_mode_on_the_web_asks_every_time() {
             email.to_owned(),
             PASSWORD.to_owned(),
             Some(secret_key),
+            None,
             None,
         )
         .await
@@ -383,7 +389,13 @@ async fn saved_state_keeps_replay_protection_across_sessions() {
 
     let second = client(&fake, "one again");
     second
-        .login(email.to_owned(), PASSWORD.to_owned(), None, Some(state))
+        .login(
+            email.to_owned(),
+            PASSWORD.to_owned(),
+            None,
+            Some(state),
+            None,
+        )
         .await
         .unwrap();
     fake.tamper_item(&vault, &uuid, false, &old);
@@ -444,7 +456,13 @@ async fn weak_kdf_from_the_server_stops_login() {
         "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": false,
     })));
     let error = client(&fake, "one")
-        .login("a@example.com".to_owned(), PASSWORD.to_owned(), None, None)
+        .login(
+            "a@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(code_of(&error), "kdf_rejected");
@@ -557,6 +575,7 @@ async fn a_lost_recovery_answer_then_a_refused_retry_leaves_what_was_shown_in_fo
             NEW.to_owned(),
             text(&shown["secretKey"]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -596,6 +615,7 @@ async fn a_recovery_that_never_arrived_goes_through_on_the_retry_with_the_same_s
                 email.to_owned(),
                 NEW.to_owned(),
                 text(&shown["secretKey"]),
+                None,
                 None,
             )
             .await
@@ -677,7 +697,7 @@ async fn a_lost_answer_to_a_password_change_then_a_refused_retry_keeps_the_new_k
         .unwrap()
         .expect("a new key, before anything was sent");
     client(&fake, "unchanged")
-        .login(email.to_owned(), PASSWORD.to_owned(), None, None)
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None, None)
         .await
         .expect("preparing changes nothing");
 
@@ -700,7 +720,7 @@ async fn a_lost_answer_to_a_password_change_then_a_refused_retry_keeps_the_new_k
     assert!(!may_retry(&error));
 
     client(&fake, "two")
-        .login(email.to_owned(), NEW.to_owned(), Some(shown), None)
+        .login(email.to_owned(), NEW.to_owned(), Some(shown), None, None)
         .await
         .unwrap();
 }
@@ -736,7 +756,7 @@ async fn a_password_change_that_never_arrived_goes_through_on_the_retry() {
     web.complete_password_change().await.unwrap();
 
     client(&fake, "two")
-        .login(email.to_owned(), NEW.to_owned(), Some(shown), None)
+        .login(email.to_owned(), NEW.to_owned(), Some(shown), None, None)
         .await
         .unwrap();
 }
@@ -804,6 +824,7 @@ async fn a_lost_answer_to_register_then_a_refused_retry_leaves_what_was_shown_in
             PASSWORD.to_owned(),
             text(&shown["secretKey"]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -837,8 +858,67 @@ async fn a_registration_that_never_arrived_goes_through_on_the_retry() {
                 PASSWORD.to_owned(),
                 text(&shown["secretKey"]),
                 None,
+                None,
             )
             .await
             .unwrap();
     }
+}
+
+/// The pin travels in the exported state, since a web client has nothing else that lasts.
+#[wasm_bindgen_test]
+async fn a_changed_kdf_is_refused_until_the_user_accepts_it() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    let email = "pin@example.com";
+    web.prepare_registration(
+        email.to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let state = web.export_state().unwrap();
+    web.lock();
+
+    let elsewhere = client(&fake, "elsewhere");
+    elsewhere
+        .login(email.to_owned(), PASSWORD.to_owned(), None, None, None)
+        .await
+        .unwrap();
+    elsewhere
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            None,
+            NEW_PASSPHRASE.to_owned(),
+            "password".to_owned(),
+        )
+        .await
+        .unwrap();
+    elsewhere.complete_password_change().await.unwrap();
+
+    let error = web
+        .login(
+            email.to_owned(),
+            NEW_PASSPHRASE.to_owned(),
+            None,
+            Some(state.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&error), "kdf_changed");
+
+    web.login(
+        email.to_owned(),
+        NEW_PASSPHRASE.to_owned(),
+        None,
+        Some(state),
+        Some(true),
+    )
+    .await
+    .unwrap();
+    assert!(web.is_unlocked());
 }

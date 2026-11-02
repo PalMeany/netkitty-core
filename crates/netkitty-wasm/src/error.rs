@@ -89,6 +89,10 @@ pub(crate) fn from_sync(error: SyncError) -> JsValue {
             coded("wrong_credentials", "the password or secret key is wrong")
         }
         SyncError::WrongRecoveryCode => coded("wrong_recovery_code", "the recovery code is wrong"),
+        SyncError::KdfChanged => coded(
+            "kdf_changed",
+            "the account's key derivation settings changed",
+        ),
         SyncError::CredentialChangeUnknown { may_retry } => change_unknown(may_retry),
         SyncError::Crypto(crypto) => from_crypto(crypto),
         SyncError::Model(model) => from_model(model),

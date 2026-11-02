@@ -98,7 +98,7 @@ impl Device {
         password: &str,
         secret: Option<&SecretKey>,
     ) -> Result<()> {
-        let outcome = login(&self.api, email, password, secret, &self.device).await?;
+        let outcome = login(&self.api, email, password, secret, None, &self.device).await?;
         self.store()
             .adopt_account(outcome.account_id, &outcome.account_key)
             .unwrap();
@@ -208,6 +208,7 @@ pub async fn prepare_change(
             email: change.email,
             current_password: change.current_password,
             held_secret_key: change.held_secret_key,
+            kdf_pin: None,
             account_id: &account_id,
             account_key: &account_key,
             new_password: change.new_password,
