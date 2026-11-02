@@ -276,6 +276,10 @@ impl State {
             (Method::Post, ["v1", "auth", "prelogin"]) => self.prelogin(body),
             (Method::Post, ["v1", "auth", "register"]) => self.register(body),
             (Method::Post, ["v1", "auth", "verify-email"]) => self.verify_email(body),
+            (Method::Post, ["v1", "auth", "resend-verification"]) => {
+                field(body, "email")?;
+                Ok(ok(204, Value::Null))
+            }
             (Method::Post, ["v1", "auth", "login"]) => self.login(body),
             (Method::Post, ["v1", "auth", "refresh"]) => self.refresh(body),
             (Method::Post, ["v1", "auth", "logout"]) => {

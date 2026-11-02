@@ -746,6 +746,330 @@ async fn saving_during_live_sync_needs_no_sync_call() {
     );
 }
 
+async fn register_with(app: &App, address: &str, security: AccountSecurity) -> Registered {
+    register(
+        &app.core,
+        address.to_owned(),
+        PASSWORD.to_owned(),
+        security,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+fn labels(app: &App) -> Vec<String> {
+    let hosts = app.core.list_hosts().unwrap();
+    hosts.into_iter().map(|host| host.label).collect()
+}
+
+/// The audit's case: the address was mistyped, so nobody can ever verify it.
+#[tokio::test]
+async fn a_vault_stranded_by_a_mistyped_address_can_register_again() {
+    let fake = FakeServer::new();
+    fake.configure(|instance| instance["email_verification"] = json!(true));
+    let device = app(&fake);
+    device.core.create_local_vault().await.unwrap();
+    device
+        .core
+        .save_host(new_host("only copy", "h", 22))
+        .unwrap();
+    register_with(&device, &email(), AccountSecurity::Password).await;
+    let error = device
+        .core
+        .prepare_registration(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, CoreError::LocalVaultExists));
+
+    let stranded_id = device.core.status().unwrap().account_id;
+    device.core.detach_from_server().await.unwrap();
+    let status = device.core.status().unwrap();
+    assert_ne!(status.account_id, stranded_id);
+    assert_eq!(status.email, None);
+    assert_eq!(status.pending_items, 1);
+    assert_eq!(labels(&device), ["only copy"]);
+
+    fake.configure(|instance| instance["email_verification"] = json!(false));
+    let corrected = email();
+    register_with(&device, &corrected, AccountSecurity::Password).await;
+    device.core.sync_now().await.unwrap();
+
+    let other = app(&fake);
+    login(&other, &corrected, PASSWORD).await.unwrap();
+    other.core.sync_now().await.unwrap();
+    assert_eq!(labels(&other), ["only copy"]);
+}
+
+/// The audit's other case. The vault had reached the server, and unsynced edits must survive.
+#[tokio::test]
+async fn a_vault_whose_account_went_away_can_register_again() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    first
+        .core
+        .save_host(new_host("never synced", "h", 22))
+        .unwrap();
+    let doomed = first.core.save_host(new_host("deleted", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    first.core.delete_item(doomed).unwrap();
+    first
+        .core
+        .save_host(new_host("edited offline", "h", 22))
+        .unwrap();
+
+    let other = app(&fake);
+    login(&other, &address, PASSWORD).await.unwrap();
+    other
+        .core
+        .delete_account(PASSWORD.to_owned())
+        .await
+        .unwrap();
+
+    first.core.detach_from_server().await.unwrap();
+    assert_eq!(labels(&first).len(), 3);
+    first.core.lock();
+    first.core.unlock().await.unwrap();
+    assert_eq!(labels(&first).len(), 3, "the re-wrapped keys open");
+
+    register_with(&first, &email(), AccountSecurity::Password).await;
+    let summary = first.core.sync_now().await.unwrap();
+    assert_eq!(summary.pushed, 3);
+    assert_eq!(summary.tampered_refused, 0);
+}
+
+/// The old account is alive here, and its vault ID with it, so the new upload needs its own.
+#[tokio::test]
+async fn detaching_from_a_live_account_gets_a_vault_of_its_own() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let old_vault = fake.only_vault();
+    first.core.detach_from_server().await.unwrap();
+    let new_address = email();
+    register_with(&first, &new_address, AccountSecurity::Password).await;
+    first.core.sync_now().await.unwrap();
+    let host = first.core.save_host(new_host("after", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    assert_ne!(fake.vault_holding(&host), Some(old_vault.to_string()));
+
+    let other = app(&fake);
+    login(&other, &address, PASSWORD).await.unwrap();
+    other.core.sync_now().await.unwrap();
+    assert_eq!(labels(&other), ["kept"]);
+}
+
+#[tokio::test]
+async fn detaching_keeps_the_kept_conflicts_readable() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let id = first.core.save_host(new_host("base", "h", 22)).unwrap();
+    first.core.sync_now().await.unwrap();
+    let second = app(&fake);
+    login(&second, &address, PASSWORD).await.unwrap();
+    second.core.sync_now().await.unwrap();
+    let edit = |app: &App, label: &str| {
+        let mut host = app
+            .core
+            .list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|host| host.id.as_ref() == Some(&id))
+            .unwrap();
+        host.label = label.to_owned();
+        app.core.save_host(host).unwrap();
+    };
+    edit(&first, "mine");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    edit(&second, "theirs");
+    second.core.sync_now().await.unwrap();
+    first.core.sync_now().await.unwrap();
+    assert_eq!(first.core.list_conflicts().unwrap().len(), 1);
+
+    first.core.detach_from_server().await.unwrap();
+    assert_eq!(first.core.list_conflicts().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_verification_mail_can_be_asked_for_again() {
+    let fake = FakeServer::new();
+    let device = app(&fake);
+    device
+        .core
+        .resend_verification(" someone@example.com ".to_owned())
+        .await
+        .unwrap();
+    let requests = fake.requests();
+    let request = requests.last().unwrap();
+    assert_eq!(request.path, "/v1/auth/resend-verification");
+    assert_eq!(request.body, r#"{"email":"someone@example.com"}"#);
+}
+
+#[tokio::test]
+async fn a_stale_secret_key_goes_only_when_the_user_says_so() {
+    let fake = FakeServer::new();
+    let (first, address, issued) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    assert_eq!(
+        first.core.status().unwrap().security,
+        Some(AccountSecurity::PasswordAndSecretKey)
+    );
+    first.core.logout().await.unwrap();
+
+    // Leaves secret key mode on another device, which this one cannot see.
+    let second = app(&fake);
+    second
+        .core
+        .login(address.clone(), PASSWORD.to_owned(), issued.secret_key)
+        .await
+        .unwrap();
+    change_password(&second, PASSWORD, NEW_PASSWORD)
+        .await
+        .unwrap();
+
+    first.core.accept_kdf_change().unwrap();
+    let error = login(&first, &address, NEW_PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::WrongCredentials), "{error}");
+
+    first.core.clear_secret_key().unwrap();
+    login(&first, &address, NEW_PASSWORD).await.unwrap();
+    assert_eq!(
+        first.core.status().unwrap().security,
+        Some(AccountSecurity::Password)
+    );
+}
+
+#[tokio::test]
+async fn the_security_mode_is_unknown_until_the_device_has_seen_the_account() {
+    let fake = FakeServer::new();
+    let device = app(&fake);
+    device.core.create_local_vault().await.unwrap();
+    assert_eq!(device.core.status().unwrap().security, None);
+    let address = email();
+    register_with(&device, &address, AccountSecurity::Password).await;
+    assert_eq!(
+        device.core.status().unwrap().security,
+        Some(AccountSecurity::Password)
+    );
+}
+
+#[tokio::test]
+async fn preparing_a_registration_leaves_nothing_behind() {
+    let fake = FakeServer::new();
+    let device = app(&fake);
+    let pending = device
+        .core
+        .prepare_registration(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    let status = device.core.status().unwrap();
+    assert!(!status.has_vault);
+    assert_eq!(status.account_id, None);
+    assert!(fake.requests().is_empty());
+    assert_eq!(device.secrets.get("account_key".to_owned()).unwrap(), None);
+    drop(pending);
+
+    let address = email();
+    register_with(&device, &address, AccountSecurity::Password).await;
+    assert!(device.core.status().unwrap().has_vault);
+    device.core.save_host(new_host("works", "h", 22)).unwrap();
+    device.core.lock();
+    device.core.unlock().await.unwrap();
+    assert_eq!(labels(&device), ["works"]);
+}
+
+#[tokio::test]
+async fn a_vault_made_after_preparing_asks_for_a_new_prepare() {
+    let fake = FakeServer::new();
+    let device = app(&fake);
+    let pending = device
+        .core
+        .prepare_registration(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+    device.core.create_local_vault().await.unwrap();
+    let error = device
+        .core
+        .complete_registration(pending)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, CoreError::InvalidInput { .. }), "{error}");
+}
+
+/// A server that takes the connection and then ignores channel requests.
+async fn connection_to_a_silent_server(fake: &FakeServer) -> (App, Arc<SshConnection>, TestServer) {
+    let policy = AuthPolicy {
+        ignore_channel_requests: true,
+        ..AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let (app, host_id) = app_with_host(fake, &server).await;
+    let connection = connected(&app, &host_id).await;
+    (app, connection, server)
+}
+
+#[tokio::test]
+async fn opening_sftp_can_be_cancelled() {
+    let fake = FakeServer::new();
+    let (_app, connection, _server) = connection_to_a_silent_server(&fake).await;
+    let cancel = CancelHandle::new();
+    let opening = {
+        let connection = connection.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { connection.open_sftp(cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(PROMPTLY, opening)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(CoreError::Cancelled)));
+
+    let already = CancelHandle::new();
+    already.cancel();
+    let result = connection.open_sftp(already).await;
+    assert!(matches!(result, Err(CoreError::Cancelled)));
+}
+
+#[tokio::test]
+async fn opening_a_terminal_can_be_cancelled() {
+    let fake = FakeServer::new();
+    let (_app, connection, _server) = connection_to_a_silent_server(&fake).await;
+    let cancel = CancelHandle::new();
+    let opening = {
+        let connection = connection.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            connection
+                .open_terminal(80, 24, None, Arc::new(Terminal::default()), cancel)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(PROMPTLY, opening)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(CoreError::Cancelled)));
+}
+
 #[tokio::test]
 async fn a_failed_live_sync_says_which_failure_it_was() {
     let fake = FakeServer::new();
@@ -959,7 +1283,7 @@ async fn ssh_through_the_vault_with_tofu_terminal_sftp_and_forwarding() {
     // Terminal.
     let terminal = Arc::new(Terminal::default());
     let session = connection
-        .open_terminal(80, 24, None, terminal.clone())
+        .open_terminal(80, 24, None, terminal.clone(), CancelHandle::new())
         .await
         .unwrap();
     session.write(b"ping from swift\n".to_vec()).await.unwrap();
@@ -975,7 +1299,7 @@ async fn ssh_through_the_vault_with_tofu_terminal_sftp_and_forwarding() {
     assert_eq!(*terminal.closed.lock().unwrap(), Some(Some(7)));
 
     // SFTP.
-    let sftp = connection.open_sftp().await.unwrap();
+    let sftp = connection.open_sftp(CancelHandle::new()).await.unwrap();
     let local = tempfile::tempdir().unwrap();
     let source = local.path().join("up.txt");
     std::fs::write(&source, vec![7u8; 100_000]).unwrap();
@@ -1950,7 +2274,7 @@ async fn cancelling_after_the_connect_returned_changes_nothing() {
     cancel.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!connection.is_closed());
-    connection.open_sftp().await.unwrap();
+    connection.open_sftp(CancelHandle::new()).await.unwrap();
     connection.close().await.unwrap();
 }
 

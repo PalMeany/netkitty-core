@@ -173,6 +173,11 @@ pub(crate) struct VerifyEmailRequest<'a> {
 }
 
 #[derive(Serialize)]
+pub(crate) struct ResendVerificationRequest<'a> {
+    pub email: &'a str,
+}
+
+#[derive(Serialize)]
 pub(crate) struct LoginRequest<'a> {
     pub email: &'a str,
     pub auth_key: Zeroizing<String>,

@@ -1074,3 +1074,30 @@ async fn items_stay_visible_when_an_account_has_two_vaults() {
         assert_eq!(second.items(None).unwrap().length(), 1);
     }
 }
+
+#[wasm_bindgen_test]
+async fn the_security_mode_and_a_resent_mail() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    assert_eq!(web.account_security(), None);
+    web.prepare_registration(
+        "mode@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password_and_secret_key".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    assert_eq!(
+        web.account_security().as_deref(),
+        Some("password_and_secret_key")
+    );
+    web.resend_verification("mode@example.com".to_owned())
+        .await
+        .unwrap();
+    assert!(
+        fake.requests()
+            .iter()
+            .any(|request| request.path == "/v1/auth/resend-verification")
+    );
+}

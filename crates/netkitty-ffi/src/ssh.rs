@@ -51,6 +51,43 @@ pub struct CancelHandle {
     token: CancelToken,
 }
 
+/// Runs `opening` until `cancel` fires. The server may still answer after that, so the work
+/// carries on in the background, bounded by the channel timeout, and whatever it opens is
+/// closed. The caller never sees a late arrival.
+async fn cancellable<T, Open, Close, Closed>(
+    cancel: &CancelToken,
+    opening: Open,
+    close_late: Close,
+) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    Open: Future<Output = netkitty_ssh::Result<T>> + Send + 'static,
+    Close: FnOnce(T) -> Closed + Send + 'static,
+    Closed: Future<Output = ()> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let mut opening = tokio::spawn(opening);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            tokio::spawn(async move {
+                if let Ok(Ok(late)) = opening.await {
+                    close_late(late).await;
+                }
+            });
+            Err(CoreError::Cancelled)
+        }
+        finished = &mut opening => match finished {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(CoreError::Internal {
+                reason: "the open task ended".to_owned(),
+            }),
+        },
+    }
+}
+
 #[uniffi::export]
 impl CancelHandle {
     #[uniffi::constructor]
@@ -116,6 +153,7 @@ impl SshConnection {
         rows: u32,
         term: Option<String>,
         delegate: Arc<dyn TerminalDelegate>,
+        cancel: Arc<CancelHandle>,
     ) -> Result<Arc<TerminalSession>, CoreError> {
         let session = self.session.clone();
         on_runtime(async move {
@@ -123,7 +161,16 @@ impl SshConnection {
             if let Some(term) = term {
                 options.term = term;
             }
-            let (handle, mut events) = session.open_shell(&options).await?.into_parts();
+            let opening = session.clone();
+            let opened = cancellable(
+                &cancel.token,
+                async move { opening.open_shell(&options).await },
+                |late| async move {
+                    let _ = late.into_parts().0.close().await;
+                },
+            )
+            .await?;
+            let (handle, mut events) = opened.into_parts();
             spawn(async move {
                 let mut closed = false;
                 while let Some(event) = events.recv().await {
@@ -147,10 +194,21 @@ impl SshConnection {
         .await
     }
 
-    pub async fn open_sftp(&self) -> Result<Arc<SftpSession>, CoreError> {
+    pub async fn open_sftp(
+        &self,
+        cancel: Arc<CancelHandle>,
+    ) -> Result<Arc<SftpSession>, CoreError> {
         let session = self.session.clone();
         on_runtime(async move {
-            let sftp = session.open_sftp().await?;
+            let opening = session.clone();
+            let sftp = cancellable(
+                &cancel.token,
+                async move { opening.open_sftp().await },
+                |late| async move {
+                    let _ = late.close().await;
+                },
+            )
+            .await?;
             Ok(Arc::new(SftpSession {
                 sftp: Arc::new(sftp),
                 _session: session,

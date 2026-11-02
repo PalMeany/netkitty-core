@@ -114,6 +114,13 @@ impl KdfPin {
         self.email != normalize_email(email) || self.accepted.contains(kdf)
     }
 
+    /// Whether the account uses a secret key, as far as this device saw at its last sign-in
+    /// or registration. It came with parameters that opened the account, so this is more
+    /// than the server's word.
+    pub fn uses_secret_key(&self) -> bool {
+        self.accepted.first().is_some_and(|kdf| kdf.secret_key)
+    }
+
     /// Adds parameters this device is about to put in force.
     pub fn expect(&mut self, kdf: KdfParams) {
         if !self.accepted.contains(&kdf) {

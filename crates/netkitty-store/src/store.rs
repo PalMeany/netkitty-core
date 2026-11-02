@@ -77,6 +77,12 @@ impl fmt::Debug for Store {
     }
 }
 
+/// Conflict IDs as a JSON array, for a query that keeps only these.
+fn kept_ids(conflicts: &[(i64, Vec<u8>)]) -> String {
+    let ids: Vec<String> = conflicts.iter().map(|(id, _)| id.to_string()).collect();
+    format!("[{}]", ids.join(","))
+}
+
 fn system_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -288,13 +294,125 @@ impl Store {
         self.mark_signed_out()
     }
 
+    /// Leaves the account behind and keeps the items, for a vault stranded on a server: its
+    /// address was mistyped, verification lapsed, or the account was deleted elsewhere.
+    /// Afterwards this is a local vault that can register again.
+    ///
+    /// The old account ID stays taken on the server and each wrapped key binds it, so this
+    /// is a new ID with every vault key wrapped again. A vault the server has seen also gets
+    /// a new ID, since the old one may still exist there, and each item binds its vault, so
+    /// those items are sealed again. Deletions go, because nothing is left to tell.
+    /// `account_key` stays the same. Needs the store unlocked.
+    pub fn detach_keeping_vault(&mut self) -> Result<()> {
+        let account_key = self.state()?.account_key.duplicate();
+        let account_id = random_uuid()?;
+        let mut moved = Vec::new();
+        for row in self.vaults()? {
+            let key = self.session(&row.id)?.key().duplicate();
+            let new_id = if row.on_server {
+                random_uuid()?
+            } else {
+                row.id
+            };
+            let mut items = Vec::new();
+            for record in self.load_records(&row.id)? {
+                if record.deleted {
+                    continue;
+                }
+                if let Ok(plaintext) = key.open_item(&row.id, &record.id, &record.payload) {
+                    let payload = key.seal_item(&new_id, &record.id, &plaintext)?;
+                    items.push((record.id, payload));
+                }
+            }
+            let mut conflicts = Vec::new();
+            for kept in self.conflicts(&row.id)? {
+                if let Ok(plaintext) = key.open_item(&row.id, &kept.item_id, &kept.payload) {
+                    let payload = key.seal_item(&new_id, &kept.item_id, &plaintext)?;
+                    conflicts.push((kept.conflict_id, payload));
+                }
+            }
+            let meta = key.open_meta(&row.id, &row.wrapped_meta)?;
+            let upload = VaultRow {
+                id: new_id,
+                wrapped_vault_key: account_key.wrap_vault_key(&account_id, &new_id, &key)?,
+                wrapped_meta: key.seal_meta(&new_id, &meta)?,
+                role: row.role,
+                cursor: 0,
+                on_server: false,
+            };
+            moved.push((row.id, upload, items, conflicts));
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM items", [])?;
+        for (old_id, row, items, conflicts) in &moved {
+            let (old, new) = (old_id.to_string(), row.id.to_string());
+            if old_id != &row.id {
+                tx.execute(
+                    "INSERT INTO vaults (id, wrapped_vault_key, wrapped_meta, role, cursor,
+                                         on_server)
+                     VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                    params![new, row.wrapped_vault_key, row.wrapped_meta, row.role],
+                )?;
+                tx.execute(
+                    "UPDATE conflicts SET vault_id = ?1 WHERE vault_id = ?2",
+                    params![new, old],
+                )?;
+                tx.execute("DELETE FROM vaults WHERE id = ?1", [old])?;
+            } else {
+                tx.execute(
+                    "UPDATE vaults SET wrapped_vault_key = ?1, wrapped_meta = ?2, cursor = 0
+                     WHERE id = ?3",
+                    params![row.wrapped_vault_key, row.wrapped_meta, new],
+                )?;
+            }
+            for (item_id, payload) in items {
+                tx.execute(
+                    "INSERT INTO items (vault_id, id, rev, seq, deleted, payload, dirty)
+                     VALUES (?1, ?2, 0, 0, 0, ?3, 1)",
+                    params![new, item_id.to_string(), payload],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM conflicts WHERE vault_id = ?1 AND id NOT IN
+                 (SELECT value FROM json_each(?2))",
+                params![new, kept_ids(conflicts)],
+            )?;
+            for (conflict_id, payload) in conflicts {
+                tx.execute(
+                    "UPDATE conflicts SET payload = ?1 WHERE id = ?2",
+                    params![payload, conflict_id],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM meta WHERE key NOT IN (?1, ?2)",
+            params![KEY_DEVICE, KEY_SERVER],
+        )?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![KEY_ACCOUNT, account_id.to_string()],
+        )?;
+        tx.commit()?;
+        self.unlock(&account_key)
+    }
+
     /// First run for a user with no account: creates a personal vault under
     /// `account_key`, which the caller keeps in the `SecretStore`, and unlocks it.
     pub fn create_local(&mut self, account_key: &AccountKey) -> Result<LocalAccount> {
+        self.create_local_as(random_uuid()?, account_key)
+    }
+
+    /// [`Self::create_local`] under an ID chosen earlier, for a registration that only
+    /// creates anything once it has gone through.
+    pub fn create_local_as(
+        &mut self,
+        account_id: Uuid,
+        account_key: &AccountKey,
+    ) -> Result<LocalAccount> {
         if self.account_id()?.is_some() {
             return Err(StoreError::AlreadyInitialized);
         }
-        let account_id = random_uuid()?;
         self.meta_set(KEY_ACCOUNT, &account_id.to_string())?;
         self.unlock(account_key)?;
         let vault = self.create_personal_vault()?;

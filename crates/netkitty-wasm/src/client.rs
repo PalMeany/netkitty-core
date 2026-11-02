@@ -436,6 +436,17 @@ impl NetKittyClient {
         to_js(&serde_json::json!({ "verificationPending": verification_pending }))
     }
 
+    /// `POST /v1/auth/resend-verification`. This succeeds for any well-formed address, so it
+    /// does not say whether a mail went out.
+    #[wasm_bindgen(js_name = resendVerification)]
+    pub async fn resend_verification(&self, email: String) -> Result<(), JsValue> {
+        self.shared
+            .api
+            .resend_verification(&email)
+            .await
+            .map_err(from_sync)
+    }
+
     /// `POST /v1/auth/verify-email`.
     #[wasm_bindgen(js_name = verifyEmail)]
     pub async fn verify_email(&self, token: String) -> Result<(), JsValue> {
@@ -503,6 +514,22 @@ impl NetKittyClient {
         *self.shared.registration.borrow_mut() = None;
         *self.shared.recovery.borrow_mut() = None;
         *self.shared.password_change.borrow_mut() = None;
+    }
+
+    /// `password` or `password_and_secret_key`, from what this session signed in with, or
+    /// `null` when locked. Default change-password and recovery to this, because choosing
+    /// `password` for a secret key account takes the key off it.
+    #[wasm_bindgen(js_name = accountSecurity)]
+    pub fn account_security(&self) -> Option<String> {
+        let session = self.shared.session.borrow().clone()?;
+        let store = session.store();
+        let pin = store.kdf_pin()?;
+        let mode = if pin.uses_secret_key() {
+            "password_and_secret_key"
+        } else {
+            "password"
+        };
+        Some(mode.to_owned())
     }
 
     #[wasm_bindgen(js_name = isUnlocked)]

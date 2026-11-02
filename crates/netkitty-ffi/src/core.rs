@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use futures::channel::oneshot;
 use netkitty_crypto::{
-    AccountKey, KdfParams, KdfPin, RecoveryCode, SecretKey, check_password_strength,
+    AccountKey, KdfParams, KdfPin, RecoveryCode, SecretKey, check_password_strength, random_uuid,
 };
 use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
 use netkitty_ssh::{
@@ -67,6 +67,9 @@ pub struct NetKittyCore {
 #[derive(uniffi::Object)]
 pub struct PendingRegistration {
     email: String,
+    /// Set when this device has no vault yet. It gets one under this key when the
+    /// registration goes through, so walking away leaves nothing behind.
+    new_account_key: Mutex<Option<AccountKey>>,
     prepared: Mutex<Option<PreparedRegistration>>,
 }
 
@@ -682,6 +685,8 @@ impl NetKittyCore {
         let remote = inner.remote();
         let store = inner.store();
         let vaults = store.vaults()?;
+        let email = store.email()?;
+        let pin = store.kdf_pin()?;
         let (mut pending, mut needing_update, mut conflicts) = (0, 0, 0);
         for vault in &vaults {
             pending += store.pending(&vault.id)?.len() as u64;
@@ -694,6 +699,17 @@ impl NetKittyCore {
                 needing_update += (read_only + session.unreadable().len()) as u64;
             }
         }
+        let held = email
+            .as_deref()
+            .is_some_and(|email| matches!(inner.held_secret_key(email), Ok(Some(_))));
+        let security = match (held, pin) {
+            (true, _) => Some(AccountSecurity::PasswordAndSecretKey),
+            (false, Some(pin)) if pin.uses_secret_key() => {
+                Some(AccountSecurity::PasswordAndSecretKey)
+            }
+            (false, Some(_)) => Some(AccountSecurity::Password),
+            (false, None) => None,
+        };
         Ok(CoreStatus {
             has_vault: !vaults.is_empty(),
             unlocked: store.is_unlocked(),
@@ -702,6 +718,7 @@ impl NetKittyCore {
             email: store.email()?,
             server_url: remote.api.server().as_str().to_owned(),
             device_id: store.device_id().to_string(),
+            security,
             pending_items: pending,
             items_needing_update: needing_update,
             conflicts,
@@ -768,7 +785,8 @@ impl NetKittyCore {
     /// only then call `complete_registration`.
     ///
     /// A device with a local vault keeps it: the same keys are wrapped for the server,
-    /// nothing is re-encrypted, and `sync_now` uploads it.
+    /// nothing is re-encrypted, and `sync_now` uploads it. A device with none gets one when
+    /// `complete_registration` goes through, so dropping the object undoes everything.
     ///
     /// A vault that already belongs to an account fails with
     /// [`CoreError::LocalVaultExists`], signed in or not. That is the same error as signing
@@ -784,12 +802,13 @@ impl NetKittyCore {
         let inner = self.inner.clone();
         on_runtime(async move {
             let password = Zeroizing::new(password);
-            inner.store().check_can_register()?;
-            inner.ensure_local_vault()?;
-            let (account_id, account_key) = {
+            let (account_id, account_key, new_account) = {
                 let store = inner.store();
-                let id = store.account_id()?.ok_or(CoreError::NotInitialized)?;
-                (id, store.account_key()?)
+                store.check_can_register()?;
+                match store.account_id()? {
+                    Some(id) => (id, store.account_key()?, false),
+                    None => (random_uuid()?, AccountKey::generate()?, true),
+                }
             };
             let prepared = prepare_registration(
                 account_id,
@@ -804,6 +823,7 @@ impl NetKittyCore {
             )?;
             Ok(Arc::new(PendingRegistration {
                 email,
+                new_account_key: Mutex::new(new_account.then_some(account_key)),
                 prepared: Mutex::new(Some(prepared)),
             }))
         })
@@ -826,7 +846,9 @@ impl NetKittyCore {
                 {
                     let store = inner.store();
                     store.check_can_register()?;
-                    if store.account_id()? != Some(current.account_id()) {
+                    let new_account = locked(&pending.new_account_key).is_some();
+                    let expected = (!new_account).then(|| current.account_id());
+                    if store.account_id()? != expected {
                         return Err(CoreError::InvalidInput {
                             reason: "the vault on this device changed, so prepare again".to_owned(),
                         });
@@ -846,10 +868,19 @@ impl NetKittyCore {
             };
             // The server has it now and the user holds the credentials, so whatever fails
             // from here on is fixed by signing in.
+            let new_account_key = locked(&pending.new_account_key).take();
             let marked = {
                 let mut store = inner.store();
-                store
-                    .mark_registered(remote.api.server().as_str(), &pending.email)
+                let created = match &new_account_key {
+                    Some(key) => store
+                        .create_local_as(prepared.account_id(), key)
+                        .map(|_| ()),
+                    None => Ok(()),
+                };
+                created
+                    .and_then(|()| {
+                        store.mark_registered(remote.api.server().as_str(), &pending.email)
+                    })
                     .and_then(|()| {
                         store.set_kdf_pin(&KdfPin::new(&pending.email, prepared.kdf().clone()))
                     })
@@ -858,13 +889,28 @@ impl NetKittyCore {
                 remote.api.clear_session();
                 return Err(CoreError::CredentialChangeUnknown { may_retry: false });
             }
+            let account_key_failure = new_account_key.and_then(|key| {
+                soft(
+                    inner
+                        .secrets
+                        .set(KEY_ACCOUNT.to_owned(), key.expose_secret().to_vec()),
+                )
+            });
             let key = prepared.issued().secret_key.as_ref();
+            let secret_key_failure = soft(inner.keep_secret_key(&pending.email, key));
             Ok(CredentialsCommitted {
                 verification_pending,
-                secret_store_failure: soft(inner.keep_secret_key(&pending.email, key)),
+                secret_store_failure: account_key_failure.or(secret_key_failure),
             })
         })
         .await
+    }
+
+    /// Asks for the verification mail again. This succeeds for any well-formed address, so
+    /// it does not say whether a mail went out. Limits are the server's: see `sync-protocol.md`.
+    pub async fn resend_verification(&self, email: String) -> Result<(), CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move { Ok(inner.remote().api.resend_verification(&email).await?) }).await
     }
 
     /// `POST /v1/auth/verify-email`, with the token from the verification mail.
@@ -921,6 +967,15 @@ impl NetKittyCore {
     /// account on another device. Bounds are still checked.
     pub fn accept_kdf_change(&self) -> Result<(), CoreError> {
         Ok(self.inner.store().clear_kdf_pin()?)
+    }
+
+    /// Forgets a secret key held for this account, for a device still holding one after the
+    /// account left secret key mode elsewhere. A held key is otherwise always used, so that
+    /// a server cannot talk a device out of it, which means this has to stay the user's
+    /// explicit choice and must never follow from anything a server said.
+    pub fn clear_secret_key(&self) -> Result<(), CoreError> {
+        let email = self.inner.account_email()?;
+        self.inner.secrets.delete(secret_key_name(&email))
     }
 
     /// Ends this device's session. The local vault stays usable offline.
@@ -1177,6 +1232,27 @@ impl NetKittyCore {
             .await?;
             inner.store().detach_from_server()?;
             inner.secrets.delete(secret_key_name(&email))
+        })
+        .await
+    }
+
+    /// Leaves the account behind and keeps every item, for a vault that is stranded: the
+    /// address was mistyped, verification lapsed, or the account was deleted elsewhere. The
+    /// device then has a local vault under a new account ID, and `prepare_registration` works
+    /// with any address. Signing in to an account is still [`CoreError::LocalVaultExists`],
+    /// because vaults do not merge. The unlocked vault is needed, and the secret key held
+    /// for the old account goes.
+    pub async fn detach_from_server(&self) -> Result<(), CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            inner.stop_live();
+            let email = inner.store().email()?;
+            inner.store().detach_keeping_vault()?;
+            inner.remote().api.clear_session();
+            if let Some(email) = email {
+                inner.secrets.delete(secret_key_name(&email))?;
+            }
+            Ok(())
         })
         .await
     }

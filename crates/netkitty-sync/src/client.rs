@@ -14,7 +14,7 @@ use crate::wire::{
     ChangesResponse, CreateVaultRequest, DeleteAccountRequest, DeviceInfo, InstanceInfo,
     InstanceLimits, LoginRequest, LoginResponse, PreloginRequest, PreloginResponse,
     RecoverCompleteRequest, RecoverRequest, RecoverResponse, RefreshRequest, RegisterResponse,
-    Registration, Tokens, TokensResponse, VaultList, VerifyEmailRequest,
+    Registration, ResendVerificationRequest, Tokens, TokensResponse, VaultList, VerifyEmailRequest,
 };
 use crate::{Result, ServerUrl, SyncError};
 
@@ -310,6 +310,20 @@ impl ApiClient {
     }
 
     /// `POST /v1/auth/verify-email`.
+    /// `POST /v1/auth/resend-verification`. It succeeds for any well-formed address, so it
+    /// says nothing about whether a mail went out.
+    pub async fn resend_verification(&self, email: &str) -> Result<()> {
+        self.anonymous(
+            Method::Post,
+            "/v1/auth/resend-verification",
+            &ResendVerificationRequest {
+                email: email.trim(),
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn verify_email(&self, token: &str) -> Result<()> {
         self.anonymous(
             Method::Post,
