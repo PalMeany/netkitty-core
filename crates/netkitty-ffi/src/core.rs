@@ -1441,7 +1441,13 @@ impl NetKittyCore {
     pub async fn detach_from_server(&self) -> Result<(), CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
+            if !inner.store().is_unlocked() {
+                return Err(CoreError::Locked);
+            }
             inner.stop_live();
+            // Best effort, as the server may well be why the vault is stranded. The session
+            // would otherwise stay up on the server until it expires.
+            let _ = inner.remote().api.logout().await;
             let email = inner.store().email()?;
             inner.store().detach_keeping_vault()?;
             inner.remote().api.clear_session();

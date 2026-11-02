@@ -1125,6 +1125,21 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+#[tokio::test]
+async fn detaching_ends_the_session_on_the_server_when_it_can() {
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    assert_eq!(fake.session_count(), 1);
+    app.core.detach_from_server().await.unwrap();
+    assert_eq!(fake.session_count(), 0);
+
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    fake.lose_request_to("/v1/auth/logout");
+    app.core.detach_from_server().await.unwrap();
+    assert!(!app.core.status().unwrap().signed_in, "it still detaches");
+}
+
 /// `status` runs on the caller's thread, where a `SecretStore` read could block on a prompt.
 #[tokio::test]
 async fn status_takes_the_mode_from_the_pin_and_leaves_the_secret_store_alone() {
