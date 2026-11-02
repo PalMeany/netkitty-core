@@ -719,8 +719,10 @@ impl<S: SyncStore> SyncEngine<S> {
                     .rebase(vault_id, &remote.id, remote.rev, remote.seq)
                     .map_err(store_error)?;
                 report.reuploaded += 1;
-                // Only a resync comes with the server's word that it lost something.
-                if !report.resynced {
+                // Only a resync comes with the server's word that it lost something. The pull
+                // from the cursor may have reported this one already.
+                let reported = report.refused.iter().any(|item| item.item_id == remote.id);
+                if !report.resynced && !reported {
                     report.refused.push(RefusedItem {
                         vault_id: *vault_id,
                         item_id: remote.id,

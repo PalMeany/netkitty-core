@@ -2510,6 +2510,30 @@ async fn the_daily_pull_during_a_pending_edit_is_not_a_replay() {
     assert_eq!(report.pushed, 1);
 }
 
+/// The pull from the cursor sees it first and the daily pull again, and it is one replay.
+#[tokio::test]
+async fn a_replay_on_the_daily_pull_is_reported_once_and_sent_back() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("version 1");
+    first.sync().await;
+    second.sync().await;
+    let old = fake.item(&vault, &id).unwrap().payload.clone();
+    first.set_label(&id, "version 2");
+    first.sync().await;
+    second.sync().await;
+
+    fake.tamper_item(&vault, &id, false, &old);
+    second.store().set_last_full_pull_ms(&vault, 1).unwrap();
+    let report = second.sync().await;
+    assert!(report.reconciled);
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].reason, RefusalReason::Replay);
+    assert_eq!(report.reuploaded, 1);
+    assert_eq!(report.pushed, 1);
+}
+
 /// A real edit from elsewhere that lost to this one is still kept.
 #[tokio::test]
 async fn a_real_edit_during_a_pending_edit_is_still_a_conflict() {
