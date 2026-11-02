@@ -184,25 +184,9 @@ impl From<SyncError> for CoreError {
                 if api.code == ApiCode::InvalidCredentials {
                     return Self::WrongCredentials;
                 }
-                let code = match &api.code {
-                    ApiCode::InvalidRequest => "invalid_request",
-                    ApiCode::InvalidCredentials => "invalid_credentials",
-                    ApiCode::Unauthorized => "unauthorized",
-                    ApiCode::EmailNotVerified => "email_not_verified",
-                    ApiCode::Forbidden => "forbidden",
-                    ApiCode::RegistrationClosed => "registration_closed",
-                    ApiCode::NotFound => "not_found",
-                    ApiCode::Conflict => "conflict",
-                    ApiCode::ResyncRequired => "resync_required",
-                    ApiCode::QuotaExceeded => "quota_exceeded",
-                    ApiCode::RateLimited => "rate_limited",
-                    ApiCode::Internal => "internal",
-                    ApiCode::Other(other) => other.as_str(),
-                }
-                .to_owned();
                 Self::Server {
                     status: api.status,
-                    code,
+                    code: api.code.as_str().to_owned(),
                     message: api.message,
                     retry_after_secs: api.retry_after,
                 }

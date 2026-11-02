@@ -61,7 +61,9 @@ pub trait TransferDelegate: Send + Sync {
 #[uniffi::export(with_foreign)]
 pub trait SyncDelegate: Send + Sync {
     fn on_synced(&self, summary: SyncSummary);
-    fn on_sync_failed(&self, message: String);
+    /// `code` is a stable name to act on, such as `session_expired` or `network`, or the
+    /// server's own code. `message` is for people.
+    fn on_sync_failed(&self, code: String, message: String);
     fn on_live_state(&self, state: LiveState);
 }
 
@@ -73,7 +75,8 @@ impl SyncListener for DelegateListener {
     }
 
     fn sync_failed(&self, error: &SyncError) {
-        self.0.on_sync_failed(error.to_string());
+        self.0
+            .on_sync_failed(error.code().to_owned(), error.to_string());
     }
 
     fn mode_changed(&self, mode: LiveMode) {

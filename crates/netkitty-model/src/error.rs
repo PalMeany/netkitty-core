@@ -18,6 +18,18 @@ pub enum ModelError {
     Crypto(#[from] CryptoError),
 }
 
+impl ModelError {
+    /// A stable name for this error, for clients to act on.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::NotFound => "not_found",
+            Self::Crypto(crypto) => crypto.code(),
+            Self::Malformed(_) | Self::WrongKind => "invalid_input",
+        }
+    }
+}
+
 impl From<serde_json::Error> for ModelError {
     fn from(error: serde_json::Error) -> Self {
         use serde_json::error::Category;

@@ -32,3 +32,19 @@ pub enum CryptoError {
     #[error("password is too weak: {0}")]
     WeakPassword(&'static str),
 }
+
+impl CryptoError {
+    /// A stable name for this error, for clients to act on.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SecretKeyRequired => "secret_key_required",
+            Self::KdfOutOfBounds { .. } | Self::UnsupportedKdf => "kdf_rejected",
+            Self::WeakPassword(_) => "weak_password",
+            Self::Decrypt => "decrypt_failed",
+            Self::BadPadding => "bad_padding",
+            Self::InvalidEncoding | Self::InvalidLength => "invalid_input",
+            Self::UnknownEnvelopeVersion(_) | Self::TruncatedEnvelope => "invalid_envelope",
+            Self::Kdf | Self::Encrypt | Self::Rng => "internal",
+        }
+    }
+}

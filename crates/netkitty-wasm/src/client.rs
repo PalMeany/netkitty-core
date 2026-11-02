@@ -106,7 +106,11 @@ impl SyncListener for JsListener {
     }
 
     fn sync_failed(&self, error: &SyncError) {
-        self.emit("failed", "message", &error.to_string().into());
+        let event = Object::new();
+        let _ = Reflect::set(&event, &"type".into(), &"failed".into());
+        let _ = Reflect::set(&event, &"code".into(), &error.code().into());
+        let _ = Reflect::set(&event, &"message".into(), &error.to_string().into());
+        let _ = self.0.call1(&JsValue::NULL, &event);
     }
 
     fn mode_changed(&self, mode: LiveMode) {
@@ -736,8 +740,8 @@ impl NetKittyClient {
     }
 
     /// Keeps the vault current. `listener` receives `{ type: "synced", report }`,
-    /// `{ type: "failed", message }` and `{ type: "mode", mode }`, where `mode` is
-    /// `connected` or `polling`.
+    /// `{ type: "failed", code, message }` and `{ type: "mode", mode }`, where `mode` is
+    /// `connected` or `polling`. `code` is the same one a failed call throws with.
     #[wasm_bindgen(js_name = startLive)]
     pub fn start_live(&self, listener: Function) -> Result<(), JsValue> {
         let session = self.session()?;

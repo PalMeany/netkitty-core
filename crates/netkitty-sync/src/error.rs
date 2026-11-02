@@ -43,6 +43,24 @@ impl ApiCode {
             other => Self::Other(other.to_owned()),
         }
     }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidCredentials => "invalid_credentials",
+            Self::Unauthorized => "unauthorized",
+            Self::EmailNotVerified => "email_not_verified",
+            Self::Forbidden => "forbidden",
+            Self::RegistrationClosed => "registration_closed",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::ResyncRequired => "resync_required",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::RateLimited => "rate_limited",
+            Self::Internal => "internal",
+            Self::Other(other) => other,
+        }
+    }
 }
 
 /// A non-2xx response. `message` is for humans and never parsed.
@@ -101,6 +119,27 @@ pub enum SyncError {
 }
 
 impl SyncError {
+    /// A stable name for this error, for clients to act on. The message is for people.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Api(api) => api.code.as_str(),
+            Self::Transport(_) => "network",
+            Self::SessionExpired => "session_expired",
+            Self::NotSignedIn => "not_signed_in",
+            Self::VerificationPending => "verification_pending",
+            Self::InvalidServerUrl(_) => "invalid_server_url",
+            Self::NotNetKitty(_) => "not_netkitty",
+            Self::Protocol(_) => "protocol",
+            Self::WrongCredentials => "wrong_credentials",
+            Self::WrongRecoveryCode => "wrong_recovery_code",
+            Self::KdfChanged => "kdf_changed",
+            Self::CredentialChangeUnknown { .. } => "credential_change_unknown",
+            Self::Crypto(crypto) => crypto.code(),
+            Self::Model(model) => model.code(),
+            Self::Store(_) => "store",
+        }
+    }
+
     pub(crate) fn is_code(&self, code: &ApiCode) -> bool {
         matches!(self, Self::Api(error) if error.code == *code)
     }

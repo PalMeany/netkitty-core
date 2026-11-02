@@ -68,7 +68,7 @@ final class Transfer: TransferDelegate, @unchecked Sendable {
 
 final class Sync: SyncDelegate, @unchecked Sendable {
     func onSynced(summary: SyncSummary) {}
-    func onSyncFailed(message: String) {}
+    func onSyncFailed(code: String, message: String) {}
     func onLiveState(state: LiveState) {}
 }
 

@@ -2,6 +2,8 @@
 
 #![cfg(target_arch = "wasm32")]
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use js_sys::{Array, JSON, Reflect, Uint8Array};
@@ -10,6 +12,7 @@ use netkitty_sync::ServerUrl;
 use netkitty_sync::testing::FakeServer;
 use netkitty_wasm::*;
 use serde_json::{Value, json};
+use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::*;
 
@@ -982,4 +985,50 @@ async fn an_item_that_is_not_base64_is_refused_and_the_rest_load() {
     fake.add_raw_vault_row(json!({ "id": "not-a-uuid" }));
     let report = json_of(&second.sync().await.unwrap());
     assert_eq!(report["vaultsRefused"], 1);
+}
+
+#[wasm_bindgen_test]
+async fn the_failed_event_has_a_stable_code() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    let listener = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+        seen.borrow_mut().push(json_of(&event));
+    });
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "events@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    fake.fail_next(403, "forbidden", None);
+    web.start_live(
+        listener
+            .as_ref()
+            .unchecked_ref::<js_sys::Function>()
+            .clone(),
+    )
+    .unwrap();
+    for _ in 0..200 {
+        if !events.borrow().is_empty() {
+            break;
+        }
+        yield_to_loop().await;
+    }
+    web.stop_live();
+    let events = events.borrow();
+    let failed = events
+        .iter()
+        .find(|event| event["type"] == "failed")
+        .expect("a failed event");
+    assert_eq!(failed["code"], "forbidden");
+    assert!(failed["message"].is_string());
+}
+
+async fn yield_to_loop() {
+    let promise = js_sys::Promise::resolve(&JsValue::UNDEFINED);
+    wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
 }

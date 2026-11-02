@@ -563,6 +563,7 @@ async fn conflicts_are_listed_restored_and_dismissed() {
 #[derive(Default)]
 struct Delegate {
     synced: Mutex<Vec<SyncSummary>>,
+    failed: Mutex<Vec<String>>,
     states: Mutex<Vec<LiveState>>,
 }
 
@@ -570,7 +571,9 @@ impl SyncDelegate for Delegate {
     fn on_synced(&self, summary: SyncSummary) {
         self.synced.lock().unwrap().push(summary);
     }
-    fn on_sync_failed(&self, _message: String) {}
+    fn on_sync_failed(&self, code: String, _message: String) {
+        self.failed.lock().unwrap().push(code);
+    }
     fn on_live_state(&self, state: LiveState) {
         self.states.lock().unwrap().push(state);
     }
@@ -624,6 +627,18 @@ async fn live_sync_runs_in_the_background() {
     first.core.sync_now().await.unwrap();
     wait_until(|| second.core.list_hosts().unwrap().len() == 1).await;
     second.core.stop_live();
+}
+
+#[tokio::test]
+async fn a_failed_live_sync_says_which_failure_it_was() {
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::Password).await;
+    fake.fail_next(403, "forbidden", None);
+    let delegate = Arc::new(Delegate::default());
+    app.core.start_live(delegate.clone());
+    wait_until(|| !delegate.failed.lock().unwrap().is_empty()).await;
+    app.core.stop_live();
+    assert_eq!(delegate.failed.lock().unwrap()[0], "forbidden");
 }
 
 #[tokio::test]
