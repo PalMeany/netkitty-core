@@ -478,6 +478,7 @@ impl NetKittyClient {
                 account_id: prepared.account_id(),
                 account_key,
                 kdf: prepared.kdf().clone(),
+                used_secret_key: prepared.issued().secret_key.is_some(),
             };
             self.start_session(&email, device, outcome, None)
                 .map_err(|_| change_unknown(false))?;

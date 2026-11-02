@@ -1125,6 +1125,131 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+/// A secret key account leaving that mode, where the answer got lost. Rule 5 of Issuing
+/// credentials says that signing in settles it, so it has to work either way.
+#[tokio::test]
+async fn signing_in_settles_a_lost_answer_when_leaving_secret_key_mode() {
+    let fake = FakeServer::new();
+    let (app, address, _) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let pending = app
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    fake.lose_response_to(CHANGE_PASSWORD);
+    let error = app
+        .core
+        .complete_password_change(pending)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, CoreError::CredentialChangeUnknown { .. }));
+    let _ = app.core.logout().await;
+
+    login(&app, &address, NEW_PASSWORD).await.unwrap();
+    assert!(
+        !app.secrets
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("secret_key."))
+    );
+    assert_eq!(
+        app.core.status().unwrap().security,
+        Some(AccountSecurity::Password)
+    );
+}
+
+#[tokio::test]
+async fn a_change_that_never_arrived_leaves_the_old_credentials_working() {
+    let fake = FakeServer::new();
+    let (app, address, _) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let pending = app
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    fake.lose_request_to(CHANGE_PASSWORD);
+    let error = app
+        .core
+        .complete_password_change(pending)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, CoreError::CredentialChangeUnknown { .. }));
+    let _ = app.core.logout().await;
+
+    login(&app, &address, PASSWORD).await.unwrap();
+    assert!(
+        app.secrets
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("secret_key."))
+    );
+}
+
+#[tokio::test]
+async fn signing_in_settles_a_lost_answer_when_recovering_into_password_mode() {
+    let fake = FakeServer::new();
+    let (app, address, issued) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let recovery = app
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+    app.core
+        .prepare_recovery(
+            recovery.clone(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    fake.lose_response_to(RECOVER_COMPLETE);
+    let error = app.core.complete_recovery(recovery).await.err().unwrap();
+    assert!(matches!(error, CoreError::CredentialChangeUnknown { .. }));
+    let _ = app.core.logout().await;
+
+    login(&app, &address, NEW_PASSWORD).await.unwrap();
+    assert!(
+        !app.secrets
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("secret_key."))
+    );
+}
+
+/// The exception must not become a way to talk a device out of its key.
+#[tokio::test]
+async fn a_server_clearing_the_flag_does_not_get_a_keyless_login() {
+    let fake = FakeServer::new();
+    let (app, address, _) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    let _ = app.core.logout().await;
+    let real = fake.requests();
+    let body = real
+        .iter()
+        .find(|request| request.path.ends_with("/v1/auth/register"))
+        .unwrap();
+    let mut kdf: serde_json::Value = serde_json::from_str(&body.body).unwrap();
+    kdf["kdf"]["secret_key"] = json!(false);
+    fake.override_prelogin(Some(kdf["kdf"].clone()));
+    let error = login(&app, &address, PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::KdfChanged), "{error}");
+}
+
 #[tokio::test]
 async fn a_failed_live_sync_says_which_failure_it_was() {
     let fake = FakeServer::new();

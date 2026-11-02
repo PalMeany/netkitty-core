@@ -223,7 +223,10 @@ first, and send them second:
    `202` as any other registration when verification is on. Other causes get the same
    refusals, such as an expired token, so after an unknown outcome a refusal proves
    nothing either: the user signs in with the credentials they saved, and if that is
-   refused, starts over with the old ones.
+   refused, starts over with the old ones. Signing in has to work for that, including after
+   leaving secret key mode: the device still holds the key, so if the server offers the very
+   `kdf` this device sent, with `secret_key: false`, it leaves the key out. Whichever
+   credentials are in force then sign in, and the device drops the key once that succeeds.
 6. On success, the device holds the secret key the account uses now, and no other. A
    held key is always mixed in at sign-in, so one left over from secret key mode has to
    be deleted. A failed write to the `SecretStore` at this point is reported and is not

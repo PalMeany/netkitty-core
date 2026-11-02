@@ -270,6 +270,7 @@ impl Inner {
             account_id,
             account_key,
             kdf,
+            ..
         } = outcome;
         let mut store = self.store();
         store.adopt_account(*account_id, account_key)?;
@@ -999,8 +1000,10 @@ impl NetKittyCore {
                 remote.api.clear_session();
                 return Err(error);
             }
-            if let Some(key) = &held {
-                inner.store_secret_key(&email, key)?;
+            match &held {
+                Some(key) if outcome.used_secret_key => inner.store_secret_key(&email, key)?,
+                Some(_) => inner.secrets.delete(secret_key_name(&email))?,
+                None => {}
             }
             Ok(())
         })

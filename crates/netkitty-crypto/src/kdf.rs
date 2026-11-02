@@ -114,6 +114,18 @@ impl KdfPin {
         self.email != normalize_email(email) || self.accepted.contains(kdf)
     }
 
+    /// Whether `kdf` is the newest set this device put in force itself, and has no secret key.
+    /// Only then may a held key be left out. It covers a device that left secret key mode
+    /// and lost the answer: it still holds the key, and using it would refuse every
+    /// password. A server cannot get here by clearing the flag, since the whole object has
+    /// to match, and the entry has to be the newest, so that a move into secret key mode
+    /// with its outcome unknown does not send a password-only `auth_key` for the new password.
+    pub fn is_own_keyless(&self, email: &str, kdf: &KdfParams) -> bool {
+        !kdf.secret_key
+            && self.email == normalize_email(email)
+            && self.accepted.last().is_some_and(|newest| newest == kdf)
+    }
+
     /// Whether the account uses a secret key, as far as this device saw at its last sign-in
     /// or registration. It came with parameters that opened the account, so this is more
     /// than the server's word.
@@ -260,6 +272,24 @@ mod tests {
         pin.expect(other.clone());
         assert!(pin.allows("user@example.com", &other));
         assert!(pin.allows("user@example.com", &params()));
+    }
+
+    #[test]
+    fn only_the_newest_keyless_entry_lets_a_held_key_go() {
+        let keyed = KdfParams {
+            salt: vec![2; 16],
+            secret_key: true,
+            ..params()
+        };
+        let mut leaving = KdfPin::new("user@example.com", keyed.clone());
+        leaving.expect(params());
+        assert!(leaving.is_own_keyless("USER@example.com", &params()));
+        assert!(!leaving.is_own_keyless("user@example.com", &keyed));
+        assert!(!leaving.is_own_keyless("other@example.com", &params()));
+
+        let mut entering = KdfPin::new("user@example.com", params());
+        entering.expect(keyed);
+        assert!(!entering.is_own_keyless("user@example.com", &params()));
     }
 
     #[test]

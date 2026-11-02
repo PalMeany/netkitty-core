@@ -44,6 +44,9 @@ pub struct LoginOutcome {
     pub account_key: AccountKey,
     /// The parameters that opened the account, for the device to pin.
     pub kdf: KdfParams,
+    /// Whether a secret key went into this. Without one, a key the device holds is left over
+    /// from secret key mode and has to go.
+    pub used_secret_key: bool,
 }
 
 /// Kept between the two recovery steps. Dropping it abandons the recovery.
@@ -193,6 +196,17 @@ async fn pinned_kdf(api: &ApiClient, email: &str, pin: Option<&KdfPin>) -> Resul
     }
 }
 
+/// The key to mix in. A held key is always used, whatever the server's flag says, unless
+/// the pin shows that this device itself left secret key mode with these very parameters.
+fn key_to_use<'a>(
+    email: &str,
+    kdf: &KdfParams,
+    held: Option<&'a SecretKey>,
+    pin: Option<&KdfPin>,
+) -> Option<&'a SecretKey> {
+    held.filter(|_| !pin.is_some_and(|pin| pin.is_own_keyless(email, kdf)))
+}
+
 /// Signs in and unwraps the account key.
 ///
 /// `held_secret_key` is the key this device holds for the account, if any, and it is used
@@ -213,7 +227,8 @@ pub async fn login(
 ) -> Result<LoginOutcome> {
     let email = email.trim();
     let kdf = pinned_kdf(api, email, pin).await?;
-    let master = derive_login_keys(password, email, &kdf, held_secret_key)?;
+    let key = key_to_use(email, &kdf, held_secret_key, pin);
+    let master = derive_login_keys(password, email, &kdf, key)?;
     let response = api
         .login(email, master.auth_key()?.to_b64(), device)
         .await?;
@@ -225,6 +240,7 @@ pub async fn login(
             account_id: response.account_id,
             account_key,
             kdf,
+            used_secret_key: key.is_some(),
         }),
         Err(_) => {
             // Without the account key this session is useless, so do not keep it.
@@ -341,7 +357,8 @@ pub async fn prepare_password_change(
     check_strength(new_password, new_mode)?;
     let email = email.trim();
     let current_kdf = pinned_kdf(api, email, kdf_pin).await?;
-    let current = derive_login_keys(current_password, email, &current_kdf, held_secret_key)?;
+    let key = key_to_use(email, &current_kdf, held_secret_key, kdf_pin);
+    let current = derive_login_keys(current_password, email, &current_kdf, key)?;
 
     let (secret_key, generated) = match (new_mode, held_secret_key) {
         (SecurityMode::Password, _) => (None, false),
@@ -388,7 +405,8 @@ pub async fn delete_account(
 ) -> Result<()> {
     let email = email.trim();
     let kdf = pinned_kdf(api, email, kdf_pin).await?;
-    let master = derive_login_keys(password, email, &kdf, held_secret_key)?;
+    let key = key_to_use(email, &kdf, held_secret_key, kdf_pin);
+    let master = derive_login_keys(password, email, &kdf, key)?;
     api.delete_account(master.auth_key()?.to_b64()).await
 }
 
@@ -521,5 +539,6 @@ pub async fn commit_recovery(
         account_id: ticket.account_id,
         account_key: ticket.account_key.duplicate(),
         kdf: prepared.kdf.clone(),
+        used_secret_key: prepared.issued.secret_key.is_some(),
     })
 }
