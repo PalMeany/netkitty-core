@@ -66,6 +66,8 @@ impl fmt::Debug for SftpClient {
 /// Unicode's `Cf` characters, which draw nothing or reorder what is drawn, and the line and
 /// paragraph separators. `a\u{202e}txt.exe` shows as `aexe.txt`, so a name holding one does
 /// not say what it is. `char` has no method for these, so this is the table from Unicode 16.
+/// The joiners U+200C and U+200D are left out: Persian words and emoji sequences need them, and
+/// they cannot reorder a name.
 fn is_format_character(character: char) -> bool {
     matches!(
         character as u32,
@@ -76,7 +78,8 @@ fn is_format_character(character: char) -> bool {
             | 0x890..=0x891
             | 0x8E2
             | 0x180E
-            | 0x200B..=0x200F
+            | 0x200B
+            | 0x200E..=0x200F
             | 0x2028..=0x202E
             | 0x2060..=0x2064
             | 0x2066..=0x206F

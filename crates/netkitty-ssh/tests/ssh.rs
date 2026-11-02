@@ -1120,6 +1120,31 @@ async fn hostile_names_are_flagged_and_cannot_be_downloaded() {
         .unwrap();
 }
 
+/// Joiners shape Persian words and emoji, and cannot reorder a name.
+#[tokio::test]
+async fn names_with_joiners_are_ordinary_files() {
+    let server = TestServer::start("host_a").await;
+    let names = ["می\u{200c}خواهم.txt", "\u{1f9d1}\u{200d}\u{1f4bb}.txt"];
+    for name in names {
+        std::fs::write(server.root.join(name), b"fine").unwrap();
+    }
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+
+    let listing = sftp.list("/").await.unwrap();
+
+    assert_eq!(listing.len(), names.len());
+    let local = tempfile::tempdir().unwrap();
+    for entry in &listing {
+        assert!(!entry.unsafe_name, "{:?}", entry.name);
+        let target = local.path().join(&entry.name);
+        sftp.download(&entry.path, &target, &no_progress(), &CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fine");
+    }
+}
+
 #[tokio::test]
 async fn a_path_with_a_dot_component_is_refused() {
     let server = TestServer::start("host_a").await;

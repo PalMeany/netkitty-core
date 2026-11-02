@@ -109,7 +109,9 @@ links keep the old content, the owner becomes the signed-in user, and ACLs and e
 attributes are not carried over. A folder that allows no new files fails with a message saying so,
 even if the file itself is writable, because writing in place could leave half a file behind. A
 name with a control or Unicode format character is listed with `unsafe_name` and cannot be
-downloaded, which also covers legitimate names using a zero-width joiner.
+downloaded. The zero-width joiners U+200C and U+200D are allowed, because Persian words and emoji
+sequences need them and they cannot reorder a name. Tag characters stay refused, so a few
+regional flag emoji in file names are refused too.
 
 An account usually has one vault, and has two when a second device signed in before the first
 had uploaded. Reads cover every vault. New items go to the lowest ID among the vaults the
