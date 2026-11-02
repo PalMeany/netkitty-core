@@ -47,9 +47,11 @@ CREATE INDEX conflicts_item ON conflicts (vault_id, item_id);
 ";
 
 /// `base_hlc` is the version a pending edit was based on, so that a replay of it can be told
-/// from a real edit made elsewhere.
+/// from a real edit made elsewhere. `local_lost` says which side a conflict kept. Rows from
+/// before it default to this device's write, which is how most of them came about.
 const SCHEMA_V2: &str = "
 ALTER TABLE items ADD COLUMN base_hlc TEXT;
+ALTER TABLE conflicts ADD COLUMN local_lost INTEGER NOT NULL DEFAULT 1;
 ";
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {

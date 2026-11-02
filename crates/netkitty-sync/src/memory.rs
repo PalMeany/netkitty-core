@@ -51,6 +51,13 @@ struct SavedConflict {
     #[serde(with = "b64::serde_bytes")]
     payload: Vec<u8>,
     recorded_at_ms: u64,
+    /// States from before this say nothing, and most of them were this device's own write.
+    #[serde(default = "local_lost_by_default")]
+    local_lost: bool,
+}
+
+fn local_lost_by_default() -> bool {
+    true
 }
 
 /// A serializable snapshot of a [`MemoryStore`]: envelopes and cursors only, so the web
@@ -188,6 +195,7 @@ impl MemoryStore {
                     winning_rev: conflict.winning_rev,
                     payload: conflict.payload,
                     recorded_at_ms: conflict.recorded_at_ms,
+                    local_lost: conflict.local_lost,
                 })
                 .collect();
             let highest = conflicts.iter().map(|c| c.conflict_id).max().unwrap_or(0);
@@ -250,6 +258,7 @@ impl MemoryStore {
                         winning_rev: conflict.winning_rev,
                         payload: conflict.payload.clone(),
                         recorded_at_ms: conflict.recorded_at_ms,
+                        local_lost: conflict.local_lost,
                     })
                     .collect(),
             })
@@ -675,6 +684,7 @@ impl SyncStore for MemoryStore {
             winning_rev,
             payload: loser.payload.clone(),
             recorded_at_ms,
+            local_lost: loser.dirty,
         });
         Ok(())
     }

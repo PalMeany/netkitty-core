@@ -240,12 +240,23 @@ pub enum LiveState {
     Polling,
 }
 
+/// Which version a conflict kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ConflictDirection {
+    /// This device's write lost and the edit from elsewhere is current. The kept version is
+    /// this device's write. Conflicts recorded before this field existed also say this.
+    LocalLost,
+    /// This device's write won, and the kept version is the edit from elsewhere.
+    RemoteLost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ConflictEntry {
     pub conflict_id: i64,
     pub item_id: String,
     pub kind: String,
     pub recorded_at_ms: u64,
+    pub direction: ConflictDirection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

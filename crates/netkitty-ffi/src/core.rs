@@ -32,10 +32,10 @@ use crate::records::{Meta, parse_item_id};
 use crate::runtime::{on_runtime, spawn};
 use crate::ssh::{CancelHandle, SavedForwards, SshConnection};
 use crate::{
-    AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictEntry, CoreError,
-    CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection, GroupRecord, HostRecord,
-    IdentityRecord, IssuedCredentials, KnownHostRecord, PortForwardRecord, PresentedHostKey,
-    ServerInfo, SnippetRecord, SshKeyFacts, SshKeyRecord, SyncSummary,
+    AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictDirection,
+    ConflictEntry, CoreError, CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection,
+    GroupRecord, HostRecord, IdentityRecord, IssuedCredentials, KnownHostRecord, PortForwardRecord,
+    PresentedHostKey, ServerInfo, SnippetRecord, SshKeyFacts, SshKeyRecord, SyncSummary,
 };
 
 /// The API client and engine for one server URL.
@@ -1452,6 +1452,11 @@ impl NetKittyCore {
                     item_id: conflict.item_id.to_string(),
                     kind: kept.kind.clone(),
                     recorded_at_ms: conflict.recorded_at_ms,
+                    direction: if conflict.local_lost {
+                        ConflictDirection::LocalLost
+                    } else {
+                        ConflictDirection::RemoteLost
+                    },
                 });
             }
         }

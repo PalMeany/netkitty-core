@@ -1125,6 +1125,45 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+/// Both ways a conflict can go on one device, so a client can say which version it kept.
+#[tokio::test]
+async fn a_conflict_says_which_side_lost() {
+    let fake = FakeServer::new();
+    let (first, address, _) = registered(&fake, AccountSecurity::Password).await;
+    let host = first
+        .core
+        .save_host(new_host("web", "web.test", 22))
+        .unwrap();
+    first.core.sync_now().await.unwrap();
+    let second = app(&fake);
+    login(&second, &address, PASSWORD).await.unwrap();
+    second.core.sync_now().await.unwrap();
+    let edit = |label: &str| HostRecord {
+        id: Some(host.clone()),
+        ..new_host(label, "web.test", 22)
+    };
+
+    // Edited here last, so the edit from elsewhere loses.
+    second.core.save_host(edit("there")).unwrap();
+    second.core.sync_now().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    first.core.save_host(edit("here")).unwrap();
+    first.core.sync_now().await.unwrap();
+    let rows = first.core.list_conflicts().unwrap();
+    assert_eq!(rows[0].direction, ConflictDirection::RemoteLost);
+    first.core.dismiss_conflict(rows[0].conflict_id).unwrap();
+
+    // Edited here first, so this device's write loses.
+    second.core.sync_now().await.unwrap();
+    first.core.save_host(edit("here again")).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    second.core.save_host(edit("there again")).unwrap();
+    second.core.sync_now().await.unwrap();
+    first.core.sync_now().await.unwrap();
+    let rows = first.core.list_conflicts().unwrap();
+    assert_eq!(rows[0].direction, ConflictDirection::LocalLost);
+}
+
 type Hook = Box<dyn Fn() + Send + Sync>;
 
 /// Runs a hook the moment the answer to one request is back, while the flow that sent it

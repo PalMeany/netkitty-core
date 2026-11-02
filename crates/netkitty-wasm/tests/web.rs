@@ -1196,6 +1196,66 @@ async fn a_write_blocks_lock_until_it_is_exported_or_pushed() {
     assert!(!web.is_unlocked());
 }
 
+#[wasm_bindgen_test]
+async fn listings_name_saved_secrets_and_conflicts_hide_them() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "first");
+    web.prepare_registration(
+        "conflict-secrets@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    web.sync().await.unwrap();
+    let with = js(json!({ "label": "with", "username": "root", "password": "hunter2hunter2" }));
+    let id = web.create_item("identity".to_owned(), with).unwrap();
+    let without = js(json!({ "label": "without", "username": "root" }));
+    let bare = web.create_item("identity".to_owned(), without).unwrap();
+
+    let listed = json_of(&web.get_item(id.clone(), None).unwrap());
+    assert_eq!(listed["secrets"], json!(["password"]));
+    assert!(listed["data"].get("password").is_none());
+    assert!(!listed.to_string().contains("hunter2"));
+    let asked = json_of(&web.get_item(id.clone(), Some(true)).unwrap());
+    assert_eq!(asked["secrets"], json!(["password"]));
+    assert_eq!(asked["data"]["password"], json!("hunter2hunter2"));
+    let listed = json_of(&web.get_item(bare, None).unwrap());
+    assert_eq!(listed["secrets"], json!([]));
+    web.sync().await.unwrap();
+
+    // A second session edits the item first, so this one loses and keeps its own version.
+    let other = client(&fake, "second");
+    other
+        .login(
+            "conflict-secrets@example.com".to_owned(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    other.sync().await.unwrap();
+    let mine = js(json!({ "label": "mine", "username": "root" }));
+    web.update_item(id.clone(), mine).unwrap();
+    let theirs = js(json!({ "label": "theirs", "username": "root" }));
+    other.update_item(id.clone(), theirs).unwrap();
+    other.sync().await.unwrap();
+    web.sync().await.unwrap();
+
+    let rows = web.conflicts(None).unwrap();
+    assert_eq!(rows.length(), 1);
+    let row = json_of(&rows.get(0));
+    assert_eq!(row["direction"], json!("local_lost"));
+    assert_eq!(row["secrets"], json!(["password"]));
+    assert!(row["data"].get("password").is_none());
+    assert!(!row.to_string().contains("hunter2"));
+    let asked = json_of(&web.conflicts(Some(true)).unwrap().get(0));
+    assert_eq!(asked["data"]["password"], json!("hunter2hunter2"));
+}
+
 /// Locks the moment the answer to one request is back, while the flow that sent it still
 /// waits for it, as a tab going idle would.
 struct LockOnReply {

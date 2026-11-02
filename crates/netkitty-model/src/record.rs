@@ -31,7 +31,7 @@ impl fmt::Debug for ItemRecord {
     }
 }
 
-/// A local version that lost a conflict, kept so that it is not silently lost.
+/// A version that lost a conflict, kept so that it is not silently lost.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConflictRecord {
     pub conflict_id: i64,
@@ -42,6 +42,8 @@ pub struct ConflictRecord {
     pub winning_rev: u64,
     pub payload: Vec<u8>,
     pub recorded_at_ms: u64,
+    /// This device's own write lost. Otherwise it won, and this is the edit from elsewhere.
+    pub local_lost: bool,
 }
 
 impl fmt::Debug for ConflictRecord {
@@ -51,6 +53,7 @@ impl fmt::Debug for ConflictRecord {
             .field("item_id", &self.item_id)
             .field("base_rev", &self.base_rev)
             .field("winning_rev", &self.winning_rev)
+            .field("local_lost", &self.local_lost)
             .finish_non_exhaustive()
     }
 }

@@ -935,8 +935,9 @@ impl Store {
         winning_rev: u64,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO conflicts (vault_id, item_id, base_rev, winning_rev, payload, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO conflicts (vault_id, item_id, base_rev, winning_rev, payload, recorded_at,
+                                    local_lost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 vault_id.to_string(),
                 loser.id.to_string(),
@@ -944,6 +945,7 @@ impl Store {
                 winning_rev as i64,
                 loser.payload,
                 (self.now_ms)() as i64,
+                loser.dirty,
             ],
         )?;
         Ok(())
@@ -951,7 +953,7 @@ impl Store {
 
     pub fn conflicts(&self, vault_id: &Uuid) -> Result<Vec<ConflictRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, item_id, base_rev, winning_rev, payload, recorded_at
+            "SELECT id, item_id, base_rev, winning_rev, payload, recorded_at, local_lost
              FROM conflicts WHERE vault_id = ?1 ORDER BY id",
         )?;
         let rows = statement.query_map([vault_id.to_string()], |row| {
@@ -962,10 +964,12 @@ impl Store {
                 row.get::<_, i64>(3)?,
                 row.get::<_, Vec<u8>>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })?;
         rows.map(|row| {
-            let (conflict_id, item_id, base_rev, winning_rev, payload, recorded_at) = row?;
+            let (conflict_id, item_id, base_rev, winning_rev, payload, recorded_at, local_lost) =
+                row?;
             Ok(ConflictRecord {
                 conflict_id,
                 item_id: parse_uuid(&item_id)?,
@@ -973,6 +977,7 @@ impl Store {
                 winning_rev: winning_rev as u64,
                 payload,
                 recorded_at_ms: recorded_at as u64,
+                local_lost,
             })
         })
         .collect()

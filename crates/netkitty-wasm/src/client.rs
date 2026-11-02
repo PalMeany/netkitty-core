@@ -219,18 +219,32 @@ fn secret_fields(kind: &str) -> &'static [&'static str] {
     }
 }
 
-fn item_to_js(id: &Uuid, item: &Item, include_secrets: bool) -> Result<JsValue, JsValue> {
+/// `data` as it may reach JS, and the names of the secret fields the item holds. The names
+/// say that a value is there, and nothing about it.
+fn visible_data(item: &Item, include_secrets: bool) -> (serde_json::Value, Vec<&'static str>) {
+    let fields = secret_fields(&item.kind);
+    let held = fields
+        .iter()
+        .copied()
+        .filter(|field| item.data.get(*field).is_some_and(|value| !value.is_null()))
+        .collect();
     let mut data = item.data.clone();
-    if !include_secrets && let Some(fields) = data.as_object_mut() {
-        for field in secret_fields(&item.kind) {
-            fields.remove(*field);
+    if !include_secrets && let Some(data) = data.as_object_mut() {
+        for field in fields {
+            data.remove(*field);
         }
     }
+    (data, held)
+}
+
+fn item_to_js(id: &Uuid, item: &Item, include_secrets: bool) -> Result<JsValue, JsValue> {
+    let (data, secrets) = visible_data(item, include_secrets);
     let value = serde_json::json!({
         "id": id.to_string(),
         "kind": item.kind,
         "readOnly": item.is_read_only(),
         "hlc": item.hlc,
+        "secrets": secrets,
         "data": data,
     });
     to_js(&value)
@@ -934,12 +948,14 @@ impl NetKittyClient {
         }
     }
 
-    /// Visible items as `{ id, kind, readOnly, hlc, data }`, optionally of one kind.
+    /// Visible items as `{ id, kind, readOnly, hlc, secrets, data }`, optionally of one kind.
     /// `readOnly` items came from a newer version, so show them with a prompt to update.
     /// Unknown kinds and deletions never appear.
     ///
     /// `data` leaves out private keys, their passphrases and identity passwords unless
-    /// `include_secrets` is set, so that listing a vault does not put them in JS.
+    /// `include_secrets` is set, so that listing a vault does not put them in JS. `secrets`
+    /// names those of them that are saved, as in `["password"]`, either way. It says nothing
+    /// about a value, not even its length.
     pub fn items(
         &self,
         kind: Option<String>,
@@ -1064,8 +1080,14 @@ impl NetKittyClient {
         Ok(count)
     }
 
-    /// Kept versions that lost a conflict, as `{ conflictId, itemId, recordedAtMs, data }`.
-    pub fn conflicts(&self) -> Result<Array, JsValue> {
+    /// Kept versions that lost a conflict, as
+    /// `{ conflictId, itemId, recordedAtMs, kind, direction, secrets, data }`. `direction` is
+    /// `local_lost` when this device's write lost, and `remote_lost` when it won and the kept
+    /// version is the edit from elsewhere.
+    ///
+    /// Secrets stay out of `data` as in `items`, unless `include_secrets` is set, and
+    /// `secrets` names the ones the kept version holds.
+    pub fn conflicts(&self, include_secrets: Option<bool>) -> Result<Array, JsValue> {
         let session = self.session()?;
         let vaults = session.vaults()?;
         let store = session.store();
@@ -1078,12 +1100,15 @@ impl NetKittyClient {
                 let kept = store
                     .open_conflict(&vault, conflict)
                     .map_err(|reason| coded("store", &reason))?;
+                let (data, secrets) = visible_data(&kept, include_secrets.unwrap_or(false));
                 let value = serde_json::json!({
                     "conflictId": conflict.conflict_id,
                     "itemId": conflict.item_id.to_string(),
                     "recordedAtMs": conflict.recorded_at_ms,
                     "kind": kept.kind,
-                    "data": kept.data,
+                    "direction": if conflict.local_lost { "local_lost" } else { "remote_lost" },
+                    "secrets": secrets,
+                    "data": data,
                 });
                 result.push(&JSON::parse(&value.to_string())?);
             }
