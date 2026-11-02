@@ -2410,3 +2410,141 @@ async fn a_refused_secret_store_write_after_a_recovery_is_reported_and_loses_not
             .unwrap();
     }
 }
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn dynamic_forward(host_id: &str, bind_port: u16) -> PortForwardRecord {
+    PortForwardRecord {
+        id: None,
+        label: "socks".to_owned(),
+        host_id: host_id.to_owned(),
+        kind: "dynamic".to_owned(),
+        bind_address: "127.0.0.1".to_owned(),
+        bind_port,
+        dest_address: None,
+        dest_port: None,
+        read_only: false,
+        extra_json: String::new(),
+    }
+}
+
+async fn connected(app: &App, host_id: &str) -> Arc<SshConnection> {
+    app.core
+        .connect_host(
+            host_id.to_owned(),
+            Prompt::allowing(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_forward_saved_after_connecting_starts() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+    let connection = connected(&app, &host_id).await;
+
+    let id = app
+        .core
+        .save_port_forward(dynamic_forward(&host_id, 0))
+        .unwrap();
+    let forward = connection.start_saved_forward(id.clone()).await.unwrap();
+    assert_ne!(forward.port(), 0);
+    forward.stop().await.unwrap();
+
+    app.core.delete_item(id.clone()).unwrap();
+    assert!(matches!(
+        connection.start_saved_forward(id).await,
+        Err(CoreError::NotFound)
+    ));
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_edited_forward_starts_as_it_is_now() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+    let id = app
+        .core
+        .save_port_forward(dynamic_forward(&host_id, free_port()))
+        .unwrap();
+    let connection = connected(&app, &host_id).await;
+
+    let new_port = free_port();
+    let mut edited = app.core.list_port_forwards().unwrap().remove(0);
+    edited.bind_port = new_port;
+    app.core.save_port_forward(edited).unwrap();
+
+    let forward = connection.start_saved_forward(id).await.unwrap();
+    assert_eq!(forward.port(), new_port);
+    forward.stop().await.unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_forward_needs_the_vault_unlocked() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+    let id = app
+        .core
+        .save_port_forward(dynamic_forward(&host_id, 0))
+        .unwrap();
+    let connection = connected(&app, &host_id).await;
+
+    app.core.lock();
+    assert!(matches!(
+        connection.start_saved_forward(id).await,
+        Err(CoreError::Locked)
+    ));
+    assert!(!connection.is_closed(), "locking leaves the session alone");
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_this_hosts_saved_forwards_start() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+    let other_host = app.core.save_host(new_host("other", "h", 22)).unwrap();
+    let elsewhere = app
+        .core
+        .save_port_forward(dynamic_forward(&other_host, 0))
+        .unwrap();
+    let connection = connected(&app, &host_id).await;
+
+    assert!(matches!(
+        connection.start_saved_forward(elsewhere.clone()).await,
+        Err(CoreError::NotFound)
+    ));
+    connection.close().await.unwrap();
+
+    let direct = app
+        .core
+        .connect_direct(
+            DirectConnection {
+                password: Some(SSH_PASSWORD.to_owned()),
+                ..direct_to(server.address.port())
+            },
+            Prompt::allowing(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        direct.start_saved_forward(elsewhere).await,
+        Err(CoreError::NotFound)
+    ));
+    direct.close().await.unwrap();
+}

@@ -26,7 +26,7 @@ use crate::foreign::{
 };
 use crate::records::{Meta, parse_item_id};
 use crate::runtime::{on_runtime, spawn};
-use crate::ssh::{CancelHandle, SshConnection};
+use crate::ssh::{CancelHandle, SavedForwards, SshConnection};
 use crate::{
     AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictEntry, CoreError,
     CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection, GroupRecord, HostRecord,
@@ -372,15 +372,18 @@ impl Inner {
         .await?)
     }
 
-    fn saved_forwards(&self, host_id: Uuid) -> Vec<(Uuid, PortForward)> {
-        self.items()
-            .unwrap_or_default()
+    /// A `port_forward` item of `host_id`, read now rather than at connect time, so that
+    /// one saved or edited since then counts.
+    fn saved_forward(&self, host_id: Uuid, id: Uuid) -> Result<PortForward, CoreError> {
+        self.items()?
             .into_iter()
-            .filter_map(|(id, _, data)| match data {
-                ItemData::PortForward(forward) if forward.host_id == host_id => Some((id, forward)),
+            .find_map(|(found, _, data)| match data {
+                ItemData::PortForward(forward) if found == id && forward.host_id == host_id => {
+                    Some(forward)
+                }
                 _ => None,
             })
-            .collect()
+            .ok_or(CoreError::NotFound)
     }
 }
 
@@ -1375,7 +1378,10 @@ impl NetKittyCore {
             }
             let host_id = parse_item_id(&host_id)?;
             let options = inner.connect_options(host_id)?;
-            let saved = inner.saved_forwards(host_id);
+            let saved: SavedForwards = {
+                let inner = inner.clone();
+                Box::new(move |id| inner.saved_forward(host_id, id))
+            };
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;
@@ -1418,7 +1424,8 @@ impl NetKittyCore {
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;
-            Ok(Arc::new(SshConnection::new(session, Vec::new())))
+            let no_saved_host: SavedForwards = Box::new(|_| Err(CoreError::NotFound));
+            Ok(Arc::new(SshConnection::new(session, no_saved_host)))
         })
         .await
     }

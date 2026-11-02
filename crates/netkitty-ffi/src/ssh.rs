@@ -11,12 +11,15 @@ use crate::foreign::{TerminalDelegate, TransferDelegate};
 use crate::runtime::{on_runtime, spawn};
 use crate::{CoreError, RemoteEntry};
 
+/// Reads a `port_forward` item of this connection's host from the vault.
+pub(crate) type SavedForwards =
+    Box<dyn Fn(Uuid) -> Result<netkitty_model::PortForward, CoreError> + Send + Sync>;
+
 /// An authenticated SSH connection.
 #[derive(uniffi::Object)]
 pub struct SshConnection {
     session: Arc<Session>,
-    /// `port_forward` items saved for this host, resolved at connect time.
-    saved_forwards: Vec<(Uuid, netkitty_model::PortForward)>,
+    saved_forwards: SavedForwards,
 }
 
 /// A running shell. Output goes to the [`TerminalDelegate`] passed to `open_terminal`.
@@ -85,10 +88,7 @@ impl Drop for PortForwardHandle {
 }
 
 impl SshConnection {
-    pub(crate) fn new(
-        session: Session,
-        saved_forwards: Vec<(Uuid, netkitty_model::PortForward)>,
-    ) -> Self {
+    pub(crate) fn new(session: Session, saved_forwards: SavedForwards) -> Self {
         Self {
             session: Arc::new(session),
             saved_forwards,
@@ -224,19 +224,16 @@ impl SshConnection {
         .await
     }
 
-    /// Starts a `port_forward` item saved for this host. A kind from a newer version
-    /// fails with [`CoreError::ReadOnly`].
+    /// Starts a `port_forward` item saved for this host, as it is in the vault now. That
+    /// fails with [`CoreError::Locked`] while the vault is locked, and with
+    /// [`CoreError::NotFound`] for an item of another host or a connection with no saved
+    /// host. A kind from a newer version fails with [`CoreError::ReadOnly`].
     pub async fn start_saved_forward(
         &self,
         forward_id: String,
     ) -> Result<Arc<PortForwardHandle>, CoreError> {
         let id = crate::records::parse_item_id(&forward_id)?;
-        let saved = self
-            .saved_forwards
-            .iter()
-            .find(|(saved_id, _)| *saved_id == id)
-            .map(|(_, forward)| forward.clone())
-            .ok_or(CoreError::NotFound)?;
+        let saved = (self.saved_forwards)(id)?;
         let session = self.session.clone();
         on_runtime(async move {
             use netkitty_model::ForwardKind;
