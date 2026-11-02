@@ -317,6 +317,31 @@ async fn a_saved_password_rejected_by_the_password_method_is_not_replayed() {
     assert_eq!(typist.asked().len(), 1);
 }
 
+/// The order that the guard on the password method used to miss.
+#[tokio::test]
+async fn a_saved_password_rejected_by_keyboard_interactive_is_not_replayed_to_password() {
+    let policy = AuthPolicy {
+        offer_password_after_interactive: true,
+        ..AuthPolicy::interactive(vec![Round::asking("Password: ", false, "never matches")])
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let typist = Typist::typing(vec![Some(vec![PASSWORD])]);
+
+    let session = sign_in(options_with(&server, saved_password("saved")), &typist)
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+
+    let observed = server.observed();
+    assert_eq!(observed.answers, vec![vec!["saved".to_owned()]]);
+    assert_eq!(
+        observed.passwords,
+        vec![PASSWORD.to_owned()],
+        "typed, not saved"
+    );
+    assert_eq!(typist.asked()[0].kind, PromptKind::Password);
+}
+
 #[tokio::test]
 async fn an_empty_silent_round_needs_no_user() {
     let policy =

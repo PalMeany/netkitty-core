@@ -192,7 +192,12 @@ fn connection_lost(error: russh::Error) -> SshError {
 
 impl Walk<'_> {
     async fn run(&mut self, credentials: Credentials) -> Result<()> {
-        let Credentials { mut key, password } = credentials;
+        // A saved password goes out once, whichever method carries it. Taken here, it
+        // cannot reach a server a second time: a later prompt goes to the user.
+        let Credentials {
+            mut key,
+            mut password,
+        } = credentials;
         // `none` is how a client learns the methods, and sshd does not count it as a
         // failed attempt.
         let username = self.target.username.as_str();
@@ -223,10 +228,14 @@ impl Walk<'_> {
                 // Rejected, it is no good here either. Accepted with more to do, what
                 // comes next is a second factor rather than the same password.
                 interactive.may_fill = false;
-                self.try_password(password.as_ref()).await?
+                let saved = password.take();
+                self.try_password(saved.as_ref()).await?
             } else if offers(&methods, MethodKind::KeyboardInteractive) && interactive.open {
                 let saved = password.as_ref().filter(|_| interactive.may_fill);
                 let (result, sent_saved) = self.keyboard_interactive(saved).await?;
+                if sent_saved {
+                    password = None;
+                }
                 let accepted = matches!(
                     result,
                     AuthResult::Failure {

@@ -101,6 +101,8 @@ pub struct AuthPolicy {
     pub sftp_extra_names: Vec<&'static str>,
     /// Never answers a PTY or subsystem request, though keepalives still get replies.
     pub ignore_channel_requests: bool,
+    /// Turns away keyboard-interactive and then offers only `password`.
+    pub offer_password_after_interactive: bool,
 }
 
 impl Default for AuthPolicy {
@@ -118,6 +120,7 @@ impl Default for AuthPolicy {
             sftp_rename_refuses_existing: false,
             sftp_extra_names: Vec::new(),
             ignore_channel_requests: false,
+            offer_password_after_interactive: false,
         }
     }
 }
@@ -283,6 +286,12 @@ impl server::Handler for Connection {
             .map(|(_, _, answer)| *answer)
             .collect();
         if user != USER || answers != expected {
+            if self.policy.offer_password_after_interactive {
+                return Ok(Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                    partial_success: false,
+                });
+            }
             return Ok(Auth::reject());
         }
         self.round += 1;
