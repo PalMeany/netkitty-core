@@ -6,6 +6,7 @@ use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::net::TcpStream;
 
+use crate::cancel::CancelToken;
 use crate::known_hosts::{HostKeyChanged, HostKeyVerifier, KnownHosts, PresentedKey};
 use crate::{Result, SshError};
 
@@ -22,6 +23,9 @@ pub(crate) struct ClientHandler {
     pub verifier: Arc<dyn HostKeyVerifier>,
     pub failure: HostKeyFailure,
     pub remote_targets: RemoteTargets,
+    /// Fires if the connect is abandoned. This runs in russh's session task, which
+    /// nothing else can reach while it waits here.
+    pub attempt: CancelToken,
 }
 
 impl ClientHandler {
@@ -55,7 +59,12 @@ impl ClientHandler {
                 presented,
             }))));
         }
-        if !self.verifier.confirm_new_host(&presented).await {
+        let accepted = tokio::select! {
+            biased;
+            () = self.attempt.cancelled() => return Err(SshError::Cancelled),
+            accepted = self.verifier.confirm_new_host(&presented) => accepted,
+        };
+        if !accepted {
             return Ok(self.fail(SshError::HostKeyRejected));
         }
         self.known_hosts.remember(&presented).await?;

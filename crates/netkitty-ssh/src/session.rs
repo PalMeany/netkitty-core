@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::{Disconnect, client};
+use tokio::net::TcpStream;
 
 use crate::auth::{self, AuthPrompter, Credentials, Target};
+use crate::cancel::{AttemptStream, CancelToken};
 use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
 use crate::known_hosts::{HostKeyVerifier, KnownHosts};
 use crate::{Result, SshError};
@@ -48,7 +50,6 @@ fn client_config(keepalive_secs: Option<u32>) -> client::Config {
         ),
         keepalive_interval: (keepalive > 0).then(|| Duration::from_secs(u64::from(keepalive))),
         keepalive_max: KEEPALIVE_MAX,
-        nodelay: true,
         ..client::Config::default()
     }
 }
@@ -56,11 +57,43 @@ fn client_config(keepalive_secs: Option<u32>) -> client::Config {
 /// Connects, verifies the host key and authenticates: publickey, then password, then
 /// keyboard-interactive, limited to what the server offers and continuing through partial
 /// success. `prompter` is asked for anything `options` has no saved answer for.
+///
+/// Signing in has no time limit, because a 2FA push can take minutes, so `cancel` is the
+/// answer to a server that goes silent. Up to the moment this returns, cancelling ends
+/// everything at any stage, including a `verifier` or `prompter` call in progress, and
+/// fails with [`SshError::Cancelled`]. A token that is already cancelled opens no socket.
+/// After this returns, `cancel` has no effect on the session.
 pub async fn connect(
     options: ConnectOptions,
     known_hosts: Arc<dyn KnownHosts>,
     verifier: Arc<dyn HostKeyVerifier>,
     prompter: Arc<dyn AuthPrompter>,
+    cancel: &CancelToken,
+) -> Result<Session> {
+    if cancel.is_cancelled() {
+        return Err(SshError::Cancelled);
+    }
+    // Separate from `cancel`, because the session keeps it: nothing the caller does to
+    // `cancel` later can reach a live connection.
+    let attempt = CancelToken::new();
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SshError::Cancelled),
+        result = establish(options, known_hosts, verifier, prompter, &attempt) => result,
+    };
+    if result.is_err() {
+        // Stops russh's session task, whatever the reason this failed. See `AttemptStream`.
+        attempt.cancel();
+    }
+    result
+}
+
+async fn establish(
+    options: ConnectOptions,
+    known_hosts: Arc<dyn KnownHosts>,
+    verifier: Arc<dyn HostKeyVerifier>,
+    prompter: Arc<dyn AuthPrompter>,
+    attempt: &CancelToken,
 ) -> Result<Session> {
     let failure: HostKeyFailure = Arc::new(Mutex::new(None));
     let remote_targets: RemoteTargets = Arc::new(Mutex::new(HashMap::new()));
@@ -71,12 +104,20 @@ pub async fn connect(
         verifier,
         failure: failure.clone(),
         remote_targets: remote_targets.clone(),
+        attempt: attempt.clone(),
     };
     let config = Arc::new(client_config(options.keepalive_secs));
     let address = (options.host.as_str(), options.port);
-    let connecting =
-        tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, address, handler));
-    let mut handle = match connecting.await {
+    let connecting = async {
+        let socket = TcpStream::connect(address)
+            .await
+            .map_err(|error| SshError::Connect(error.to_string()))?;
+        // Only a latency hint, so a socket that refuses it still works.
+        let _ = socket.set_nodelay(true);
+        let stream = AttemptStream::new(socket, attempt.clone());
+        client::connect_stream(config, stream, handler).await
+    };
+    let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
         Err(_) => return Err(SshError::ConnectTimeout),
         Ok(Ok(handle)) => handle,
         Ok(Err(error)) => {

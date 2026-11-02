@@ -89,7 +89,9 @@ pub enum CoreError {
     /// The host has no identity, so there is no username to sign in with.
     #[error("the host has no usable identity")]
     NoIdentity,
-    #[error("the transfer was cancelled")]
+    /// A [`crate::CancelHandle`] fired. This is what the user asked for: do not show it as
+    /// a failure, and do not retry.
+    #[error("cancelled")]
     Cancelled,
     #[error("SSH error: {reason}")]
     Ssh { reason: String },

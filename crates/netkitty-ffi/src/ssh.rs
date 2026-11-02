@@ -41,7 +41,8 @@ pub struct PortForwardHandle {
     forward: Mutex<Option<ForwardHandle>>,
 }
 
-/// Cancels a transfer. Create one, pass it to `upload` or `download`, and call `cancel`.
+/// Cancels a transfer or a connect. Create one, pass it to the call, and call `cancel` from
+/// anywhere. Once cancelled it stays cancelled, so each call takes a new one.
 #[derive(uniffi::Object)]
 pub struct CancelHandle {
     token: CancelToken,
@@ -58,6 +59,12 @@ impl CancelHandle {
 
     pub fn cancel(&self) {
         self.token.cancel();
+    }
+}
+
+impl CancelHandle {
+    pub(crate) fn token(&self) -> &CancelToken {
+        &self.token
     }
 }
 

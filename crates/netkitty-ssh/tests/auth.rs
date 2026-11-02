@@ -5,8 +5,8 @@ mod support;
 use std::sync::Arc;
 
 use netkitty_ssh::{
-    AuthKind, ConnectOptions, Credentials, KeyCredential, MemoryKnownHosts, PromptField,
-    PromptKind, Result, Session, SshError, connect,
+    AuthKind, CancelToken, ConnectOptions, Credentials, KeyCredential, MemoryKnownHosts,
+    PromptField, PromptKind, Result, Session, SshError, connect,
 };
 use russh::MethodKind;
 use support::{
@@ -23,6 +23,7 @@ async fn sign_in(options: ConnectOptions, typist: &Arc<Typist>) -> Result<Sessio
         Arc::new(MemoryKnownHosts::default()),
         Prompt::answering(true),
         typist.clone(),
+        &CancelToken::new(),
     )
     .await
 }

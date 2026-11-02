@@ -165,6 +165,7 @@ async fn sign_in(options: ConnectOptions, typist: &Arc<Typist>) -> netkitty_ssh:
         Arc::new(MemoryKnownHosts::default()),
         Prompt::answering(true),
         typist.clone(),
+        &CancelToken::new(),
     )
     .await
 }
@@ -241,6 +242,7 @@ async fn real_openssh_server() {
         known.clone(),
         prompt.clone(),
         Typist::silent(),
+        &CancelToken::new(),
     )
     .await
     .expect("connect");

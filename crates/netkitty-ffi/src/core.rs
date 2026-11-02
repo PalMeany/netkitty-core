@@ -5,7 +5,7 @@ use futures::channel::oneshot;
 use netkitty_crypto::{AccountKey, RecoveryCode, SecretKey, check_password_strength};
 use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
 use netkitty_ssh::{
-    ConnectOptions, Credentials, KeyCredential, KnownHosts, PresentedKey, connect,
+    CancelToken, ConnectOptions, Credentials, KeyCredential, KnownHosts, PresentedKey, connect,
     generate_ed25519, inspect_private_key,
 };
 use netkitty_store::Store;
@@ -25,7 +25,7 @@ use crate::foreign::{
 };
 use crate::records::{Meta, parse_item_id};
 use crate::runtime::{on_runtime, spawn};
-use crate::ssh::SshConnection;
+use crate::ssh::{CancelHandle, SshConnection};
 use crate::{
     AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictEntry, CoreError,
     CoreStatus, DeviceRecord, DirectConnection, GroupRecord, HostRecord, IdentityRecord,
@@ -284,12 +284,14 @@ impl Inner {
         options: ConnectOptions,
         verifier: Arc<dyn HostKeyVerifier>,
         prompter: Arc<dyn AuthPrompter>,
+        cancel: &CancelToken,
     ) -> Result<netkitty_ssh::Session, CoreError> {
         Ok(connect(
             options,
             Arc::new(VaultKnownHosts(self.clone())),
             Arc::new(ForeignVerifier(verifier)),
             Arc::new(ForeignPrompter(prompter)),
+            cancel,
         )
         .await?)
     }
@@ -1128,18 +1130,31 @@ impl NetKittyCore {
     /// whatever the identity has not saved. A saved password goes out once at most: to
     /// the `password` method, or to a first keyboard-interactive round that is exactly
     /// one hidden prompt. See [`CoreError::AuthFailed`] and [`CoreError::AuthCancelled`].
+    ///
+    /// Signing in has no time limit, because a 2FA push can take minutes, and cancelling
+    /// the host language's task does not reach this call. `cancel` is how to stop it: it
+    /// works at any stage, even while `verifier` or `prompter` is waiting for the user,
+    /// and fails with [`CoreError::Cancelled`]. The call abandons a foreign method still
+    /// running, which in Swift cancels the `Task` running it. A handle that is already
+    /// cancelled opens no socket, and one cancelled after this returns does nothing.
     pub async fn connect_host(
         &self,
         host_id: String,
         verifier: Arc<dyn HostKeyVerifier>,
         prompter: Arc<dyn AuthPrompter>,
+        cancel: Arc<CancelHandle>,
     ) -> Result<Arc<SshConnection>, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
+            if cancel.token().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let host_id = parse_item_id(&host_id)?;
             let options = inner.connect_options(host_id)?;
             let saved = inner.saved_forwards(host_id);
-            let session = inner.open_session(options, verifier, prompter).await?;
+            let session = inner
+                .open_session(options, verifier, prompter, cancel.token())
+                .await?;
             Ok(Arc::new(SshConnection::new(session, saved)))
         })
         .await
@@ -1147,15 +1162,20 @@ impl NetKittyCore {
 
     /// Connects with explicit details, for "quick connect". Host keys still use the
     /// vault's `known_host` items, so the vault must be unlocked. Signing in works as in
-    /// [`Self::connect_host`], so `details` can leave out every secret.
+    /// [`Self::connect_host`], so `details` can leave out every secret, and so does
+    /// `cancel`.
     pub async fn connect_direct(
         &self,
         details: DirectConnection,
         verifier: Arc<dyn HostKeyVerifier>,
         prompter: Arc<dyn AuthPrompter>,
+        cancel: Arc<CancelHandle>,
     ) -> Result<Arc<SshConnection>, CoreError> {
         let inner = self.inner.clone();
         on_runtime(async move {
+            if cancel.token().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let options = ConnectOptions {
                 host: details.host,
                 port: details.port,
@@ -1171,7 +1191,9 @@ impl NetKittyCore {
                 },
                 keepalive_secs: details.keepalive_secs,
             };
-            let session = inner.open_session(options, verifier, prompter).await?;
+            let session = inner
+                .open_session(options, verifier, prompter, cancel.token())
+                .await?;
             Ok(Arc::new(SshConnection::new(session, Vec::new())))
         })
         .await

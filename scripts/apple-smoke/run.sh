@@ -40,4 +40,5 @@ for _ in $(seq 100); do
   sleep 0.05
 done
 
-NETKITTY_SMOKE_SSH_PORT="$(cat "$WORK/port")" "$WORK/smoke"
+read -r SSH_PORT SILENT_PORT < "$WORK/port"
+NETKITTY_SMOKE_SSH_PORT="$SSH_PORT" NETKITTY_SMOKE_SILENT_PORT="$SILENT_PORT" "$WORK/smoke"

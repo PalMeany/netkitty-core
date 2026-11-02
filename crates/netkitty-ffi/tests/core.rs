@@ -4,6 +4,7 @@
 mod ssh_support;
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +14,9 @@ use netkitty_ffi::*;
 use netkitty_sync::testing::FakeServer;
 use russh::MethodKind;
 use serde_json::json;
-use ssh_support::{AuthPolicy, PASSWORD as SSH_PASSWORD, Round, TestServer, USER, fixture};
+use ssh_support::{
+    AuthPolicy, PASSWORD as SSH_PASSWORD, Parked, Round, Tap, TestServer, USER, fixture,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -662,6 +665,20 @@ impl AuthPrompter for Asker {
     }
 }
 
+#[async_trait]
+impl HostKeyVerifier for Parked {
+    async fn confirm_new_host(&self, _key: PresentedHostKey) -> bool {
+        self.park().await
+    }
+}
+
+#[async_trait]
+impl AuthPrompter for Parked {
+    async fn prompt(&self, _request: AuthPromptRequest) -> AuthPromptResponse {
+        self.park().await
+    }
+}
+
 /// A vault with a host at `server` whose identity holds exactly these.
 async fn app_with_identity(
     fake: &FakeServer,
@@ -720,7 +737,12 @@ async fn ssh_through_the_vault_with_tofu_terminal_sftp_and_forwarding() {
     let prompt = Prompt::allowing();
     let connection = app
         .core
-        .connect_host(host_id.clone(), prompt.clone(), Asker::silent())
+        .connect_host(
+            host_id.clone(),
+            prompt.clone(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     assert_eq!(prompt.asked.lock().unwrap().len(), 1);
@@ -855,7 +877,12 @@ async fn saved_forward_items_start_from_a_connection() {
         .unwrap();
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing(), Asker::silent())
+        .connect_host(
+            host_id,
+            Prompt::allowing(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     let forward = connection.start_saved_forward(forward_id).await.unwrap();
@@ -901,7 +928,12 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
     let host_id = app.core.save_host(host).unwrap();
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing(), Asker::silent())
+        .connect_host(
+            host_id,
+            Prompt::allowing(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -912,7 +944,12 @@ async fn identity_falls_back_to_the_group_default_up_the_tree() {
     let orphan_id = app.core.save_host(orphan).unwrap();
     assert!(matches!(
         app.core
-            .connect_host(orphan_id, Prompt::allowing(), Asker::silent())
+            .connect_host(
+                orphan_id,
+                Prompt::allowing(),
+                Asker::silent(),
+                CancelHandle::new()
+            )
             .await,
         Err(CoreError::NoIdentity)
     ));
@@ -937,7 +974,12 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     let prompt = Prompt::allowing();
     let connection = app
         .core
-        .connect_host(host_id.clone(), prompt.clone(), Asker::silent())
+        .connect_host(
+            host_id.clone(),
+            prompt.clone(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -967,7 +1009,12 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     let prompt = Prompt::allowing();
     let error = app
         .core
-        .connect_host(host_id.clone(), prompt.clone(), Asker::silent())
+        .connect_host(
+            host_id.clone(),
+            prompt.clone(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
         .await
         .err()
         .unwrap();
@@ -986,7 +1033,12 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
     app.core.replace_known_host(presented).unwrap();
     let connection = app
         .core
-        .connect_host(host_id, prompt.clone(), Asker::silent())
+        .connect_host(
+            host_id,
+            prompt.clone(),
+            Asker::silent(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -1171,7 +1223,12 @@ async fn keyboard_interactive_rounds_reach_the_prompter() {
 
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing(), asker.clone())
+        .connect_host(
+            host_id,
+            Prompt::allowing(),
+            asker.clone(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -1200,7 +1257,12 @@ async fn an_identity_with_no_saved_secret_gets_a_password_prompt() {
 
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing(), asker.clone())
+        .connect_host(
+            host_id,
+            Prompt::allowing(),
+            asker.clone(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -1215,7 +1277,12 @@ async fn cancelling_a_prompt_is_its_own_error() {
 
     assert!(matches!(
         app.core
-            .connect_host(host_id, Prompt::allowing(), Asker::silent())
+            .connect_host(
+                host_id,
+                Prompt::allowing(),
+                Asker::silent(),
+                CancelHandle::new()
+            )
             .await,
         Err(CoreError::AuthCancelled)
     ));
@@ -1235,7 +1302,12 @@ async fn a_rejected_key_falls_back_to_the_saved_password() {
 
     let connection = app
         .core
-        .connect_host(host_id, Prompt::allowing(), asker.clone())
+        .connect_host(
+            host_id,
+            Prompt::allowing(),
+            asker.clone(),
+            CancelHandle::new(),
+        )
         .await
         .unwrap();
     connection.close().await.unwrap();
@@ -1259,6 +1331,7 @@ async fn partial_success_runs_both_steps_from_a_saved_identity() {
             host_id,
             Prompt::allowing(),
             Asker::typing(vec![vec!["123"]]),
+            CancelHandle::new(),
         )
         .await
         .unwrap();
@@ -1284,7 +1357,7 @@ async fn when_every_method_fails_the_error_lists_them() {
 
     let error = app
         .core
-        .connect_host(host_id, Prompt::allowing(), asker)
+        .connect_host(host_id, Prompt::allowing(), asker, CancelHandle::new())
         .await
         .err()
         .unwrap();
@@ -1335,8 +1408,164 @@ async fn quick_connect_needs_no_saved_secret() {
             details,
             Prompt::allowing(),
             Asker::typing(vec![vec![SSH_PASSWORD]]),
+            CancelHandle::new(),
         )
         .await
         .unwrap();
+    connection.close().await.unwrap();
+}
+
+fn direct_to(port: u16) -> DirectConnection {
+    DirectConnection {
+        host: "127.0.0.1".to_owned(),
+        port,
+        username: USER.to_owned(),
+        password: None,
+        private_openssh: None,
+        passphrase: None,
+        keepalive_secs: None,
+    }
+}
+
+const PROMPTLY: Duration = Duration::from_secs(2);
+
+/// Cancels, and checks that the call ends right away as `Cancelled`.
+async fn cancel_and_expect_return<F>(cancel: &CancelHandle, call: F)
+where
+    F: Future<Output = Result<Arc<SshConnection>, CoreError>>,
+{
+    cancel.cancel();
+    let result = tokio::time::timeout(PROMPTLY, call)
+        .await
+        .expect("the call must return soon after cancelling");
+    assert!(matches!(result, Err(CoreError::Cancelled)));
+}
+
+#[tokio::test]
+async fn a_cancelled_handle_opens_no_socket_and_outranks_every_other_error() {
+    let fake = FakeServer::new();
+    let tap = Tap::silent(b"").await;
+    let app = app(&fake);
+    app.core.create_local_vault().await.unwrap();
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+
+    assert!(matches!(
+        app.core
+            .connect_direct(
+                direct_to(tap.port),
+                Prompt::allowing(),
+                Asker::silent(),
+                cancel.clone()
+            )
+            .await,
+        Err(CoreError::Cancelled)
+    ));
+    assert!(matches!(
+        app.core
+            .connect_host(
+                "not an id".to_owned(),
+                Prompt::allowing(),
+                Asker::silent(),
+                cancel.clone()
+            )
+            .await,
+        Err(CoreError::Cancelled)
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(tap.accepted(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_a_connect_to_a_silent_server_releases_the_foreign_objects() {
+    let fake = FakeServer::new();
+    let tap = Tap::silent(b"SSH-2.0-OpenSSH_9.9\r\n").await;
+    let app = app(&fake);
+    app.core.create_local_vault().await.unwrap();
+    let cancel = CancelHandle::new();
+    let verifier = Prompt::allowing();
+    let asker = Asker::silent();
+    let core = app.core.clone();
+    let details = direct_to(tap.port);
+    let (held_verifier, held_asker, held_cancel) =
+        (verifier.clone(), asker.clone(), cancel.clone());
+    let call = tokio::spawn(async move {
+        core.connect_direct(details, held_verifier, held_asker, held_cancel)
+            .await
+    });
+    tap.wait_for_client().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    cancel_and_expect_return(&cancel, async { call.await.unwrap() }).await;
+    tap.wait_for_hang_up().await;
+    wait_until(|| Arc::strong_count(&verifier) == 1).await;
+    wait_until(|| Arc::strong_count(&asker) == 1).await;
+}
+
+#[tokio::test]
+async fn cancelling_interrupts_the_verifier_call_through_a_saved_host() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_identity(&fake, &server, None, Some(SSH_PASSWORD)).await;
+    let cancel = CancelHandle::new();
+    let parked = Arc::new(Parked::default());
+    let core = app.core.clone();
+    let (held_parked, held_cancel) = (parked.clone(), cancel.clone());
+    let call = tokio::spawn(async move {
+        core.connect_host(host_id, held_parked, Asker::silent(), held_cancel)
+            .await
+    });
+    parked.wait_until_parked().await;
+
+    cancel_and_expect_return(&cancel, async { call.await.unwrap() }).await;
+    parked.wait_until_abandoned().await;
+    wait_until(|| Arc::strong_count(&parked) == 1).await;
+    assert!(
+        app.core.list_known_hosts().unwrap().is_empty(),
+        "an unanswered host key is not trusted"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_interrupts_the_prompter_call() {
+    let fake = FakeServer::new();
+    let policy = AuthPolicy::interactive(vec![Round::asking("Code: ", false, "123")]);
+    let server = TestServer::start_with("host_a", policy).await;
+    let tap = Tap::relay(server.address).await;
+    let app = app(&fake);
+    app.core.create_local_vault().await.unwrap();
+    let cancel = CancelHandle::new();
+    let parked = Arc::new(Parked::default());
+    let core = app.core.clone();
+    let details = direct_to(tap.port);
+    let (held_parked, held_cancel) = (parked.clone(), cancel.clone());
+    let call = tokio::spawn(async move {
+        core.connect_direct(details, Prompt::allowing(), held_parked, held_cancel)
+            .await
+    });
+    parked.wait_until_parked().await;
+
+    cancel_and_expect_return(&cancel, async { call.await.unwrap() }).await;
+    parked.wait_until_abandoned().await;
+    tap.wait_for_hang_up().await;
+    wait_until(|| Arc::strong_count(&parked) == 1).await;
+}
+
+#[tokio::test]
+async fn cancelling_after_the_connect_returned_changes_nothing() {
+    let fake = FakeServer::new();
+    let server = TestServer::start("host_a").await;
+    let (app, host_id) = app_with_host(&fake, &server).await;
+    let cancel = CancelHandle::new();
+    let connection = app
+        .core
+        .connect_host(host_id, Prompt::allowing(), Asker::silent(), cancel.clone())
+        .await
+        .unwrap();
+
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!connection.is_closed());
+    connection.open_sftp().await.unwrap();
     connection.close().await.unwrap();
 }

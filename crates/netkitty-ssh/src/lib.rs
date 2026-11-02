@@ -7,6 +7,7 @@
 //! and asks an [`AuthPrompter`] for anything not saved.
 
 mod auth;
+mod cancel;
 mod error;
 mod forward;
 mod handler;
@@ -19,6 +20,7 @@ mod shell;
 pub use auth::{
     AuthKind, AuthPrompter, Credentials, KeyCredential, PromptField, PromptKind, PromptRequest,
 };
+pub use cancel::CancelToken;
 pub use error::{Result, SshError};
 pub use forward::{DynamicForward, ForwardHandle, LocalForward, RemoteForward};
 pub use keys::{GeneratedKey, KeyInfo, generate_ed25519, inspect_private_key};
@@ -26,5 +28,5 @@ pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey,
 };
 pub use session::{ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
-pub use sftp::{CancelToken, EntryKind, ProgressFn, SftpClient, SftpEntry};
+pub use sftp::{EntryKind, ProgressFn, SftpClient, SftpEntry};
 pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};

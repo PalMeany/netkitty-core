@@ -50,7 +50,8 @@ pub enum SshError {
     SessionClosed,
     #[error("the server refused the request")]
     Refused,
-    #[error("the transfer was cancelled")]
+    /// A [`crate::CancelToken`] fired. This is what was asked for, not a failure.
+    #[error("cancelled")]
     Cancelled,
     #[error("SFTP error: {0}")]
     Sftp(String),

@@ -80,6 +80,69 @@ func check(_ condition: Bool, _ message: String) {
     print("ok: \(message)")
 }
 
+/// A user who never answers, for as long as the Swift task runs.
+final class Parked: HostKeyVerifier, AuthPrompter, @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var taskCancelled = false
+
+    private func mark(cancelled: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { taskCancelled = true } else { entered = true }
+    }
+
+    var isParked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entered
+    }
+
+    var wasCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return taskCancelled
+    }
+
+    private func park() async {
+        mark(cancelled: false)
+        try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        mark(cancelled: Task.isCancelled)
+    }
+
+    func confirmNewHost(key: PresentedHostKey) async -> Bool {
+        await park()
+        return false
+    }
+
+    func prompt(request: AuthPromptRequest) async -> AuthPromptResponse {
+        await park()
+        return .cancelled
+    }
+}
+
+/// Starts a connect, waits for `ready`, cancels it, and returns the seconds until it ended.
+func cancelling(
+    _ connect: @escaping @Sendable (CancelHandle) async throws -> SshConnection,
+    when ready: @escaping @Sendable () -> Bool
+) async throws -> TimeInterval {
+    let cancel = CancelHandle()
+    let call = Task { try await connect(cancel) }
+    for _ in 0..<500 where !ready() {
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    check(ready(), "the connect got to the point of cancelling")
+    let started = Date()
+    cancel.cancel()
+    do {
+        _ = try await call.value
+        check(false, "a cancelled connect must not succeed")
+    } catch CoreError.Cancelled {
+        // What was asked for.
+    }
+    return Date().timeIntervalSince(started)
+}
+
 @main
 struct Smoke {
     static func main() async throws {
@@ -153,7 +216,7 @@ struct Smoke {
         )
         let answering = Prompter([["fixture-password"], ["123"]])
         let connection = try await core.connectDirect(
-            details: details, verifier: Verifier(), prompter: answering
+            details: details, verifier: Verifier(), prompter: answering, cancel: CancelHandle()
         )
         try await connection.close()
         let seen = answering.seen
@@ -166,7 +229,8 @@ struct Smoke {
 
         do {
             _ = try await core.connectDirect(
-                details: details, verifier: Verifier(), prompter: Prompter([nil])
+                details: details, verifier: Verifier(), prompter: Prompter([nil]),
+                cancel: CancelHandle()
             )
             check(false, "a cancelled prompt must fail")
         } catch CoreError.AuthCancelled {
@@ -175,7 +239,8 @@ struct Smoke {
 
         do {
             _ = try await core.connectDirect(
-                details: details, verifier: Verifier(), prompter: Prompter([["wrong"]])
+                details: details, verifier: Verifier(), prompter: Prompter([["wrong"]]),
+                cancel: CancelHandle()
             )
             check(false, "a wrong answer must fail")
         } catch let CoreError.AuthFailed(attempted, offered, keyUnusable) {
@@ -185,6 +250,47 @@ struct Smoke {
             print("ok: a failed sign-in names what was attempted")
         }
 
+        // Cancelling, against the 20 seconds that the connect timeout would take.
+        guard let silentText = ProcessInfo.processInfo.environment["NETKITTY_SMOKE_SILENT_PORT"],
+            let silentPort = UInt16(silentText)
+        else {
+            fatalError("Run this through scripts/apple-smoke/run.sh")
+        }
+        let silent = DirectConnection(
+            host: "127.0.0.1", port: silentPort, username: "alice", password: nil,
+            privateOpenssh: nil, passphrase: nil, keepaliveSecs: nil
+        )
+        let started = Date()
+        let onSilentServer = try await cancelling({ cancel in
+            try await core.connectDirect(
+                details: silent, verifier: Verifier(), prompter: Prompter([]), cancel: cancel)
+        }, when: { Date().timeIntervalSince(started) > 0.5 })
+        check(onSilentServer < 1, "cancel() returned in \(onSilentServer)s on a silent server")
+
+        let inPrompter = Parked()
+        let atPrompt = try await cancelling({ cancel in
+            try await core.connectDirect(
+                details: details, verifier: Verifier(), prompter: inPrompter, cancel: cancel)
+        }, when: { inPrompter.isParked })
+        check(atPrompt < 1, "cancel() returned in \(atPrompt)s inside AuthPrompter")
+
+        // A name that the vault has no host key for, so that the verifier is asked.
+        let newHost = DirectConnection(
+            host: "localhost", port: port, username: "alice", password: nil,
+            privateOpenssh: nil, passphrase: nil, keepaliveSecs: nil
+        )
+        let inVerifier = Parked()
+        let atHostKey = try await cancelling({ cancel in
+            try await core.connectDirect(
+                details: newHost, verifier: inVerifier, prompter: Prompter([]), cancel: cancel)
+        }, when: { inVerifier.isParked })
+        check(atHostKey < 1, "cancel() returned in \(atHostKey)s inside HostKeyVerifier")
+        for _ in 0..<500 where !(inPrompter.wasCancelled && inVerifier.wasCancelled) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        check(inPrompter.wasCancelled, "the Swift task behind AuthPrompter was cancelled")
+        check(inVerifier.wasCancelled, "the Swift task behind HostKeyVerifier was cancelled")
+
         // A closed port.
         do {
             _ = try await core.connectDirect(
@@ -193,14 +299,14 @@ struct Smoke {
                     privateOpenssh: nil, passphrase: nil, keepaliveSecs: nil
                 ),
                 verifier: Verifier(),
-                prompter: Prompter([])
+                prompter: Prompter([]),
+                cancel: CancelHandle()
             )
             check(false, "nothing listens on this port")
         } catch CoreError.Ssh {
             print("ok: SSH failure surfaces as a typed error")
         }
 
-        _ = CancelHandle()
         _ = Terminal()
         _ = Transfer()
         core.startLive(delegate: Sync())

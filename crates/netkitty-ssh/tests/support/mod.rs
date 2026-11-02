@@ -5,14 +5,14 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use netkitty_ssh::{
-    AuthPrompter, ConnectOptions, Credentials, HostKeyVerifier, KeyCredential, MemoryKnownHosts,
-    PresentedKey, PromptRequest, Session, connect,
+    AuthPrompter, CancelToken, ConnectOptions, Credentials, HostKeyVerifier, KeyCredential,
+    MemoryKnownHosts, PresentedKey, PromptRequest, Session, connect,
 };
 use russh::keys::{PrivateKey, PublicKey, decode_secret_key};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _};
@@ -20,6 +20,7 @@ use russh::{Channel, ChannelId, CryptoVec, MethodKind, MethodSet};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
 
@@ -90,6 +91,10 @@ pub struct AuthPolicy {
     pub endless_rounds: bool,
     /// Hangs up after this many rejections, like `MaxAuthTries`.
     pub max_attempts: Option<usize>,
+    /// Goes silent right after key exchange.
+    pub silent_after_key_exchange: bool,
+    /// Goes silent once a keyboard-interactive round has been answered.
+    pub silent_after_answer: bool,
 }
 
 impl Default for AuthPolicy {
@@ -102,6 +107,8 @@ impl Default for AuthPolicy {
             allow_none: false,
             endless_rounds: false,
             max_attempts: None,
+            silent_after_key_exchange: false,
+            silent_after_answer: false,
         }
     }
 }
@@ -217,6 +224,9 @@ impl server::Handler for Connection {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        if self.policy.silent_after_key_exchange {
+            std::future::pending::<()>().await;
+        }
         if self.policy.allow_none {
             Ok(Auth::Accept)
         } else {
@@ -250,6 +260,9 @@ impl server::Handler for Connection {
         };
         if self.policy.endless_rounds {
             return Ok(self.ask_round());
+        }
+        if self.policy.silent_after_answer {
+            std::future::pending::<()>().await;
         }
         let answers: Vec<String> = response
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -797,12 +810,149 @@ impl HostKeyVerifier for Prompt {
     }
 }
 
+/// A TCP endpoint that shows what a client does to its socket. It either keeps silent,
+/// after an optional greeting, or relays to a real server.
+#[derive(Clone)]
+pub struct Tap {
+    pub port: u16,
+    accepted: Arc<AtomicUsize>,
+    hung_up: Arc<AtomicUsize>,
+}
+
+impl Tap {
+    pub async fn silent(greeting: &'static [u8]) -> Self {
+        Self::start(greeting, None).await
+    }
+
+    pub async fn relay(target: SocketAddr) -> Self {
+        Self::start(b"", Some(target)).await
+    }
+
+    async fn start(greeting: &'static [u8], target: Option<SocketAddr>) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tap = Self {
+            port: listener.local_addr().unwrap().port(),
+            accepted: Arc::default(),
+            hung_up: Arc::default(),
+        };
+        let counters = tap.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                counters.accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(counters.clone().serve(client, greeting, target));
+            }
+        });
+        tap
+    }
+
+    /// Runs until the client's side of the socket ends.
+    async fn serve(self, client: TcpStream, greeting: &[u8], target: Option<SocketAddr>) {
+        let (mut client_read, mut client_write) = client.into_split();
+        client_write.write_all(greeting).await.unwrap();
+        match target {
+            None => {
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut client_read, &mut sink).await;
+            }
+            Some(target) => {
+                let server = TcpStream::connect(target).await.unwrap();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                });
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            }
+        }
+        self.hung_up.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    pub fn hung_up(&self) -> usize {
+        self.hung_up.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the first connection to arrive.
+    pub async fn wait_for_client(&self) {
+        wait_until("a client to connect", || self.accepted() > 0).await;
+    }
+
+    /// Waits for the socket to close on this, the server's, side.
+    pub async fn wait_for_hang_up(&self) {
+        wait_until("the client to hang up", || self.hung_up() > 0).await;
+    }
+}
+
+pub async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "gave up waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A foreign call that never answers, as a user who walked away would not. It records
+/// being entered and being abandoned, which the core can only do by dropping it.
+#[derive(Default)]
+pub struct Parked {
+    entered: AtomicBool,
+    abandoned: AtomicBool,
+}
+
+struct Leaving<'a>(&'a AtomicBool);
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Parked {
+    pub async fn park(&self) -> ! {
+        let _leaving = Leaving(&self.abandoned);
+        self.entered.store(true, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+        unreachable!("pending never completes")
+    }
+
+    pub async fn wait_until_parked(&self) {
+        wait_until("the foreign call", || self.entered.load(Ordering::SeqCst)).await;
+    }
+
+    pub async fn wait_until_abandoned(&self) {
+        wait_until("the foreign call to be dropped", || {
+            self.abandoned.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+}
+
+#[async_trait]
+impl HostKeyVerifier for Parked {
+    async fn confirm_new_host(&self, _key: &PresentedKey) -> bool {
+        self.park().await
+    }
+}
+
+#[async_trait]
+impl AuthPrompter for Parked {
+    async fn prompt(&self, _request: PromptRequest) -> Option<Vec<Zeroizing<String>>> {
+        self.park().await
+    }
+}
+
 /// Plays the user at an auth prompt: each prompt takes the next scripted answer, `None`
 /// is a cancellation, and running out of script is one too. Records what it was shown.
 #[derive(Default)]
 pub struct Typist {
     script: Mutex<VecDeque<Option<Vec<&'static str>>>>,
     asked: Mutex<Vec<PromptRequest>>,
+    delay: Mutex<Duration>,
 }
 
 impl Typist {
@@ -814,8 +964,13 @@ impl Typist {
     pub fn typing(script: Vec<Option<Vec<&'static str>>>) -> Arc<Self> {
         Arc::new(Self {
             script: Mutex::new(script.into()),
-            asked: Mutex::default(),
+            ..Self::default()
         })
+    }
+
+    /// Takes this long over every answer.
+    pub fn delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
     }
 
     pub fn asked(&self) -> Vec<PromptRequest> {
@@ -827,6 +982,8 @@ impl Typist {
 impl AuthPrompter for Typist {
     async fn prompt(&self, request: PromptRequest) -> Option<Vec<Zeroizing<String>>> {
         self.asked.lock().unwrap().push(request);
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let answers = self.script.lock().unwrap().pop_front().flatten()?;
         Some(
             answers
@@ -879,6 +1036,7 @@ pub async fn logged_in(server: &TestServer) -> Session {
         Arc::new(MemoryKnownHosts::default()),
         Prompt::answering(true),
         Typist::silent(),
+        &CancelToken::new(),
     )
     .await
     .unwrap()

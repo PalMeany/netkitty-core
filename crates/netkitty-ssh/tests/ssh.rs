@@ -29,7 +29,14 @@ async fn connect_with(
     known: Arc<MemoryKnownHosts>,
     prompt: Arc<Prompt>,
 ) -> netkitty_ssh::Result<netkitty_ssh::Session> {
-    connect(options, known, prompt, Typist::silent()).await
+    connect(
+        options,
+        known,
+        prompt,
+        Typist::silent(),
+        &CancelToken::new(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -404,6 +411,7 @@ async fn keepalive_detects_a_dead_connection() {
         Arc::new(MemoryKnownHosts::default()),
         Prompt::answering(true),
         Typist::silent(),
+        &CancelToken::new(),
     )
     .await
     .unwrap();

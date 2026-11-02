@@ -1,13 +1,11 @@
 use core::fmt;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::{Result, Session, SshError};
+use crate::{CancelToken, Result, Session, SshError};
 
 const CHUNK_SIZE: usize = 32 * 1024;
 /// Bits of `st_mode` that `chmod` may set.
@@ -35,24 +33,6 @@ pub struct SftpEntry {
 
 /// Called with bytes done and the total, when known.
 pub type ProgressFn<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
-
-/// Cancels a transfer. Clones share one flag, so one can be held by the UI.
-#[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
 
 /// An SFTP subsystem on a [`Session`].
 pub struct SftpClient {
