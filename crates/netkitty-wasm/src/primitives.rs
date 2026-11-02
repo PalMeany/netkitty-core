@@ -9,6 +9,7 @@ use netkitty_model::{Hlc, HlcClock, Item, ItemData, Visibility, open_item, seal_
 use netkitty_sync::{DEFAULT_SERVER_URL, ServerUrl};
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 use crate::error::{from_crypto, from_json, from_model, from_sync, invalid};
 
@@ -58,8 +59,8 @@ pub fn validate_kdf(kdf: JsValue) -> Result<(), JsValue> {
 
 /// The strength check required at registration in password mode.
 #[wasm_bindgen(js_name = checkPasswordStrength)]
-pub fn check_password_strength(password: &str) -> Result<(), JsValue> {
-    netkitty_crypto::check_password_strength(password).map_err(from_crypto)
+pub fn check_password_strength(password: String) -> Result<(), JsValue> {
+    netkitty_crypto::check_password_strength(&Zeroizing::new(password)).map_err(from_crypto)
 }
 
 #[wasm_bindgen(js_name = isValidSecretKey)]
@@ -90,17 +91,18 @@ pub fn generate_recovery_code() -> Result<String, JsValue> {
 /// `kdf.secret_key` says. Parameters are bounds-checked first.
 #[wasm_bindgen(js_name = deriveAuthKey)]
 pub fn derive_auth_key(
-    password: &str,
+    password: String,
     email: &str,
     kdf: JsValue,
     secret_key: Option<String>,
 ) -> Result<String, JsValue> {
+    let password = Zeroizing::new(password);
     let kdf: KdfParams = from_js(&kdf)?;
     let held = secret_key
-        .map(|text| SecretKey::parse(&text))
+        .map(|text| SecretKey::parse(&Zeroizing::new(text)))
         .transpose()
         .map_err(from_crypto)?;
-    let master = derive_login_keys(password, email, &kdf, held.as_ref()).map_err(from_crypto)?;
+    let master = derive_login_keys(&password, email, &kdf, held.as_ref()).map_err(from_crypto)?;
     let auth = master.auth_key().map_err(from_crypto)?;
     Ok(auth.to_b64().to_string())
 }

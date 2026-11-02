@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use async_trait::async_trait;
 use futures::channel::oneshot;
@@ -53,6 +53,13 @@ struct Inner {
     live_stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Set while live sync runs, so that local writes go up on their own.
     live_writes: Mutex<Option<LocalWrites>>,
+    /// Flows in progress, which hold credentials and are emptied on lock.
+    pending: Mutex<Vec<Weak<dyn Wipe>>>,
+}
+
+/// Something that holds credentials for a while, and drops them on lock.
+trait Wipe: Send + Sync {
+    fn wipe(&self);
 }
 
 /// The core of one app install: local vault, sync client and SSH.
@@ -83,6 +90,13 @@ impl PendingRegistration {
     }
 }
 
+impl Wipe for PendingRegistration {
+    fn wipe(&self) {
+        *locked(&self.new_account_key) = None;
+        *locked(&self.prepared) = None;
+    }
+}
+
 struct RecoveryState {
     ticket: RecoveryTicket,
     prepared: Option<PreparedRecovery>,
@@ -94,6 +108,12 @@ struct RecoveryState {
 pub struct PendingRecovery {
     email: String,
     state: Mutex<Option<RecoveryState>>,
+}
+
+impl Wipe for PendingRecovery {
+    fn wipe(&self) {
+        *locked(&self.state) = None;
+    }
 }
 
 /// A password change that exists only on this device. Show [`Self::new_secret_key`], and
@@ -114,6 +134,12 @@ impl PendingPasswordChange {
             .as_ref()?
             .generated_secret_key()
             .map(|key| key.to_display_string().to_string())
+    }
+}
+
+impl Wipe for PendingPasswordChange {
+    fn wipe(&self) {
+        *locked(&self.prepared) = None;
     }
 }
 
@@ -283,6 +309,15 @@ impl Inner {
         if let Some(stop) = locked(&self.live_stop).take() {
             let _ = stop.send(());
         }
+    }
+
+    /// Registers a flow in progress, so that locking empties it.
+    fn track<T: Wipe + 'static>(&self, flow: Arc<T>) -> Arc<T> {
+        let mut pending = locked(&self.pending);
+        pending.retain(|flow| flow.strong_count() > 0);
+        let weak = Arc::downgrade(&flow);
+        pending.push(weak);
+        flow
     }
 
     fn note_write(&self) {
@@ -625,6 +660,7 @@ impl NetKittyCore {
                 remote: Mutex::new(remote),
                 live_stop: Mutex::new(None),
                 live_writes: Mutex::new(None),
+                pending: Mutex::new(Vec::new()),
             }),
         }))
     }
@@ -773,8 +809,18 @@ impl NetKittyCore {
         .await
     }
 
-    /// Drops decrypted items and keys from memory, and stops live sync.
+    /// Drops decrypted items and keys from memory, and stops live sync. Any registration,
+    /// recovery or password change in progress is emptied too, and using it afterwards
+    /// fails: after an unknown outcome, signing in with what the user saved settles it.
+    ///
+    /// Open SSH sessions and forwards stay up, because an idle lock must not kill running
+    /// jobs. Hide them in the UI until unlocked.
     pub fn lock(&self) {
+        for flow in locked(&self.inner.pending).drain(..) {
+            if let Some(flow) = flow.upgrade() {
+                flow.wipe();
+            }
+        }
         self.inner.stop_live();
         self.inner.remote().api.forget_tokens();
         self.inner.store().lock();
@@ -821,11 +867,11 @@ impl NetKittyCore {
                     device: &inner.device,
                 },
             )?;
-            Ok(Arc::new(PendingRegistration {
+            Ok(inner.track(Arc::new(PendingRegistration {
                 email,
                 new_account_key: Mutex::new(new_account.then_some(account_key)),
                 prepared: Mutex::new(Some(prepared)),
-            }))
+            })))
         })
         .await
     }
@@ -1024,10 +1070,10 @@ impl NetKittyCore {
                 },
             )
             .await?;
-            Ok(Arc::new(PendingPasswordChange {
+            Ok(inner.track(Arc::new(PendingPasswordChange {
                 email,
                 prepared: Mutex::new(Some(prepared)),
-            }))
+            })))
         })
         .await
     }
@@ -1084,13 +1130,13 @@ impl NetKittyCore {
             let code = RecoveryCode::parse(&Zeroizing::new(recovery_code))?;
             let ticket = begin_recovery(&inner.remote().api, &email, &code).await?;
             inner.store().check_can_adopt(ticket.account_id)?;
-            Ok(Arc::new(PendingRecovery {
+            Ok(inner.track(Arc::new(PendingRecovery {
                 email,
                 state: Mutex::new(Some(RecoveryState {
                     ticket,
                     prepared: None,
                 })),
-            }))
+            })))
         })
         .await
     }

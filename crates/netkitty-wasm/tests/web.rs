@@ -140,7 +140,7 @@ fn kdf_bounds_are_enforced_at_the_surface() {
         "kdf_rejected"
     );
     assert_eq!(
-        code_of(&derive_auth_key(PASSWORD, "user@example.com", weak, None).unwrap_err()),
+        code_of(&derive_auth_key(PASSWORD.to_owned(), "user@example.com", weak, None).unwrap_err()),
         "kdf_rejected"
     );
     let flagged = js(json!({
@@ -148,7 +148,9 @@ fn kdf_bounds_are_enforced_at_the_surface() {
         "salt": "AAAAAAAAAAAAAAAAAAAAAA", "secret_key": true,
     }));
     assert_eq!(
-        code_of(&derive_auth_key(PASSWORD, "user@example.com", flagged, None).unwrap_err()),
+        code_of(
+            &derive_auth_key(PASSWORD.to_owned(), "user@example.com", flagged, None).unwrap_err()
+        ),
         "secret_key_required"
     );
 }
@@ -167,16 +169,16 @@ fn padding_and_passwords() {
         "bad_padding"
     );
     assert_eq!(
-        code_of(&check_password_strength("short").unwrap_err()),
+        code_of(&check_password_strength("short".to_owned()).unwrap_err()),
         "weak_password"
     );
     for weak in ["1234567890", "password123", "qwertyuiop", "Password1!"] {
         assert_eq!(
-            code_of(&check_password_strength(weak).unwrap_err()),
+            code_of(&check_password_strength(weak.to_owned()).unwrap_err()),
             "weak_password"
         );
     }
-    check_password_strength("correct horse battery staple").unwrap();
+    check_password_strength("correct horse battery staple".to_owned()).unwrap();
 }
 
 #[wasm_bindgen_test]
@@ -248,7 +250,7 @@ async fn full_flow_two_clients_edit_delete_lock() {
     let email = "web@example.com";
     let first = client(&fake, "tab one");
     assert_eq!(
-        code_of(&first.items(None).unwrap_err()),
+        code_of(&first.items(None, None).unwrap_err()),
         "locked",
         "nothing is readable before sign-in"
     );
@@ -285,7 +287,7 @@ async fn full_flow_two_clients_edit_delete_lock() {
         .await
         .unwrap();
     assert_eq!(json_of(&second.sync().await.unwrap())["pulled"], 1);
-    let items = second.items(Some("host".to_owned())).unwrap();
+    let items = second.items(Some("host".to_owned()), None).unwrap();
     assert_eq!(labels(&items), ["web"]);
 
     // Edits through the JS object keep unknown fields.
@@ -295,23 +297,23 @@ async fn full_flow_two_clients_edit_delete_lock() {
     second.update_item(id.clone(), js(data)).unwrap();
     second.sync().await.unwrap();
     first.sync().await.unwrap();
-    let item = json_of(&first.get_item(id.clone()).unwrap());
+    let item = json_of(&first.get_item(id.clone(), None).unwrap());
     assert_eq!(item["data"]["label"], "renamed");
     assert_eq!(item["data"]["future"], "kept");
 
     first.delete_item(id.clone()).unwrap();
     first.sync().await.unwrap();
     second.sync().await.unwrap();
-    assert!(second.get_item(id).unwrap().is_null());
-    assert_eq!(second.items(None).unwrap().length(), 0);
+    assert!(second.get_item(id, None).unwrap().is_null());
+    assert_eq!(second.items(None, None).unwrap().length(), 0);
 
     let devices = json_of(&first.devices().await.unwrap());
     assert_eq!(devices.as_array().unwrap().len(), 2);
     assert_eq!(json_of(&first.account().await.unwrap())["email"], email);
 
-    first.lock();
+    first.lock(Some(true)).unwrap();
     assert!(!first.is_unlocked());
-    assert_eq!(code_of(&first.items(None).unwrap_err()), "locked");
+    assert_eq!(code_of(&first.items(None, None).unwrap_err()), "locked");
 }
 
 #[wasm_bindgen_test]
@@ -388,7 +390,7 @@ async fn saved_state_keeps_replay_protection_across_sessions() {
         !state.contains("version 2"),
         "the snapshot holds no plaintext"
     );
-    first.lock();
+    first.lock(Some(true)).unwrap();
 
     let second = client(&fake, "one again");
     second
@@ -405,7 +407,7 @@ async fn saved_state_keeps_replay_protection_across_sessions() {
     let report = json_of(&second.sync().await.unwrap());
     assert_eq!(report["replaysRefused"], 1);
     assert_eq!(
-        json_of(&second.get_item(id).unwrap())["data"]["label"],
+        json_of(&second.get_item(id, None).unwrap())["data"]["label"],
         "version 2"
     );
 }
@@ -448,7 +450,13 @@ async fn recovery_flow() {
         "invalid_input"
     );
     second.sync().await.unwrap();
-    assert_eq!(second.items(Some("group".to_owned())).unwrap().length(), 1);
+    assert_eq!(
+        second
+            .items(Some("group".to_owned()), None)
+            .unwrap()
+            .length(),
+        1
+    );
 }
 
 #[wasm_bindgen_test]
@@ -670,7 +678,7 @@ async fn recovering_another_account_stops_while_a_session_is_open() {
         .unwrap_err();
     assert_eq!(code_of(&error), "local_vault_exists");
 
-    web.lock();
+    web.lock(Some(true)).unwrap();
     web.begin_recovery(owner.to_owned(), code).await.unwrap();
 }
 
@@ -884,7 +892,7 @@ async fn a_changed_kdf_is_refused_until_the_user_accepts_it() {
     web.complete_registration().await.unwrap();
     web.sync().await.unwrap();
     let state = web.export_state().unwrap();
-    web.lock();
+    web.lock(Some(true)).unwrap();
 
     let elsewhere = client(&fake, "elsewhere");
     elsewhere
@@ -980,7 +988,13 @@ async fn an_item_that_is_not_base64_is_refused_and_the_rest_load() {
     assert_eq!(report["unreadableRows"], 1);
     assert_eq!(report["refused"][0]["itemId"], ids[1].as_str());
     assert_eq!(report["pulled"], 2);
-    assert_eq!(second.items(Some("host".to_owned())).unwrap().length(), 2);
+    assert_eq!(
+        second
+            .items(Some("host".to_owned()), None)
+            .unwrap()
+            .length(),
+        2
+    );
 
     fake.add_raw_vault_row(json!({ "id": "not-a-uuid" }));
     let report = json_of(&second.sync().await.unwrap());
@@ -1063,15 +1077,18 @@ async fn items_stay_visible_when_an_account_has_two_vaults() {
         first.sync().await.unwrap();
         second.sync().await.unwrap();
 
-        assert_eq!(first.items(None).unwrap().length(), 2);
-        assert_eq!(second.items(None).unwrap().length(), 2);
+        assert_eq!(first.items(None, None).unwrap().length(), 2);
+        assert_eq!(second.items(None, None).unwrap().length(), 2);
         assert_eq!(
             fake.vault_holding(&on_first),
             fake.vault_holding(&on_second)
         );
-        assert_ne!(first.get_item(on_second.clone()).unwrap(), JsValue::NULL);
+        assert_ne!(
+            first.get_item(on_second.clone(), None).unwrap(),
+            JsValue::NULL
+        );
         second.delete_item(on_first).unwrap();
-        assert_eq!(second.items(None).unwrap().length(), 1);
+        assert_eq!(second.items(None, None).unwrap().length(), 1);
     }
 }
 

@@ -1070,6 +1070,61 @@ async fn opening_a_terminal_can_be_cancelled() {
     assert!(matches!(result, Err(CoreError::Cancelled)));
 }
 
+/// A flow holds what opens the account, so it does not outlive a lock.
+#[tokio::test]
+async fn locking_empties_every_flow_in_progress() {
+    let fake = FakeServer::new();
+    let (first, address, issued) = registered(&fake, AccountSecurity::Password).await;
+    let change = first
+        .core
+        .prepare_password_change(
+            PASSWORD.to_owned(),
+            NEW_PASSWORD.to_owned(),
+            AccountSecurity::Password,
+        )
+        .await
+        .unwrap();
+    let recovery = first
+        .core
+        .begin_recovery(address.clone(), issued.recovery_code.clone())
+        .await
+        .unwrap();
+    let fresh = app(&fake);
+    let registration = fresh
+        .core
+        .prepare_registration(
+            email(),
+            PASSWORD.to_owned(),
+            AccountSecurity::Password,
+            None,
+        )
+        .await
+        .unwrap();
+
+    first.core.lock();
+    fresh.core.lock();
+
+    assert!(registration.credentials().is_none());
+    let invalid = |result: Result<(), CoreError>| {
+        assert!(matches!(result, Err(CoreError::InvalidInput { .. })));
+    };
+    invalid(
+        fresh
+            .core
+            .complete_registration(registration)
+            .await
+            .map(|_| ()),
+    );
+    invalid(
+        first
+            .core
+            .complete_password_change(change)
+            .await
+            .map(|_| ()),
+    );
+    invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
+}
+
 #[tokio::test]
 async fn a_failed_live_sync_says_which_failure_it_was() {
     let fake = FakeServer::new();

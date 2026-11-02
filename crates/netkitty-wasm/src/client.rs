@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -17,6 +17,7 @@ use netkitty_sync::{
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
+use zeroize::Zeroizing;
 
 use crate::error::{change_unknown, coded, from_crypto, from_model, from_sync, invalid};
 use crate::primitives::{from_js, parse_uuid, to_js};
@@ -24,6 +25,12 @@ use crate::transport::{BrowserLive, FetchTransport};
 
 fn now_ms() -> u64 {
     js_sys::Date::now() as u64
+}
+
+fn parse_secret_key(text: Option<String>) -> Result<Option<SecretKey>, JsValue> {
+    text.map(|text| SecretKey::parse(&Zeroizing::new(text)))
+        .transpose()
+        .map_err(from_crypto)
 }
 
 fn parse_mode(text: &str) -> Result<SecurityMode, JsValue> {
@@ -41,6 +48,8 @@ struct Session {
     device: DeviceInfo,
     store: Arc<Mutex<MemoryStore>>,
     engine: Arc<SyncEngine<MemoryStore>>,
+    /// A local write has happened since the last `exportState`.
+    unexported_writes: Cell<bool>,
 }
 
 impl Session {
@@ -198,13 +207,28 @@ fn credentials(issued: &IssuedSecrets) -> JsValue {
     to_js(&value).unwrap_or(JsValue::NULL)
 }
 
-fn item_to_js(id: &Uuid, item: &Item) -> Result<JsValue, JsValue> {
+/// `data` fields that hold secrets, for each kind that has them.
+fn secret_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "ssh_key" => &["private_openssh", "passphrase"],
+        "identity" => &["password"],
+        _ => &[],
+    }
+}
+
+fn item_to_js(id: &Uuid, item: &Item, include_secrets: bool) -> Result<JsValue, JsValue> {
+    let mut data = item.data.clone();
+    if !include_secrets && let Some(fields) = data.as_object_mut() {
+        for field in secret_fields(&item.kind) {
+            fields.remove(*field);
+        }
+    }
     let value = serde_json::json!({
         "id": id.to_string(),
         "kind": item.kind,
         "readOnly": item.is_read_only(),
         "hlc": item.hlc,
-        "data": item.data,
+        "data": data,
     });
     to_js(&value)
 }
@@ -279,6 +303,7 @@ impl NetKittyClient {
             device,
             store,
             engine,
+            unexported_writes: Cell::new(false),
         }));
         Ok(())
     }
@@ -296,9 +321,21 @@ impl NetKittyClient {
     }
 
     fn note_write(&self) {
+        if let Some(session) = &*self.shared.session.borrow() {
+            session.unexported_writes.set(true);
+        }
         if let Some(writes) = &*self.shared.live_writes.borrow() {
             writes.noted();
         }
+    }
+
+    fn discard_session(&self) {
+        self.stop_live();
+        self.shared.api.forget_tokens();
+        *self.shared.session.borrow_mut() = None;
+        *self.shared.registration.borrow_mut() = None;
+        *self.shared.recovery.borrow_mut() = None;
+        *self.shared.password_change.borrow_mut() = None;
     }
 
     fn device(&self, device_id: Option<String>) -> Result<DeviceInfo, JsValue> {
@@ -371,6 +408,7 @@ impl NetKittyClient {
         mode: String,
         invite_code: Option<String>,
     ) -> Result<JsValue, JsValue> {
+        let password = Zeroizing::new(password);
         let mode = parse_mode(&mode)?;
         let undecided = self.shared.registration.borrow();
         if undecided
@@ -483,10 +521,8 @@ impl NetKittyClient {
         saved_state: Option<String>,
         accept_kdf_change: Option<bool>,
     ) -> Result<(), JsValue> {
-        let held = secret_key
-            .map(|text| SecretKey::parse(&text))
-            .transpose()
-            .map_err(from_crypto)?;
+        let password = Zeroizing::new(password);
+        let held = parse_secret_key(secret_key)?;
         let state = Self::saved_state(saved_state)?;
         let device_id = match &state {
             Some(state) => Some(state.device_id().to_string()),
@@ -513,18 +549,31 @@ impl NetKittyClient {
     /// Ends the session on the server and locks.
     pub async fn logout(&self) -> Result<(), JsValue> {
         let result = self.shared.api.logout().await;
-        self.lock();
+        self.discard_session();
         result.map_err(from_sync)
     }
 
     /// Discards keys, tokens and decrypted items. Call it on idle and on tab close.
-    pub fn lock(&self) {
-        self.stop_live();
-        self.shared.api.forget_tokens();
-        *self.shared.session.borrow_mut() = None;
-        *self.shared.registration.borrow_mut() = None;
-        *self.shared.recovery.borrow_mut() = None;
-        *self.shared.password_change.borrow_mut() = None;
+    ///
+    /// Local writes live in this session until they are pushed or exported, so this refuses
+    /// to lose them: with writes pending and none of it exported, it throws with code
+    /// `unsynced_writes` and `pendingCount`, and nothing is locked. Sync, or call
+    /// `exportState` and save the result, and call this again. Passing `true` for
+    /// `discard_unsynced` locks anyway, for when the user chose that.
+    pub fn lock(&self, discard_unsynced: Option<bool>) -> Result<(), JsValue> {
+        if !discard_unsynced.unwrap_or(false)
+            && let Ok(session) = self.session()
+            && session.unexported_writes.get()
+        {
+            let pending = self.pending_count()?;
+            if pending > 0 {
+                let error = coded("unsynced_writes", "local writes would be lost");
+                Reflect::set(&error, &"pendingCount".into(), &(pending as f64).into())?;
+                return Err(error);
+            }
+        }
+        self.discard_session();
+        Ok(())
     }
 
     /// `password` or `password_and_secret_key`, from what this session signed in with, or
@@ -551,8 +600,12 @@ impl NetKittyClient {
     /// Envelopes and cursors as a string, safe for IndexedDB: no keys, no plaintext.
     #[wasm_bindgen(js_name = exportState)]
     pub fn export_state(&self) -> Result<String, JsValue> {
-        let state = self.session()?.store().export();
-        serde_json::to_string(&state).map_err(|_| invalid("could not encode the state"))
+        let session = self.session()?;
+        let state = session.store().export();
+        let text =
+            serde_json::to_string(&state).map_err(|_| invalid("could not encode the state"))?;
+        session.unexported_writes.set(false);
+        Ok(text)
     }
 
     /// First step of changing the password, and the security mode when `mode` differs.
@@ -569,6 +622,8 @@ impl NetKittyClient {
         new_password: String,
         mode: String,
     ) -> Result<Option<String>, JsValue> {
+        let current_password = Zeroizing::new(current_password);
+        let new_password = Zeroizing::new(new_password);
         let session = self.session()?;
         let mode = parse_mode(&mode)?;
         if self
@@ -580,10 +635,7 @@ impl NetKittyClient {
         {
             return Err(change_unknown(true));
         }
-        let held = secret_key
-            .map(|text| SecretKey::parse(&text))
-            .transpose()
-            .map_err(from_crypto)?;
+        let held = parse_secret_key(secret_key)?;
         let (account_key, pin) = {
             let store = session.store();
             (store.account_key_copy(), store.kdf_pin().cloned())
@@ -650,6 +702,7 @@ impl NetKittyClient {
         email: String,
         recovery_code: String,
     ) -> Result<(), JsValue> {
+        let recovery_code = Zeroizing::new(recovery_code);
         let code = RecoveryCode::parse(&recovery_code).map_err(from_crypto)?;
         let ticket = begin_recovery(&self.shared.api, &email, &code)
             .await
@@ -673,6 +726,7 @@ impl NetKittyClient {
     /// user saved may be in force.
     #[wasm_bindgen(js_name = prepareRecovery)]
     pub fn prepare_recovery(&self, new_password: String, mode: String) -> Result<JsValue, JsValue> {
+        let new_password = Zeroizing::new(new_password);
         let mode = parse_mode(&mode)?;
         let mut recovery = self.shared.recovery.borrow_mut();
         let in_progress = recovery
@@ -782,11 +836,9 @@ impl NetKittyClient {
         password: String,
         secret_key: Option<String>,
     ) -> Result<(), JsValue> {
+        let password = Zeroizing::new(password);
         let session = self.session()?;
-        let held = secret_key
-            .map(|text| SecretKey::parse(&text))
-            .transpose()
-            .map_err(from_crypto)?;
+        let held = parse_secret_key(secret_key)?;
         let pin = session.store().kdf_pin().cloned();
         delete_account(
             &self.shared.api,
@@ -797,7 +849,7 @@ impl NetKittyClient {
         )
         .await
         .map_err(from_sync)?;
-        self.lock();
+        self.discard_session();
         Ok(())
     }
 
@@ -840,7 +892,14 @@ impl NetKittyClient {
     /// Visible items as `{ id, kind, readOnly, hlc, data }`, optionally of one kind.
     /// `readOnly` items came from a newer version, so show them with a prompt to update.
     /// Unknown kinds and deletions never appear.
-    pub fn items(&self, kind: Option<String>) -> Result<Array, JsValue> {
+    ///
+    /// `data` leaves out private keys, their passphrases and identity passwords unless
+    /// `include_secrets` is set, so that listing a vault does not put them in JS.
+    pub fn items(
+        &self,
+        kind: Option<String>,
+        include_secrets: Option<bool>,
+    ) -> Result<Array, JsValue> {
         let session = self.session()?;
         let vaults = session.vaults()?;
         let store = session.store();
@@ -851,16 +910,17 @@ impl NetKittyClient {
                 .map_err(|reason| coded("store", &reason))?;
             for (id, item) in vault_session.visible() {
                 if kind.as_deref().is_none_or(|wanted| wanted == item.kind) {
-                    result.push(&item_to_js(id, item)?);
+                    result.push(&item_to_js(id, item, include_secrets.unwrap_or(false))?);
                 }
             }
         }
         Ok(result)
     }
 
-    /// One visible item, or `null`.
+    /// One visible item, or `null`. Secrets are left out as in `items`, and this is the
+    /// call for asking for them, one item at a time.
     #[wasm_bindgen(js_name = getItem)]
-    pub fn get_item(&self, id: String) -> Result<JsValue, JsValue> {
+    pub fn get_item(&self, id: String, include_secrets: Option<bool>) -> Result<JsValue, JsValue> {
         let id = parse_uuid(&id)?;
         let session = self.session()?;
         let vault = session.vault_for(&id)?;
@@ -875,7 +935,7 @@ impl NetKittyClient {
                     Visibility::Visible | Visibility::ReadOnly
                 ) =>
             {
-                item_to_js(&id, item)
+                item_to_js(&id, item, include_secrets.unwrap_or(false))
             }
             _ => Ok(JsValue::NULL),
         }
@@ -897,20 +957,29 @@ impl NetKittyClient {
     }
 
     /// Replaces an item's `data`. Fields this build does not know are kept as long as
-    /// the object came from `items` or `getItem`.
+    /// the object came from `items` or `getItem`. So are secrets `items` left out: a secret
+    /// field that is absent keeps its value, and `null` clears it.
     #[wasm_bindgen(js_name = updateItem)]
     pub fn update_item(&self, id: String, data: JsValue) -> Result<(), JsValue> {
         let id = parse_uuid(&id)?;
-        let value = from_js(&data)?;
+        let mut value: serde_json::Value = from_js(&data)?;
         let session = self.session()?;
         let vault = session.vault_for(&id)?;
         let mut store = session.store();
-        let kind = store
+        let current = store
             .session(&vault)
             .map_err(|reason| coded("store", &reason))?
             .get(&id)
-            .map(|item| item.kind.clone())
             .ok_or_else(|| coded("not_found", "no such item"))?;
+        let kind = current.kind.clone();
+        if let Some(fields) = value.as_object_mut() {
+            for field in secret_fields(&kind) {
+                if let (false, Some(kept)) = (fields.contains_key(*field), current.data.get(*field))
+                {
+                    fields.insert((*field).to_owned(), kept.clone());
+                }
+            }
+        }
         let typed = ItemData::from_parts(&kind, &value).map_err(from_model)?;
         store
             .update(&vault, &id, &typed)
