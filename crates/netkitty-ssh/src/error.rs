@@ -55,6 +55,9 @@ pub enum SshError {
     Cancelled,
     #[error("SFTP error: {0}")]
     Sftp(String),
+    /// A path the server could be using against this client, escaped for display.
+    #[error("refusing an unsafe remote name: {0}")]
+    UnsafeName(String),
     #[error("local I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("SSH protocol error: {0}")]

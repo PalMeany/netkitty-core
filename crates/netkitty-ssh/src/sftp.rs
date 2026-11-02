@@ -37,6 +37,11 @@ pub struct SftpEntry {
     pub permissions: Option<u32>,
     /// Seconds since the epoch.
     pub modified: Option<u32>,
+    /// The server sent a name no file should have, with a path separator or a control
+    /// character. A UI must not use it as a local file name or print it raw. It is listed rather than dropped, so that the server cannot hide a
+    /// file by naming it this way. `path` is then empty: no path built from such a name
+    /// means what it looks like, and [`SftpClient::download`] refuses an empty one.
+    pub unsafe_name: bool,
 }
 
 /// Called with bytes done and the total, when known.
@@ -54,7 +59,25 @@ impl fmt::Debug for SftpClient {
     }
 }
 
+/// One path component that a server could use against this client.
+fn is_unsafe_name(name: &str) -> bool {
+    name == "."
+        || name == ".."
+        || name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\') || character.is_control())
+}
+
+/// Whether a remote path leaves its directory or hides what it is.
+fn is_unsafe_path(path: &str) -> bool {
+    path.split('/')
+        .filter(|component| !component.is_empty())
+        .any(is_unsafe_name)
+}
+
 fn entry(name: String, path: String, attributes: &FileAttributes) -> SftpEntry {
+    let unsafe_name = is_unsafe_name(&name);
+    let path = if unsafe_name { String::new() } else { path };
     let kind = match attributes.file_type() {
         FileType::File => EntryKind::File,
         FileType::Dir => EntryKind::Directory,
@@ -68,6 +91,7 @@ fn entry(name: String, path: String, attributes: &FileAttributes) -> SftpEntry {
         size: attributes.size,
         permissions: attributes.permissions.map(|mode| mode & MODE_MASK),
         modified: attributes.mtime,
+        unsafe_name,
     }
 }
 
@@ -226,14 +250,14 @@ impl SftpClient {
         Ok(self.sftp.canonicalize(path).await?)
     }
 
-    /// Directory entries, without `.` and `..`, sorted by name.
+    /// Directory entries, sorted by name. `.` and `..` never appear, because russh-sftp
+    /// drops them.
     pub async fn list(&self, path: &str) -> Result<Vec<SftpEntry>> {
         let mut entries: Vec<SftpEntry> = self
             .sftp
             .read_dir(path)
             .await?
             .map(|item| entry(item.file_name(), item.path(), &item.metadata()))
-            .filter(|item| item.name != "." && item.name != "..")
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
@@ -431,7 +455,8 @@ impl SftpClient {
     /// Downloads to a local file. It goes to a temporary name in the target's directory and
     /// is renamed into place once complete, so on cancellation or failure the target is as
     /// it was and only the temporary file is removed. An existing target keeps its mode,
-    /// and a symlink is written through.
+    /// and a symlink is written through. A path with an unsafe component fails with
+    /// [`SshError::UnsafeName`].
     pub async fn download(
         &self,
         remote: &str,
@@ -439,6 +464,9 @@ impl SftpClient {
         progress: ProgressFn<'_>,
         cancel: &CancelToken,
     ) -> Result<u64> {
+        if remote.is_empty() || is_unsafe_path(remote) {
+            return Err(SshError::UnsafeName(remote.escape_debug().to_string()));
+        }
         let total = self.sftp.metadata(remote).await?.size;
         let mut source = self.sftp.open(remote).await?;
         let target = local_target(local).await?;

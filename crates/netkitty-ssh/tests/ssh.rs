@@ -744,6 +744,72 @@ async fn overwriting_works_on_a_server_with_plain_rename() {
     assert_eq!(names_in(&server.root), vec!["target.conf"]);
 }
 
+const HOSTILE_NAMES: [&str; 8] = [
+    "../../../.ssh/authorized_keys",
+    "sub/dir/x",
+    "..\\..\\evil.exe",
+    "name\u{1b}[2Jspoof",
+    "new\nline",
+    "nul\0name",
+    "del\u{7f}name",
+    "c1\u{9b}name",
+];
+
+#[tokio::test]
+async fn hostile_names_are_flagged_and_cannot_be_downloaded() {
+    let policy = AuthPolicy {
+        sftp_extra_names: HOSTILE_NAMES.to_vec(),
+        ..AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    std::fs::write(server.root.join("plain.txt"), b"fine").unwrap();
+    std::fs::write(server.root.join("caf\u{e9} (1).txt"), b"fine").unwrap();
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+
+    let listing = sftp.list("/").await.unwrap();
+
+    assert_eq!(listing.len(), HOSTILE_NAMES.len() + 2, "none are dropped");
+    for entry in &listing {
+        let expected = HOSTILE_NAMES.contains(&entry.name.as_str());
+        assert_eq!(entry.unsafe_name, expected, "{:?}", entry.name);
+    }
+    let local = tempfile::tempdir().unwrap();
+    let target = local.path().join("target");
+    for entry in listing.iter().filter(|entry| entry.unsafe_name) {
+        let error = sftp
+            .download(&entry.path, &target, &no_progress(), &CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SshError::UnsafeName(_)), "{error}");
+    }
+    assert!(!target.exists());
+    sftp.download("/plain.txt", &target, &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_path_with_a_dot_component_is_refused() {
+    let server = TestServer::start("host_a").await;
+    std::fs::write(server.root.join("plain.txt"), b"fine").unwrap();
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let target = local.path().join("target");
+
+    for path in ["", ".", "..", "/a/../plain.txt", "/./plain.txt"] {
+        let error = sftp
+            .download(path, &target, &no_progress(), &CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SshError::UnsafeName(_)),
+            "{path:?}: {error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn sftp_file_operations() {
     let server = TestServer::start("host_a").await;

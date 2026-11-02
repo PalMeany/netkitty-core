@@ -97,6 +97,8 @@ pub struct AuthPolicy {
     pub silent_after_answer: bool,
     /// Refuses to rename over an existing file, as plain SFTP v3 specifies.
     pub sftp_rename_refuses_existing: bool,
+    /// Adds these to every directory listing, as a hostile server would.
+    pub sftp_extra_names: Vec<&'static str>,
 }
 
 impl Default for AuthPolicy {
@@ -112,6 +114,7 @@ impl Default for AuthPolicy {
             silent_after_key_exchange: false,
             silent_after_answer: false,
             sftp_rename_refuses_existing: false,
+            sftp_extra_names: Vec::new(),
         }
     }
 }
@@ -605,6 +608,9 @@ impl russh_sftp::server::Handler for SftpServer {
                 entry.file_name().to_string_lossy().into_owned(),
                 attrs_of(&metadata),
             ));
+        }
+        for name in &self.policy.sftp_extra_names {
+            files.push(File::new((*name).to_owned(), FileAttributes::default()));
         }
         Ok(Name { id, files })
     }

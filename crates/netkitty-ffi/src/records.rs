@@ -294,6 +294,10 @@ pub struct RemoteEntry {
     pub size: Option<u64>,
     pub permissions: Option<u32>,
     pub modified_secs: Option<u32>,
+    /// The server sent a name no file should have, with a path separator or a control
+    /// character. Show that it is unsafe, escape it, and never
+    /// build a local path from it. `path` is then empty, and `download` refuses that.
+    pub unsafe_name: bool,
 }
 
 impl From<SftpEntry> for RemoteEntry {
@@ -310,6 +314,7 @@ impl From<SftpEntry> for RemoteEntry {
             size: entry.size,
             permissions: entry.permissions,
             modified_secs: entry.modified,
+            unsafe_name: entry.unsafe_name,
         }
     }
 }
