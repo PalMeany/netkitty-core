@@ -1016,6 +1016,10 @@ async fn revoked_session_reports_expiry_and_clears_tokens() {
     fake.revoke_all_sessions();
     let error = first.engine.sync_all().await.unwrap_err();
     assert!(matches!(error, SyncError::SessionExpired));
+    let again = first.engine.sync_all().await.unwrap_err();
+    assert!(matches!(again, SyncError::SessionExpired), "{again}");
+    let refresh = first.api.refresh().await.unwrap_err();
+    assert!(matches!(refresh, SyncError::SessionExpired), "{refresh}");
     assert!(!first.api.has_session());
     assert_eq!(sink.0.lock().unwrap().as_slice(), &[None]);
 }
@@ -2550,6 +2554,23 @@ fn the_memory_store_keeps_the_base_of_an_edit_across_an_export() {
         restored.unwrap().edit_base(&upload.id, &item).unwrap(),
         base
     );
+}
+
+/// Signing out is not the same as a session ending, and a new session clears it.
+#[tokio::test]
+async fn an_expired_session_says_so_until_the_next_one() {
+    let (fake, url) = server();
+    let (first, _) = pair(&fake, &url).await;
+    let email = first.store().email().unwrap().unwrap();
+    fake.revoke_all_sessions();
+    first.engine.sync_all().await.unwrap_err();
+
+    first.login(&email, PASSWORD, None).await.unwrap();
+    first.engine.sync_all().await.unwrap();
+
+    first.api.clear_session();
+    let error = first.engine.sync_all().await.unwrap_err();
+    assert!(matches!(error, SyncError::NotSignedIn), "{error}");
 }
 
 /// A proxy in front of the server: the application did its work, and the client only gets

@@ -1,4 +1,5 @@
 use core::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::lock::Mutex as AsyncMutex;
@@ -29,6 +30,8 @@ pub struct ApiClient {
     server: ServerUrl,
     transport: Arc<dyn HttpTransport>,
     tokens: Mutex<Option<Tokens>>,
+    /// The server refused the refresh token, which is why `tokens` is empty.
+    session_expired: AtomicBool,
     /// Refresh tokens rotate and reuse revokes the session, so only one refresh may run.
     refresh_gate: AsyncMutex<()>,
     token_sink: Mutex<Option<Arc<dyn TokenSink>>>,
@@ -98,6 +101,7 @@ impl ApiClient {
             server,
             transport,
             tokens: Mutex::new(None),
+            session_expired: AtomicBool::new(false),
             refresh_gate: AsyncMutex::new(()),
             token_sink: Mutex::new(None),
             limits: Mutex::new(None),
@@ -114,7 +118,18 @@ impl ApiClient {
 
     /// Restores a session read back from the `SecretStore`.
     pub fn set_tokens(&self, tokens: Tokens) {
+        self.session_expired.store(false, Ordering::SeqCst);
         *locked(&self.tokens) = Some(tokens);
+    }
+
+    /// Why there are no tokens. A session the server ended stays that until the next one
+    /// starts, so that the calls after the first failure say the same thing.
+    fn no_session(&self) -> SyncError {
+        if self.session_expired.load(Ordering::SeqCst) {
+            SyncError::SessionExpired
+        } else {
+            SyncError::NotSignedIn
+        }
     }
 
     pub fn has_session(&self) -> bool {
@@ -140,6 +155,7 @@ impl ApiClient {
     }
 
     fn store_tokens(&self, tokens: Option<Tokens>) {
+        self.session_expired.store(false, Ordering::SeqCst);
         let sink = locked(&self.token_sink).clone();
         if let Some(sink) = sink {
             sink.tokens_changed(tokens.as_ref());
@@ -183,7 +199,7 @@ impl ApiClient {
         path: &str,
         body: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<HttpResponse> {
-        let bearer = self.access_token().ok_or(SyncError::NotSignedIn)?;
+        let bearer = self.access_token().ok_or_else(|| self.no_session())?;
         let first = self
             .send_authed(method, path, body.clone(), bearer.clone())
             .await?;
@@ -195,7 +211,7 @@ impl ApiClient {
             return Err(error);
         }
         self.refresh_after(&bearer).await?;
-        let bearer = self.access_token().ok_or(SyncError::NotSignedIn)?;
+        let bearer = self.access_token().ok_or_else(|| self.no_session())?;
         expect_success(self.send_authed(method, path, body, bearer).await?)
     }
 
@@ -232,7 +248,7 @@ impl ApiClient {
         let refresh_token = locked(&self.tokens)
             .as_ref()
             .map(|tokens| Zeroizing::new(tokens.refresh_token().to_owned()))
-            .ok_or(SyncError::NotSignedIn)?;
+            .ok_or_else(|| self.no_session())?;
         let body = RefreshRequest {
             refresh_token: &refresh_token,
         };
@@ -247,6 +263,7 @@ impl ApiClient {
             }
             Err(error) if error.is_code(&ApiCode::Unauthorized) => {
                 self.store_tokens(None);
+                self.session_expired.store(true, Ordering::SeqCst);
                 Err(SyncError::SessionExpired)
             }
             Err(error) => Err(error),
