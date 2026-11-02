@@ -969,6 +969,11 @@ impl NetKittyCore {
     /// [`CoreError::CredentialChangeUnknown`] means nothing changed. After a `may_retry`
     /// failure or a rate limit, call this again with the same object: it resends exactly
     /// the same thing, and never makes new secrets.
+    ///
+    /// With `verification_pending`, the answer is the same for an address someone else
+    /// already holds. So nothing is stored: no vault on a fresh device, no key derivation
+    /// settings and no secret key. Signing in after verifying does that, and in secret key
+    /// mode the user types the key then, from what they saved.
     pub async fn complete_registration(
         &self,
         pending: Arc<PendingRegistration>,
@@ -1013,13 +1018,17 @@ impl NetKittyCore {
                 let new_account_key = locked(&pending.new_account_key).take();
                 if inner.locked_since(generation) {
                     // Making a vault here would unlock one, and its key went with the lock.
-                    if new_account {
+                    if new_account && !verification_pending {
                         drop(store);
                         remote.api.clear_session();
                         return Err(CoreError::CredentialChangeUnknown { may_retry: false });
                     }
                     remote.api.forget_tokens();
                 }
+                // With verification on, the server answers the same for an address someone
+                // else holds, so nothing about this account is known to be true yet. A fresh
+                // device stays fresh, and only the login after verifying stores anything.
+                let new_account_key = new_account_key.filter(|_| !verification_pending);
                 let created = match &new_account_key {
                     Some(key) => store
                         .create_local_as(prepared.account_id(), key)
@@ -1027,11 +1036,17 @@ impl NetKittyCore {
                     None => Ok(()),
                 };
                 created
-                    .and_then(|()| {
-                        store.mark_registered(remote.api.server().as_str(), &pending.email)
+                    .and_then(|()| match new_account && verification_pending {
+                        true => Ok(()),
+                        false => {
+                            store.mark_registered(remote.api.server().as_str(), &pending.email)
+                        }
                     })
-                    .and_then(|()| {
-                        store.set_kdf_pin(&KdfPin::new(&pending.email, prepared.kdf().clone()))
+                    .and_then(|()| match verification_pending {
+                        true => Ok(()),
+                        false => {
+                            store.set_kdf_pin(&KdfPin::new(&pending.email, prepared.kdf().clone()))
+                        }
                     })
                     .map(|()| new_account_key)
             };
@@ -1047,7 +1062,10 @@ impl NetKittyCore {
                 )
             });
             let key = prepared.issued().secret_key.as_ref();
-            let secret_key_failure = soft(inner.keep_secret_key(&pending.email, key));
+            let secret_key_failure = match verification_pending {
+                true => None,
+                false => soft(inner.keep_secret_key(&pending.email, key)),
+            };
             Ok(CredentialsCommitted {
                 verification_pending,
                 secret_store_failure: account_key_failure.or(secret_key_failure),

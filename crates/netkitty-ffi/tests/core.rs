@@ -1125,6 +1125,46 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+/// Registering someone else's address gets the same answer, and used to leave the device
+/// with a vault, a pin and a key for an account it had no part in.
+#[tokio::test]
+async fn a_pending_verification_stores_nothing_until_it_is_settled() {
+    let fake = FakeServer::new();
+    fake.configure(|instance| instance["email_verification"] = json!(true));
+    let device = app(&fake);
+    let address = email();
+    let pending = device
+        .core
+        .prepare_registration(
+            address.clone(),
+            PASSWORD.to_owned(),
+            AccountSecurity::PasswordAndSecretKey,
+            None,
+        )
+        .await
+        .unwrap();
+    let secret_key = pending.credentials().unwrap().secret_key.unwrap();
+    let committed = device.core.complete_registration(pending).await.unwrap();
+    assert!(committed.verification_pending);
+
+    let status = device.core.status().unwrap();
+    assert!(!status.has_vault && !status.signed_in);
+    assert_eq!(status.email, None);
+    assert!(device.secrets.0.lock().unwrap().is_empty());
+
+    let token = fake.verification_token(&address).unwrap();
+    device.core.verify_email(token).await.unwrap();
+    let error = login(&device, &address, PASSWORD).await.unwrap_err();
+    assert!(matches!(error, CoreError::SecretKeyRequired), "{error}");
+    device
+        .core
+        .login(address, PASSWORD.to_owned(), Some(secret_key))
+        .await
+        .unwrap();
+    device.core.sync_now().await.unwrap();
+    assert!(device.core.status().unwrap().signed_in);
+}
+
 /// New secrets over a commit that may have gone through would leave the user holding the
 /// wrong ones. The web client has always refused this.
 #[tokio::test]
