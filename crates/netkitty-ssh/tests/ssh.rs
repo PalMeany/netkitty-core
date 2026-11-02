@@ -952,7 +952,7 @@ async fn overwriting_works_on_a_server_with_plain_rename() {
     assert_eq!(names_in(&server.root), vec!["target.conf"]);
 }
 
-const HOSTILE_NAMES: [&str; 8] = [
+const HOSTILE_NAMES: [&str; 14] = [
     "../../../.ssh/authorized_keys",
     "sub/dir/x",
     "..\\..\\evil.exe",
@@ -961,7 +961,130 @@ const HOSTILE_NAMES: [&str; 8] = [
     "nul\0name",
     "del\u{7f}name",
     "c1\u{9b}name",
+    "a\u{202e}txt.exe",
+    "zero\u{200b}width",
+    "soft\u{ad}hyphen",
+    "tag\u{e0041}name",
+    "bom\u{feff}name",
+    "line\u{2028}break",
 ];
+
+/// A remote private key used to land as `0644`, and a local one the same way round.
+#[tokio::test]
+async fn new_files_keep_the_mode_of_their_source() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let cancel = CancelToken::new();
+
+    let remote = server.root.join("id_ed25519");
+    std::fs::write(&remote, b"PRIVATE KEY").unwrap();
+    set_mode(&remote, 0o600);
+    let target = local.path().join("id_ed25519");
+    sftp.download("/id_ed25519", &target, &no_progress(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(mode_of(&target), 0o600);
+
+    let source = local.path().join("secret.env");
+    std::fs::write(&source, b"TOKEN=x").unwrap();
+    set_mode(&source, 0o600);
+    sftp.upload(&source, "/secret.env", &no_progress(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(mode_of(&server.root.join("secret.env")), 0o600);
+
+    // More open than that is fine, as far as the umask lets it be, and the set-user-ID bit
+    // does not travel. The owner can always get at the copy.
+    set_mode(&remote, 0o4640);
+    let target = local.path().join("shared");
+    sftp.download("/id_ed25519", &target, &no_progress(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(mode_of(&target), 0o640);
+    set_mode(&remote, 0o400);
+    let target = local.path().join("read only");
+    sftp.download("/id_ed25519", &target, &no_progress(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(mode_of(&target), 0o600);
+}
+
+/// A writable file in a read-only folder still fails rather than being written in place,
+/// but it has to say why.
+#[tokio::test]
+async fn a_read_only_folder_fails_clearly_and_changes_nothing() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let cancel = CancelToken::new();
+    let source = local.path().join("new");
+    std::fs::write(&source, b"new content").unwrap();
+
+    let remote = server.root.join("etc");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(remote.join("app.conf"), b"old").unwrap();
+    set_mode(&remote, 0o555);
+    let error = sftp
+        .upload(&source, "/etc/app.conf", &no_progress(), &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("/etc does not allow new files"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(remote.join("app.conf")).unwrap(),
+        "old"
+    );
+    set_mode(&remote, 0o755);
+
+    let folder = local.path().join("read-only");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("file"), b"old").unwrap();
+    set_mode(&folder, 0o555);
+    let error = sftp
+        .download(
+            "/etc/app.conf",
+            &folder.join("file"),
+            &no_progress(),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not allow new files"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(folder.join("file")).unwrap(), "old");
+    set_mode(&folder, 0o755);
+}
+
+/// What replacing means, as documented on `upload`: other names stay on the old content.
+#[tokio::test]
+async fn replacing_leaves_other_hard_links_on_the_old_content() {
+    let server = TestServer::start("host_a").await;
+    let session = logged_in(&server).await;
+    let sftp = session.open_sftp().await.unwrap();
+    let local = tempfile::tempdir().unwrap();
+    std::fs::write(server.root.join("linked"), b"old").unwrap();
+    std::fs::hard_link(server.root.join("linked"), server.root.join("other")).unwrap();
+    let source = local.path().join("new");
+    std::fs::write(&source, b"new").unwrap();
+    sftp.upload(&source, "/linked", &no_progress(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(server.root.join("linked")).unwrap(),
+        "new"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.root.join("other")).unwrap(),
+        "old"
+    );
+}
 
 #[tokio::test]
 async fn hostile_names_are_flagged_and_cannot_be_downloaded() {

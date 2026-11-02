@@ -39,9 +39,10 @@ pub struct SftpEntry {
     pub permissions: Option<u32>,
     /// Seconds since the epoch.
     pub modified: Option<u32>,
-    /// The server sent a name no file should have, with a path separator or a control
-    /// character. A UI must not use it as a local file name or print it raw. It is listed rather than dropped, so that the server cannot hide a
-    /// file by naming it this way. `path` is then empty: no path built from such a name
+    /// The server sent a name no file should have, with a path separator, a control
+    /// character, or a Unicode format character that can hide what the name says. A UI must
+    /// not use it as a local file name or print it raw. It is listed rather than dropped, so
+    /// that the server cannot hide a file by naming it this way. `path` is then empty: no path built from such a name
     /// means what it looks like, and [`SftpClient::download`] refuses an empty one.
     pub unsafe_name: bool,
 }
@@ -62,13 +63,44 @@ impl fmt::Debug for SftpClient {
     }
 }
 
+/// Unicode's `Cf` characters, which draw nothing or reorder what is drawn, and the line and
+/// paragraph separators. `a\u{202e}txt.exe` shows as `aexe.txt`, so a name holding one does
+/// not say what it is. `char` has no method for these, so this is the table from Unicode 16.
+fn is_format_character(character: char) -> bool {
+    matches!(
+        character as u32,
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 /// One path component that a server could use against this client.
 fn is_unsafe_name(name: &str) -> bool {
     name == "."
         || name == ".."
-        || name
-            .chars()
-            .any(|character| matches!(character, '/' | '\\') || character.is_control())
+        || name.chars().any(|character| {
+            matches!(character, '/' | '\\')
+                || character.is_control()
+                || is_format_character(character)
+        })
 }
 
 /// Whether a remote path leaves its directory or hides what it is.
@@ -133,6 +165,41 @@ fn no_attributes() -> FileAttributes {
     }
 }
 
+/// What a new file starts as: the source's permission bits, for the receiving side to mask
+/// with its umask. The owner keeps read and write so that the copy stays usable, and a source
+/// that reports no mode counts as private.
+fn new_file_mode(source: Option<u32>) -> u32 {
+    source.map_or(PRIVATE_MODE, |mode| (mode & 0o777) | PRIVATE_MODE)
+}
+
+#[cfg(unix)]
+fn local_mode(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn local_mode(_metadata: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// The way a transfer fails in a folder that takes no new files. The file itself may well be
+/// writable, but a transfer always starts under a temporary name next to it, and it stays that
+/// way: writing in place would leave half a file behind on any failure.
+fn no_new_files(folder: impl fmt::Display) -> SshError {
+    SshError::Sftp(format!(
+        "{folder} does not allow new files, which a transfer needs for its temporary file"
+    ))
+}
+
+fn remote_folder(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(end) => &path[..end],
+        None => ".",
+    }
+}
+
 fn is_not_found(error: &SftpError) -> bool {
     matches!(error, SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile)
 }
@@ -193,22 +260,33 @@ async fn local_target(local: &Path) -> Result<LocalTarget> {
 }
 
 /// Writes the download to a new `temporary`. Over an existing file it starts private, since
-/// the target may be, and takes the target's mode at the end.
+/// the target may be, and takes the target's mode at the end. A new file starts as
+/// `new_mode`, and the umask applies.
 async fn receive(
     source: &mut russh_sftp::client::fs::File,
     total: Option<u64>,
     temporary: &Path,
     existing: Option<std::fs::Permissions>,
+    new_mode: u32,
     progress: ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> Result<u64> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if existing.is_some() {
-        options.mode(PRIVATE_MODE);
-    }
-    let mut target = options.open(temporary).await?;
+    options.mode(if existing.is_some() {
+        PRIVATE_MODE
+    } else {
+        new_mode
+    });
+    #[cfg(not(unix))]
+    let _ = new_mode;
+    let mut target = options.open(temporary).await.map_err(|error| {
+        match (error.kind(), temporary.parent()) {
+            (std::io::ErrorKind::PermissionDenied, Some(folder)) => no_new_files(folder.display()),
+            _ => error.into(),
+        }
+    })?;
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut done = 0u64;
     progress(0, total);
@@ -301,7 +379,14 @@ impl SftpClient {
     /// Uploads a local file. It goes to a temporary name in the target's directory and is
     /// renamed into place once complete, so on cancellation or failure the target is as it
     /// was and only the temporary file is removed. An existing target keeps its mode, and
-    /// a symlink is written through.
+    /// a symlink is written through. A new file takes the source's mode, masked by the
+    /// server's umask, so a private file stays private.
+    ///
+    /// Replacing makes a new file, with what that means. Other hard links to the target keep
+    /// the old content. The owner becomes the signed-in user, and ACLs and extended
+    /// attributes are not carried over. A folder that allows no new files fails with a
+    /// message saying so, even if the file itself is writable: writing in place could leave
+    /// half a file behind.
     pub async fn upload(
         &self,
         local: &Path,
@@ -310,12 +395,22 @@ impl SftpClient {
         cancel: &CancelToken,
     ) -> Result<u64> {
         let mut source = tokio::fs::File::open(local).await?;
-        let total = source.metadata().await?.len();
+        let metadata = source.metadata().await?;
+        let total = metadata.len();
+        let new_mode = new_file_mode(local_mode(&metadata));
         let target = self.remote_target(remote).await?;
         let temporary = sibling(&target.path)?;
         let result = async {
             let sent = self
-                .send(&mut source, total, &temporary, &target, progress, cancel)
+                .send(
+                    &mut source,
+                    total,
+                    &temporary,
+                    &target,
+                    new_mode,
+                    progress,
+                    cancel,
+                )
                 .await?;
             self.replace(&temporary, &target).await?;
             Ok(sent)
@@ -356,23 +451,39 @@ impl SftpClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         source: &mut tokio::fs::File,
         total: u64,
         temporary: &str,
         target: &RemoteTarget,
+        new_mode: u32,
         progress: ProgressFn<'_>,
         cancel: &CancelToken,
     ) -> Result<u64> {
         // The target's content must not sit in a file more open than the target.
         let mut attributes = no_attributes();
-        attributes.permissions = target.existing.map(|_| PRIVATE_MODE);
+        attributes.permissions = Some(match target.existing {
+            Some(_) => PRIVATE_MODE,
+            None => new_mode,
+        });
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
         let mut file = self
             .sftp
             .open_with_flags_and_attributes(temporary, flags, attributes)
-            .await?;
+            .await
+            .map_err(|error| match &error {
+                // Over an existing file the folder is there, whatever the server says.
+                SftpError::Status(status)
+                    if status.status_code == StatusCode::PermissionDenied
+                        || (target.existing.is_some()
+                            && status.status_code == StatusCode::NoSuchFile) =>
+                {
+                    no_new_files(remote_folder(temporary))
+                }
+                _ => error.into(),
+            })?;
         let mut buffer = vec![0u8; CHUNK_SIZE];
         let mut done = 0u64;
         progress(0, Some(total));
@@ -463,8 +574,11 @@ impl SftpClient {
     /// Downloads to a local file. It goes to a temporary name in the target's directory and
     /// is renamed into place once complete, so on cancellation or failure the target is as
     /// it was and only the temporary file is removed. An existing target keeps its mode,
-    /// and a symlink is written through. A path with an unsafe component fails with
-    /// [`SshError::UnsafeName`].
+    /// and a symlink is written through. A new file takes the remote file's mode, masked by
+    /// the local umask, so a private file stays private. A path with an unsafe component
+    /// fails with [`SshError::UnsafeName`].
+    ///
+    /// Replacing makes a new file, as described at [`Self::upload`].
     pub async fn download(
         &self,
         remote: &str,
@@ -475,7 +589,9 @@ impl SftpClient {
         if remote.is_empty() || is_unsafe_path(remote) {
             return Err(SshError::UnsafeName(remote.escape_debug().to_string()));
         }
-        let total = self.sftp.metadata(remote).await?.size;
+        let found = self.sftp.metadata(remote).await?;
+        let total = found.size;
+        let new_mode = new_file_mode(found.permissions);
         let mut source = self.sftp.open(remote).await?;
         let target = local_target(local).await?;
         let temporary = local_sibling(&target.path)?;
@@ -485,6 +601,7 @@ impl SftpClient {
                 total,
                 &temporary,
                 target.existing,
+                new_mode,
                 progress,
                 cancel,
             )

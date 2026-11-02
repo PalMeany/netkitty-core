@@ -11,7 +11,9 @@
 
 mod support;
 
+use std::fs::Permissions;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -295,6 +297,27 @@ async fn real_openssh_server() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&back).unwrap(), data);
+
+    // A private file stays private, in both directions.
+    let private = sshd.dir.path().join("private.key");
+    std::fs::write(&private, b"PRIVATE").unwrap();
+    std::fs::set_permissions(&private, Permissions::from_mode(0o600)).unwrap();
+    let remote_private = format!("{base}/private.key");
+    sftp.upload(&private, &remote_private, &progress, &cancel)
+        .await
+        .unwrap();
+    let stat = sftp.stat(&remote_private).await.unwrap();
+    assert_eq!(stat.permissions, Some(0o600));
+    let private_back = sshd.dir.path().join("private.back");
+    sftp.download(&remote_private, &private_back, &progress, &cancel)
+        .await
+        .unwrap();
+    let local_mode = std::fs::metadata(&private_back)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(local_mode & 0o777, 0o600);
+    sftp.delete(&remote_private).await.unwrap();
 
     // A real server refuses a plain rename over an existing file.
     sftp.chmod(&remote, 0o640).await.unwrap();

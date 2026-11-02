@@ -641,12 +641,15 @@ impl russh_sftp::server::Handler for SftpServer {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        use std::os::unix::fs::OpenOptionsExt;
         let path = self.resolve(&filename);
-        let file = std::fs::OpenOptions::from(pflags)
-            .open(path)
-            .map_err(|_| StatusCode::NoSuchFile)?;
+        let mut options = std::fs::OpenOptions::from(pflags);
+        if let Some(mode) = attrs.permissions {
+            options.mode(mode);
+        }
+        let file = options.open(path).map_err(|_| StatusCode::NoSuchFile)?;
         let handle = self.handle();
         self.files.insert(handle.clone(), file);
         Ok(Handle { id, handle })
