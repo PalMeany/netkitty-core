@@ -10,8 +10,8 @@ use netkitty_crypto::{CryptoError, KdfParams, SecretKey, b64};
 use netkitty_model::{Hlc, Host, Item, ItemData};
 use netkitty_sync::testing::{FakeLive, FakeServer};
 use netkitty_sync::{
-    ApiClient, ApiCode, BatchItem, HttpTransport, LiveMode, LiveSync, MemoryStore,
-    POLL_INTERVAL_MS, RefusalReason, SecurityMode, ServerUrl, SyncEngine,
+    ApiClient, ApiCode, BatchItem, HttpTransport, LiveMode, LiveSync, LocalWrites, MemoryStore,
+    POLL_INTERVAL_MS, PUSH_DEBOUNCE_MS, RefusalReason, SecurityMode, ServerUrl, SyncEngine,
     SyncError, SyncListener, SyncReport, TokenSink, Tokens,
 };
 use serde_json::json;
@@ -1418,6 +1418,7 @@ struct Live {
     listener: Arc<RecordingListener>,
     transport: FakeLive,
     device: Arc<Device>,
+    writes: LocalWrites,
 }
 
 fn start_live(device: Device, fake: &FakeServer) -> Live {
@@ -1426,6 +1427,7 @@ fn start_live(device: Device, fake: &FakeServer) -> Live {
     let listener = Arc::new(RecordingListener::default());
     let transport = fake.live();
     let live = LiveSync::new(engine, Arc::new(transport.clone()), listener.clone());
+    let writes = live.local_writes();
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(live.run(stopped));
     Live {
@@ -1434,6 +1436,7 @@ fn start_live(device: Device, fake: &FakeServer) -> Live {
         listener,
         transport,
         device,
+        writes,
     }
 }
 
@@ -1455,6 +1458,60 @@ async fn live_events_trigger_a_pull() {
     first.sync().await;
     wait_until(|| live.device.label(&id).is_some()).await;
     assert_eq!(live.device.label(&id).unwrap(), "pushed live");
+
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_sync_pushes_local_writes_once_they_stop() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let live = start_live(first, &fake);
+    wait_until(|| {
+        live.listener
+            .modes
+            .lock()
+            .unwrap()
+            .contains(&LiveMode::Connected)
+    })
+    .await;
+
+    let id = live.device.add_host("typed here");
+    live.writes.noted();
+    wait_until(|| live.transport.sleeps() == vec![PUSH_DEBOUNCE_MS]).await;
+
+    // Another write before the wait ends starts it over.
+    live.device.set_label(&id, "typed some more");
+    live.writes.noted();
+    wait_until(|| live.transport.sleeps().len() == 2).await;
+    let vault = live.device.vault();
+    assert!(fake.item(&vault, &id).is_none(), "still waiting");
+
+    live.transport.release_sleep();
+    wait_until(|| fake.item(&vault, &id).is_some()).await;
+    second.sync().await;
+    assert_eq!(second.label(&id).unwrap(), "typed some more");
+
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_local_write_goes_up_during_a_poll_wait() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    fake.refuse_sockets(true);
+    let live = start_live(first, &fake);
+    wait_until(|| live.transport.sleeps() == vec![POLL_INTERVAL_MS]).await;
+
+    let id = live.device.add_host("while polling");
+    live.writes.noted();
+    wait_until(|| live.transport.sleeps().len() == 2).await;
+    assert_eq!(live.transport.sleeps()[1], PUSH_DEBOUNCE_MS);
+    live.transport.release_sleep();
+    let vault = live.device.vault();
+    wait_until(|| fake.item(&vault, &id).is_some()).await;
 
     live.stop.send(()).unwrap();
     live.task.await.unwrap();
