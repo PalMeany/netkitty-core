@@ -351,7 +351,8 @@ impl<S: SyncStore> SyncEngine<S> {
     /// Whether any vault has a periodic pull from `0` waiting, for a loop that would
     /// otherwise have no reason to sync.
     pub fn full_pull_waiting(&self) -> Result<bool> {
-        for vault_id in self.store().vault_ids().map_err(store_error)? {
+        let vault_ids = self.store().vault_ids().map_err(store_error)?;
+        for vault_id in vault_ids {
             if self.full_pull_due(&vault_id)? {
                 return Ok(true);
             }

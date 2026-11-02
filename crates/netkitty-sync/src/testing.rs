@@ -1025,11 +1025,15 @@ impl FakeServer {
     /// A [`LiveTransport`] attached to this server.
     pub fn live(&self) -> FakeLive {
         let (release, released) = mpsc::unbounded();
+        let (idle_release, idle_released) = mpsc::unbounded();
         FakeLive {
             server: self.clone(),
             sleeps: Arc::new(Mutex::new(Vec::new())),
             release,
             released: Arc::new(futures::lock::Mutex::new(released)),
+            idle_sleeps: Arc::new(Mutex::new(Vec::new())),
+            idle_release,
+            idle_released: Arc::new(futures::lock::Mutex::new(idle_released)),
         }
     }
 }
@@ -1085,6 +1089,9 @@ pub struct FakeLive {
     sleeps: Arc<Mutex<Vec<u64>>>,
     release: mpsc::UnboundedSender<()>,
     released: Arc<futures::lock::Mutex<mpsc::UnboundedReceiver<()>>>,
+    idle_sleeps: Arc<Mutex<Vec<u64>>>,
+    idle_release: mpsc::UnboundedSender<()>,
+    idle_released: Arc<futures::lock::Mutex<mpsc::UnboundedReceiver<()>>>,
 }
 
 impl core::fmt::Debug for FakeLive {
@@ -1105,6 +1112,19 @@ impl FakeLive {
     /// Lets one sleep finish.
     pub fn release_sleep(&self) {
         let _ = self.release.unbounded_send(());
+    }
+
+    /// The durations of all idle timers started so far, with the socket up.
+    pub fn idle_sleeps(&self) -> Vec<u64> {
+        self.idle_sleeps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Lets the current idle timer fire.
+    pub fn release_idle(&self) {
+        let _ = self.idle_release.unbounded_send(());
     }
 }
 
@@ -1140,6 +1160,14 @@ impl LiveTransport for FakeLive {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(milliseconds);
         self.released.lock().await.next().await;
+    }
+
+    async fn sleep_idle_ms(&self, milliseconds: u64) {
+        self.idle_sleeps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(milliseconds);
+        self.idle_released.lock().await.next().await;
     }
 }
 

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures::channel::{mpsc, oneshot};
 use futures::{FutureExt, StreamExt};
@@ -21,6 +22,14 @@ pub const PUSH_DEBOUNCE_MS: u64 = 2_000;
 const MAX_DEBOUNCE_ROUNDS: usize = 5;
 /// A `Retry-After` beyond this is treated as this, so that a server cannot park a client.
 const MAX_RATE_LIMIT_WAIT_MS: u64 = 60 * 60 * 1000;
+/// A `Retry-After` below this is treated as this, so that `0` cannot make a client spin.
+const MIN_RATE_LIMIT_WAIT_MS: u64 = 1_000;
+/// With the socket up and nothing happening, how often to see if a daily pull has come round.
+/// Nothing else would run it on a quiet connected device.
+const IDLE_CHECK_MS: u64 = 60 * 60 * 1000;
+/// A sync that failed with the socket up is tried again after this, doubling each time.
+const RETRY_FIRST_MS: u64 = 5_000;
+const RETRY_LONGEST_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveMode {
@@ -58,7 +67,22 @@ fn rate_limit_wait(result: &Result<SyncReport>) -> Option<u64> {
     let wait = report
         .retry_after_secs
         .map_or(POLL_INTERVAL_MS, |seconds| seconds.saturating_mul(1000));
-    Some(wait.min(MAX_RATE_LIMIT_WAIT_MS))
+    Some(wait.clamp(MIN_RATE_LIMIT_WAIT_MS, MAX_RATE_LIMIT_WAIT_MS))
+}
+
+/// How long the socket can stay quiet before the loop does something on its own.
+fn idle_wait(failures: u32) -> u64 {
+    match failures {
+        0 => IDLE_CHECK_MS,
+        failures => RETRY_FIRST_MS
+            .saturating_mul(1 << (failures - 1).min(16))
+            .min(RETRY_LONGEST_MS),
+    }
+}
+
+/// Everything already noted goes up with the next sync, so it needs no sync of its own.
+fn drain(writes: &mut Writes) {
+    while writes.try_recv().is_ok() {}
 }
 
 enum SocketEnd {
@@ -78,6 +102,8 @@ pub struct LiveSync<S> {
     listener: Arc<dyn SyncListener>,
     writes_in: LocalWrites,
     writes: Option<Writes>,
+    /// Syncs that failed in a row.
+    failures: AtomicU32,
 }
 
 impl<S> core::fmt::Debug for LiveSync<S> {
@@ -99,6 +125,7 @@ impl<S: SyncStore> LiveSync<S> {
             listener,
             writes_in: LocalWrites(sender),
             writes: Some(writes),
+            failures: AtomicU32::new(0),
         }
     }
 
@@ -179,10 +206,12 @@ impl<S: SyncStore> LiveSync<S> {
     fn report(&self, result: Result<SyncReport>) -> bool {
         match result {
             Ok(report) => {
+                self.failures.store(0, Ordering::Relaxed);
                 self.listener.synced(&report);
                 false
             }
             Err(error) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 self.listener.sync_failed(&error);
                 matches!(error, SyncError::SessionExpired | SyncError::NotSignedIn)
             }
@@ -206,6 +235,7 @@ impl<S: SyncStore> LiveSync<S> {
     /// Waits for writes to stop for a moment. Returns true when stopped.
     async fn settle_writes(&self, stop: &mut Stop, writes: &mut Writes) -> bool {
         for _ in 0..MAX_DEBOUNCE_ROUNDS {
+            drain(writes);
             let mut sleep = std::pin::pin!(self.transport.sleep_ms(PUSH_DEBOUNCE_MS).fuse());
             futures::select! {
                 _ = sleep => return false,
@@ -213,7 +243,16 @@ impl<S: SyncStore> LiveSync<S> {
                 _ = &mut *stop => return true,
             }
         }
+        drain(writes);
         false
+    }
+
+    /// With the socket quiet: tries a failed sync again, and runs a daily pull that came
+    /// round. Whatever else wakes the loop syncs anyway, so this timer can start over then.
+    async fn idle_sync(&self, stop: &mut Stop) -> bool {
+        let retry = self.failures.load(Ordering::Relaxed) > 0;
+        let due = retry || self.engine.full_pull_waiting().unwrap_or(false);
+        due && self.sync_once(stop).await
     }
 
     /// Returns true when stopped during the wait.
@@ -258,8 +297,15 @@ impl<S: SyncStore> LiveSync<S> {
             let frame = {
                 let mut next = std::pin::pin!(connection.next_frame().fuse());
                 loop {
+                    let wait = idle_wait(self.failures.load(Ordering::Relaxed));
+                    let mut idle = std::pin::pin!(self.transport.sleep_idle_ms(wait).fuse());
                     futures::select! {
                         frame = next => break frame,
+                        _ = idle => {
+                            if self.idle_sync(stop).await {
+                                return SocketEnd::Stopped;
+                            }
+                        }
                         _ = writes.select_next_some() => {
                             if self.settle_writes(stop, writes).await
                                 || self.sync_once(stop).await

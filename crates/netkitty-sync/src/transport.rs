@@ -124,4 +124,8 @@ pub trait LiveTransport: MaybeSendSync {
     async fn connect(&self, url: &str) -> Result<Box<dyn EventConnection>, TransportError>;
     /// Waits, for the polling fallback.
     async fn sleep_ms(&self, milliseconds: u64);
+    /// Waits with the socket up, which may run alongside the other waits and be dropped.
+    async fn sleep_idle_ms(&self, milliseconds: u64) {
+        self.sleep_ms(milliseconds).await;
+    }
 }

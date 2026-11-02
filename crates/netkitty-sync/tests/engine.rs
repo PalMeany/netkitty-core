@@ -2713,6 +2713,133 @@ async fn live_sync_waits_out_a_rate_limit_and_reports_no_failure() {
 }
 
 #[tokio::test]
+async fn a_retry_after_of_zero_cannot_make_live_sync_spin() {
+    let (fake, url) = server();
+    let (_first, second) = pair(&fake, &url).await;
+    fake.fail_next(429, "rate_limited", Some(0));
+    let live = start_live(second, &fake);
+    wait_until(|| live.transport.sleeps() == vec![1000]).await;
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+async fn connected(live: &Live) {
+    wait_until(|| {
+        live.listener
+            .modes
+            .lock()
+            .unwrap()
+            .contains(&LiveMode::Connected)
+    })
+    .await;
+}
+
+/// A connected device with nothing happening has no other reason to sync.
+#[tokio::test]
+async fn a_quiet_connected_device_still_runs_the_daily_pull() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let id = first.add_host("somewhere");
+    first.sync().await;
+    second.sync().await;
+    let vault = first.vault();
+    let live = start_live(second, &fake);
+    connected(&live).await;
+    wait_until(|| live.transport.idle_sleeps().contains(&(60 * 60 * 1000))).await;
+
+    fake.clear_requests();
+    live.transport.release_idle();
+    wait_until(|| live.transport.idle_sleeps().len() >= 2).await;
+    assert!(fake.requests().is_empty(), "not due, so nothing went out");
+
+    live.device
+        .store()
+        .set_last_full_pull_ms(&vault, 1)
+        .unwrap();
+    live.transport.release_idle();
+    wait_until(|| {
+        fake.requests()
+            .iter()
+            .any(|request| request.path.contains("since=0"))
+    })
+    .await;
+    wait_until(|| {
+        live.listener
+            .synced
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|report| report.reconciled)
+    })
+    .await;
+    assert!(live.device.label(&id).is_some());
+
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+/// A failed push used to wait for the next write or event, however long that took.
+#[tokio::test]
+async fn a_failed_push_is_tried_again_with_backoff() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let live = start_live(first, &fake);
+    connected(&live).await;
+
+    let id = live.device.add_host("goes up in the end");
+    fake.fail_next_at("/items/batch", 503, "internal", None);
+    live.writes.noted();
+    wait_until(|| !live.transport.sleeps().is_empty()).await;
+    live.transport.release_sleep();
+    wait_until(|| live.transport.idle_sleeps().last() == Some(&5_000)).await;
+    assert_eq!(live.listener.errors.lock().unwrap().len(), 1);
+
+    fake.fail_next_at("/items/batch", 503, "internal", None);
+    live.transport.release_idle();
+    wait_until(|| live.transport.idle_sleeps().last() == Some(&10_000)).await;
+    assert!(fake.item(&vault, &id).is_none());
+
+    live.transport.release_idle();
+    wait_until(|| fake.item(&vault, &id).is_some()).await;
+    wait_until(|| live.transport.idle_sleeps().last() == Some(&(60 * 60 * 1000))).await;
+
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+/// 600 writes in a burst used to mean 100 syncs, one per five channel messages.
+#[tokio::test]
+async fn a_burst_of_writes_is_one_sync() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let live = start_live(first, &fake);
+    connected(&live).await;
+    wait_until(|| !live.listener.synced.lock().unwrap().is_empty()).await;
+    fake.clear_requests();
+
+    let vault = live.device.vault();
+    let mut ids = Vec::new();
+    for index in 0..600 {
+        ids.push(live.device.add_host(&format!("host {index}")));
+        live.writes.noted();
+    }
+    wait_until(|| !live.transport.sleeps().is_empty()).await;
+    live.transport.release_sleep();
+    wait_until(|| fake.item(&vault, ids.last().unwrap()).is_some()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let full_syncs = fake
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v1/vaults" && request.method == "GET")
+        .count();
+    assert_eq!(full_syncs, 1);
+
+    live.stop.send(()).unwrap();
+    live.task.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_huge_retry_after_cannot_park_live_sync() {
     let (fake, url) = server();
     let (_first, second) = pair(&fake, &url).await;
