@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::lock::Mutex as AsyncMutex;
 use netkitty_crypto::VaultKey;
 use netkitty_model::{Hlc, Item, ItemRecord, ModelError, open_item};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ApiCode;
 use crate::store::{RemoteVault, SyncStore, VaultUpload};
-use crate::wire::{BatchItem, BatchStatus, RemoteItem};
+use crate::wire::{BatchItem, BatchStatus, ChangesResponse, RemoteItem};
 use crate::{ApiClient, Result, SyncError};
 
 /// Conflicts resolve in one extra round each, so this only guards against a server that
@@ -61,6 +62,8 @@ pub struct SyncReport {
     pub reuploaded: usize,
     /// This was the vault's periodic pull from `0`.
     pub reconciled: bool,
+    /// That pull did not finish. It carries on from where it stopped on a later sync.
+    pub full_pull_unfinished: bool,
     /// Rows in `changes` too broken to tell which item they were for. Like `refused`, a
     /// non-zero count means the server misbehaved.
     pub unreadable_rows: usize,
@@ -87,6 +90,7 @@ impl SyncReport {
         self.resynced |= other.resynced;
         self.reuploaded += other.reuploaded;
         self.reconciled |= other.reconciled;
+        self.full_pull_unfinished |= other.full_pull_unfinished;
         self.unreadable_rows += other.unreadable_rows;
         self.vaults_refused += other.vaults_refused;
         self.rate_limited |= other.rate_limited;
@@ -104,6 +108,51 @@ impl SyncReport {
             other => Err(other),
         }
     }
+}
+
+/// Why a vault is being pulled from `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum FullPullKind {
+    /// There is no cursor yet, and nothing to reconcile.
+    First,
+    /// The server lost history. The cursor restarts from what this finds.
+    Resync,
+    /// The periodic check. The cursor is fine and stays where it is.
+    Daily,
+}
+
+/// A pull from `0` that got this far, kept in the store between attempts. Without it, a link
+/// that drops every few pages would never get through a large vault.
+#[derive(Debug, Serialize, Deserialize)]
+struct FullPull {
+    kind: FullPullKind,
+    since: u64,
+    /// What the server returned so far, for the reconcile at the end.
+    seen: HashSet<Uuid>,
+}
+
+impl FullPull {
+    fn new(kind: FullPullKind) -> Self {
+        Self {
+            kind,
+            since: 0,
+            seen: HashSet::new(),
+        }
+    }
+}
+
+/// A failure that says nothing about the data, only that this attempt did not get through.
+fn unreachable_for_now(error: &SyncError) -> bool {
+    match error {
+        SyncError::Transport(_) => true,
+        SyncError::Api(api) => api.status >= 500,
+        _ => false,
+    }
+}
+
+/// A pull that failed like this does not stop the push. A dead session or a rate limit does.
+fn worth_pushing_after(error: &SyncError) -> bool {
+    unreachable_for_now(error) || matches!(error, SyncError::Protocol(_))
 }
 
 /// How an opened remote version compares with the stored one.
@@ -267,11 +316,24 @@ impl<S: SyncStore> SyncEngine<S> {
         }
         let mut report = SyncReport::default();
         let key = self.store().vault_key(vault_id).map_err(store_error)?;
-        let synced = match self.pull(vault_id, &key, &mut report).await {
-            Ok(()) => self.push(vault_id, &key, &mut report).await,
+        let pulled = match self.pull(vault_id, &key, &mut report).await {
+            Ok(()) => match self.daily_pull(vault_id, &key, &mut report).await {
+                // New changes came through, so this waits for a later sync, from where it stopped.
+                Err(error) if unreachable_for_now(&error) => {
+                    report.full_pull_unfinished = true;
+                    Ok(())
+                }
+                other => other,
+            },
             failed => failed,
         };
-        if let Err(error) = synced {
+        // Writes go up even if the pull failed, or a link that cannot finish a pull would
+        // keep them here for good. The server sorts out any `base_rev` that fell behind.
+        let may_push = pulled.as_ref().err().is_none_or(worth_pushing_after);
+        if may_push && let Err(error) = self.push(vault_id, &key, &mut report).await {
+            report.stopped_by(error)?;
+        }
+        if let Err(error) = pulled {
             report.stopped_by(error)?;
         }
         Ok(report)
@@ -279,32 +341,65 @@ impl<S: SyncStore> SyncEngine<S> {
 
     /// Whether this vault's periodic pull from `0` has come round. A clock now behind the
     /// last one counts, or a clock that was once wrong would put it off for good.
-    fn full_pull_due(&self, vault_id: &Uuid) -> Result<(bool, u64)> {
+    fn full_pull_due(&self, vault_id: &Uuid) -> Result<bool> {
         let store = self.store();
         let now = store.now_ms();
         let last = store.last_full_pull_ms(vault_id).map_err(store_error)?;
-        Ok((now < last || now - last >= FULL_PULL_INTERVAL_MS, now))
+        Ok(now < last || now - last >= FULL_PULL_INTERVAL_MS)
     }
 
+    /// Whether any vault has a periodic pull from `0` waiting, for a loop that would
+    /// otherwise have no reason to sync.
+    pub fn full_pull_waiting(&self) -> Result<bool> {
+        for vault_id in self.store().vault_ids().map_err(store_error)? {
+            if self.full_pull_due(&vault_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn saved_full_pull(&self, vault_id: &Uuid) -> Result<Option<FullPull>> {
+        let saved = self
+            .store()
+            .full_pull_progress(vault_id)
+            .map_err(store_error)?;
+        // It only saves time, so one that does not parse just means starting again.
+        Ok(saved.and_then(|saved| serde_json::from_str(&saved).ok()))
+    }
+
+    fn save_full_pull(&self, vault_id: &Uuid, state: &FullPull) -> Result<()> {
+        let saved = serde_json::to_string(state)
+            .map_err(|_| SyncError::Store("the pull could not be saved".to_owned()))?;
+        self.store()
+            .set_full_pull_progress(vault_id, Some(&saved))
+            .map_err(store_error)
+    }
+
+    /// Fetches what changed since the cursor, which is also how a first pull and a pull
+    /// after a server lost history start.
     async fn pull(&self, vault_id: &Uuid, key: &VaultKey, report: &mut SyncReport) -> Result<()> {
         let cursor = self.store().cursor(vault_id).map_err(store_error)?;
         let high_water = cursor.max(self.store().max_seq(vault_id).map_err(store_error)?);
-        let (due, now) = self.full_pull_due(vault_id)?;
-        // A first pull starts from `0` anyway, and has nothing to reconcile.
-        report.reconciled = due && cursor > 0;
-        let mut since = if due { 0 } else { cursor };
-        let mut seen = HashSet::new();
+        // A refetch is what the cursor is waiting for, so it comes before anything else.
+        let saved = self
+            .saved_full_pull(vault_id)?
+            .filter(|saved| saved.kind != FullPullKind::Daily);
+        if let Some(state) = saved {
+            return self.full_pull(vault_id, key, state, report).await;
+        }
+        if cursor == 0 {
+            let state = FullPull::new(FullPullKind::First);
+            return self.full_pull(vault_id, key, state, report).await;
+        }
+
+        let mut since = cursor;
         loop {
             let page = match self.api.changes(vault_id, since, None).await {
                 Ok(page) => page,
                 Err(error) if error.is_code(&ApiCode::ResyncRequired) => {
-                    if report.resynced {
-                        return Err(SyncError::Protocol("resync_required for since=0"));
-                    }
-                    report.resynced = true;
-                    since = 0;
-                    seen.clear();
-                    continue;
+                    let state = FullPull::new(FullPullKind::Resync);
+                    return self.full_pull(vault_id, key, state, report).await;
                 }
                 Err(error) => return Err(error),
             };
@@ -312,34 +407,13 @@ impl<S: SyncStore> SyncEngine<S> {
             // restore. It answers with an empty page rather than an error, so without this
             // check the device would silently stop receiving changes. The check covers this
             // device's own pushes too, since the cursor only moves on a pull.
-            if !report.resynced && page.latest_seq < high_water {
-                report.resynced = true;
-                since = 0;
-                seen.clear();
-                continue;
+            if page.latest_seq < high_water {
+                let state = FullPull::new(FullPullKind::Resync);
+                return self.full_pull(vault_id, key, state, report).await;
             }
-            for remote in &page.items {
-                seen.insert(remote.id);
-                self.receive(vault_id, key, remote, report)?;
-            }
-            for row in &page.malformed {
-                let Some(item_id) = *row else {
-                    report.unreadable_rows += 1;
-                    continue;
-                };
-                seen.insert(item_id);
-                report.refused.push(RefusedItem {
-                    vault_id: *vault_id,
-                    item_id,
-                    reason: RefusalReason::Tampered,
-                });
-            }
+            self.take_page(vault_id, key, &page, &mut HashSet::new(), report)?;
             if !page.has_more {
-                since = if report.resynced {
-                    page.next_since
-                } else {
-                    since.max(page.next_since)
-                };
+                since = since.max(page.next_since);
                 break;
             }
             if page.next_since <= since {
@@ -351,15 +425,117 @@ impl<S: SyncStore> SyncEngine<S> {
         // The cursor moves only once every page has been processed, as the spec requires.
         self.store()
             .set_cursor(vault_id, since)
-            .map_err(store_error)?;
+            .map_err(store_error)
+    }
 
-        if report.resynced || report.reconciled {
-            self.reconcile_missing(vault_id, &seen, report)?;
+    /// The periodic pull from `0`, once the changes since the cursor are in. It is a check
+    /// on top of a sync, so it leaves the cursor alone and picks up where it stopped.
+    async fn daily_pull(
+        &self,
+        vault_id: &Uuid,
+        key: &VaultKey,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let saved = self.saved_full_pull(vault_id)?;
+        if saved.is_none() && !self.full_pull_due(vault_id)? {
+            return Ok(());
         }
-        if report.resynced || due {
+        let state = saved.unwrap_or_else(|| FullPull::new(FullPullKind::Daily));
+        self.full_pull(vault_id, key, state, report).await
+    }
+
+    /// Pulls a vault from `0`, or from where an earlier attempt stopped. Every page is
+    /// stored as it arrives, so the saved point only moves past work that is finished.
+    async fn full_pull(
+        &self,
+        vault_id: &Uuid,
+        key: &VaultKey,
+        mut state: FullPull,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let cursor = self.store().cursor(vault_id).map_err(store_error)?;
+        let high_water = cursor.max(self.store().max_seq(vault_id).map_err(store_error)?);
+        let mut started_over = false;
+        let end = loop {
+            report.resynced |= state.kind == FullPullKind::Resync;
+            report.reconciled |= state.kind == FullPullKind::Daily;
+            let page = match self.api.changes(vault_id, state.since, None).await {
+                Ok(page) => page,
+                // A resume point can fall behind what the server has collected.
+                Err(error) if error.is_code(&ApiCode::ResyncRequired) => {
+                    if state.since == 0 || started_over {
+                        return Err(SyncError::Protocol("resync_required for since=0"));
+                    }
+                    started_over = true;
+                    state = FullPull::new(FullPullKind::Resync);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let expected = match state.kind {
+                FullPullKind::Resync => state.since,
+                _ => high_water.max(state.since),
+            };
+            if !started_over && page.latest_seq < expected {
+                started_over = true;
+                state = FullPull::new(FullPullKind::Resync);
+                continue;
+            }
+            self.take_page(vault_id, key, &page, &mut state.seen, report)?;
+            if !page.has_more {
+                break match state.kind {
+                    FullPullKind::Resync => page.next_since,
+                    _ => state.since.max(page.next_since),
+                };
+            }
+            if page.next_since <= state.since {
+                return Err(SyncError::Protocol("changes did not advance"));
+            }
+            state.since = page.next_since;
+            self.save_full_pull(vault_id, &state)?;
+        };
+
+        if state.kind != FullPullKind::Daily {
             self.store()
-                .set_last_full_pull_ms(vault_id, now)
+                .set_cursor(vault_id, end)
                 .map_err(store_error)?;
+        }
+        if state.kind != FullPullKind::First {
+            self.reconcile_missing(vault_id, &state.seen, report)?;
+        }
+        let mut store = self.store();
+        let now = store.now_ms();
+        store
+            .set_last_full_pull_ms(vault_id, now)
+            .map_err(store_error)?;
+        store
+            .set_full_pull_progress(vault_id, None)
+            .map_err(store_error)
+    }
+
+    fn take_page(
+        &self,
+        vault_id: &Uuid,
+        key: &VaultKey,
+        page: &ChangesResponse,
+        seen: &mut HashSet<Uuid>,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        for remote in &page.items {
+            seen.insert(remote.id);
+            self.receive(vault_id, key, remote, report)?;
+        }
+        for row in &page.malformed {
+            let Some(item_id) = *row else {
+                report.unreadable_rows += 1;
+                continue;
+            };
+            seen.insert(item_id);
+            report.refused.push(RefusedItem {
+                vault_id: *vault_id,
+                item_id,
+                reason: RefusalReason::Tampered,
+            });
         }
         Ok(())
     }

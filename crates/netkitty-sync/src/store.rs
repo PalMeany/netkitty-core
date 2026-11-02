@@ -44,6 +44,11 @@ pub trait SyncStore: MaybeSend {
     fn last_full_pull_ms(&self, vault: &Uuid) -> StoreResult<u64>;
     fn set_last_full_pull_ms(&mut self, vault: &Uuid, at_ms: u64) -> StoreResult<()>;
 
+    /// Where an unfinished pull from `0` got to, in the engine's own format, so that a link
+    /// that keeps dropping still gets through it. Survives restarts.
+    fn full_pull_progress(&self, vault: &Uuid) -> StoreResult<Option<String>>;
+    fn set_full_pull_progress(&mut self, vault: &Uuid, progress: Option<&str>) -> StoreResult<()>;
+
     fn cursor(&self, vault: &Uuid) -> StoreResult<u64>;
     fn set_cursor(&mut self, vault: &Uuid, cursor: u64) -> StoreResult<()>;
     /// The highest `seq` of any stored item, which includes this device's own pushes.

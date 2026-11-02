@@ -22,6 +22,8 @@ struct SavedVault {
     on_server: bool,
     #[serde(default)]
     last_full_pull_ms: u64,
+    #[serde(default)]
+    full_pull_progress: Option<String>,
     items: Vec<SavedItem>,
     conflicts: Vec<SavedConflict>,
 }
@@ -87,6 +89,7 @@ struct Vault {
     cursor: u64,
     on_server: bool,
     last_full_pull_ms: u64,
+    full_pull_progress: Option<String>,
     records: BTreeMap<Uuid, ItemRecord>,
     conflicts: Vec<ConflictRecord>,
     session: VaultSession,
@@ -190,6 +193,7 @@ impl MemoryStore {
                     cursor: saved.cursor,
                     on_server: saved.on_server,
                     last_full_pull_ms: saved.last_full_pull_ms,
+                    full_pull_progress: saved.full_pull_progress,
                     records,
                     conflicts,
                     session,
@@ -212,6 +216,7 @@ impl MemoryStore {
                 cursor: vault.cursor,
                 on_server: vault.on_server,
                 last_full_pull_ms: vault.last_full_pull_ms,
+                full_pull_progress: vault.full_pull_progress.clone(),
                 items: vault
                     .records
                     .values()
@@ -442,6 +447,7 @@ impl MemoryStore {
                 cursor: 0,
                 on_server: false,
                 last_full_pull_ms: 0,
+                full_pull_progress: None,
                 records: BTreeMap::new(),
                 conflicts: Vec::new(),
                 session: VaultSession::new(id, key),
@@ -499,6 +505,7 @@ impl SyncStore for MemoryStore {
                 cursor: 0,
                 on_server: true,
                 last_full_pull_ms: 0,
+                full_pull_progress: None,
                 records: BTreeMap::new(),
                 conflicts: Vec::new(),
                 session: VaultSession::new(summary.id, key),
@@ -525,6 +532,15 @@ impl SyncStore for MemoryStore {
 
     fn set_last_full_pull_ms(&mut self, vault: &Uuid, at_ms: u64) -> StoreResult<()> {
         self.vault_mut(vault)?.last_full_pull_ms = at_ms;
+        Ok(())
+    }
+
+    fn full_pull_progress(&self, vault: &Uuid) -> StoreResult<Option<String>> {
+        Ok(self.vault(vault)?.full_pull_progress.clone())
+    }
+
+    fn set_full_pull_progress(&mut self, vault: &Uuid, progress: Option<&str>) -> StoreResult<()> {
+        self.vault_mut(vault)?.full_pull_progress = progress.map(str::to_owned);
         Ok(())
     }
 

@@ -20,6 +20,7 @@ const KEY_SERVER: &str = "server_url";
 const KEY_EMAIL: &str = "email";
 const KEY_KDF_PIN: &str = "kdf_pin";
 const KEY_FULL_PULL_PREFIX: &str = "full_pull:";
+const KEY_FULL_PULL_PROGRESS_PREFIX: &str = "full_pull_progress:";
 
 const ITEM_COLUMNS: &str = "id, rev, seq, deleted, payload, updated_at, dirty";
 
@@ -182,6 +183,27 @@ impl Store {
         )
     }
 
+    /// Where an unfinished pull from `0` got to.
+    pub fn full_pull_progress(&self, vault_id: &Uuid) -> Result<Option<String>> {
+        self.meta_get(&format!("{KEY_FULL_PULL_PROGRESS_PREFIX}{vault_id}"))
+    }
+
+    pub fn set_full_pull_progress(
+        &mut self,
+        vault_id: &Uuid,
+        progress: Option<&str>,
+    ) -> Result<()> {
+        let key = format!("{KEY_FULL_PULL_PROGRESS_PREFIX}{vault_id}");
+        match progress {
+            Some(progress) => self.meta_set(&key, progress),
+            None => {
+                self.conn
+                    .execute("DELETE FROM meta WHERE key = ?1", [key])?;
+                Ok(())
+            }
+        }
+    }
+
     fn meta_get(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -285,6 +307,13 @@ impl Store {
         self.conn.execute_batch(
             "UPDATE vaults SET on_server = 0, cursor = 0;
              UPDATE items SET rev = 0, seq = 0, dirty = 1;",
+        )?;
+        self.conn.execute(
+            "DELETE FROM meta WHERE substr(key, 1, ?1) = ?2",
+            params![
+                KEY_FULL_PULL_PROGRESS_PREFIX.len() as i64,
+                KEY_FULL_PULL_PROGRESS_PREFIX
+            ],
         )?;
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", [KEY_SERVER])?;

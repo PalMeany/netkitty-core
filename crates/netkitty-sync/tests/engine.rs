@@ -2457,6 +2457,202 @@ async fn the_daily_pull_sends_back_what_the_server_lost_and_deletes_nothing() {
     assert!(fake.item(&vault, &id).is_some(), "it went back up");
 }
 
+/// Passes everything on, except that `/changes` dies after a set number of pages.
+struct DropsChanges {
+    inner: FakeServer,
+    left: Mutex<Option<u32>>,
+}
+
+impl DropsChanges {
+    fn after(&self, pages: u32) {
+        *self.left.lock().unwrap() = Some(pages);
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for DropsChanges {
+    async fn send(
+        &self,
+        request: netkitty_sync::HttpRequest,
+    ) -> Result<netkitty_sync::HttpResponse, netkitty_sync::TransportError> {
+        if request.url.contains("/changes")
+            && let Some(left) = self.left.lock().unwrap().as_mut()
+        {
+            if *left == 0 {
+                return Err(netkitty_sync::TransportError("connection lost".to_owned()));
+            }
+            *left -= 1;
+        }
+        HttpTransport::send(&self.inner, request).await
+    }
+}
+
+async fn flaky_pair(
+    fake: &FakeServer,
+    url: &ServerUrl,
+    hosts: usize,
+) -> (Device, Device, Arc<DropsChanges>) {
+    let email = unique_email();
+    let first = device("first", fake, url);
+    first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    first.sync().await;
+    let flaky = Arc::new(DropsChanges {
+        inner: fake.clone(),
+        left: Mutex::new(None),
+    });
+    let second = Device::new("second", url, flaky.clone() as Arc<dyn HttpTransport>);
+    second.login(&email, PASSWORD, None).await.unwrap();
+    second.sync().await;
+    for index in 0..hosts {
+        first.add_host(&format!("host {index}"));
+    }
+    first.sync().await;
+    second.sync().await;
+    (first, second, flaky)
+}
+
+/// A link that drops every other page used to mean that no full pull ever ended, and with
+/// it no sync at all.
+#[tokio::test]
+async fn a_daily_pull_that_cannot_finish_stops_nothing_and_resumes() {
+    let (fake, url) = server();
+    let (first, second, flaky) = flaky_pair(&fake, &url, 6).await;
+    let vault = first.vault();
+    let tail = first.add_host("newest");
+    first.sync().await;
+    let local = second.add_host("written on the flaky device");
+    let lost = {
+        let lost = second.add_host("the server lost this");
+        second.sync().await;
+        fake.remove_item(&vault, &lost);
+        lost
+    };
+    fake.set_page_size(2);
+    second.store().set_last_full_pull_ms(&vault, 1).unwrap();
+    let before = second.store().cursor(&vault).unwrap();
+    fake.clear_requests();
+
+    flaky.after(3);
+    let report = second.engine.sync_all().await.unwrap();
+    assert!(report.full_pull_unfinished);
+    assert!(second.label(&tail).is_some(), "new changes still arrive");
+    assert!(fake.item(&vault, &local).is_some(), "writes still go up");
+    assert!(second.store().cursor(&vault).unwrap() > before);
+
+    let mut attempts = 0;
+    let finished = loop {
+        attempts += 1;
+        assert!(attempts < 12, "it has to get through");
+        // One page for the changes since the cursor, and one for this.
+        flaky.after(2);
+        let report = second.engine.sync_all().await.unwrap();
+        if !report.full_pull_unfinished {
+            break report;
+        }
+    };
+    assert_eq!(finished.reuploaded, 1, "the reconcile sees every page");
+    assert!(fake.item(&vault, &lost).is_some());
+    let restarts = fake
+        .requests()
+        .iter()
+        .filter(|request| request.path.contains("since=0"))
+        .count();
+    assert_eq!(restarts, 1, "each attempt carries on");
+}
+
+#[tokio::test]
+async fn a_first_pull_on_a_bad_link_resumes_and_still_pushes() {
+    let (fake, url) = server();
+    let email = unique_email();
+    let first = device("first", &fake, &url);
+    first
+        .register(&email, PASSWORD, SecurityMode::Password)
+        .await;
+    for index in 0..6 {
+        first.add_host(&format!("host {index}"));
+    }
+    first.sync().await;
+    let flaky = Arc::new(DropsChanges {
+        inner: fake.clone(),
+        left: Mutex::new(Some(1)),
+    });
+    let second = Device::new("second", &url, flaky.clone() as Arc<dyn HttpTransport>);
+    second.login(&email, PASSWORD, None).await.unwrap();
+    fake.set_page_size(2);
+    second.engine.sync_all().await.unwrap_err();
+    let vault = second.vault();
+    assert_eq!(second.store().cursor(&vault).unwrap(), 0);
+    let local = second.add_host("written during the first pull");
+
+    flaky.after(1);
+    second.engine.sync_all().await.unwrap_err();
+    assert!(fake.item(&vault, &local).is_some(), "writes still go up");
+    assert_eq!(
+        second.store().cursor(&vault).unwrap(),
+        0,
+        "not all there yet"
+    );
+
+    flaky.after(100);
+    second.engine.sync_all().await.unwrap();
+    assert!(second.store().cursor(&vault).unwrap() > 0);
+    assert!(second.store().full_pull_progress(&vault).unwrap().is_none());
+}
+
+/// The saved point must not outlive the history it pointed into.
+#[tokio::test]
+async fn a_resume_point_past_a_restore_starts_over() {
+    let (fake, url) = server();
+    let (first, second, flaky) = flaky_pair(&fake, &url, 6).await;
+    let vault = first.vault();
+    let backup = fake.backup_vault(&vault);
+    for index in 0..4 {
+        first.add_host(&format!("later {index}"));
+    }
+    first.sync().await;
+    second.sync().await;
+    fake.set_page_size(2);
+    second.store().set_last_full_pull_ms(&vault, 1).unwrap();
+    flaky.after(4);
+    let report = second.engine.sync_all().await.unwrap();
+    assert!(report.full_pull_unfinished);
+    assert!(second.store().full_pull_progress(&vault).unwrap().is_some());
+
+    fake.restore_vault(&vault, &backup);
+    flaky.after(100);
+    let report = second.engine.sync_all().await.unwrap();
+    assert!(report.resynced);
+    assert_eq!(report.reuploaded, 4, "what the restore lost goes back up");
+    assert!(second.store().full_pull_progress(&vault).unwrap().is_none());
+}
+
+/// A garbled saved point costs a restart, nothing else.
+#[tokio::test]
+async fn a_saved_point_that_will_not_parse_is_ignored() {
+    let (fake, url) = server();
+    let (first, second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    second
+        .store()
+        .set_full_pull_progress(&vault, Some("not json"))
+        .unwrap();
+    second.sync().await;
+}
+
+#[tokio::test]
+async fn a_rate_limited_pull_does_not_push() {
+    let (fake, url) = server();
+    let (first, _second) = pair(&fake, &url).await;
+    let vault = first.vault();
+    let id = first.add_host("waits");
+    fake.fail_next_at("/changes", 429, "rate_limited", Some(5));
+    let report = first.engine.sync_all().await.unwrap();
+    assert!(report.rate_limited);
+    assert!(fake.item(&vault, &id).is_none());
+}
+
 #[tokio::test]
 async fn a_rate_limit_stops_a_sync_without_failing_it() {
     let (fake, url) = server();

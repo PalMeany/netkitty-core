@@ -82,6 +82,14 @@ impl SyncStore for Store {
         Store::set_last_full_pull_ms(self, vault, at_ms).map_err(err)
     }
 
+    fn full_pull_progress(&self, vault: &Uuid) -> StoreResult<Option<String>> {
+        Store::full_pull_progress(self, vault).map_err(err)
+    }
+
+    fn set_full_pull_progress(&mut self, vault: &Uuid, progress: Option<&str>) -> StoreResult<()> {
+        Store::set_full_pull_progress(self, vault, progress).map_err(err)
+    }
+
     fn cursor(&self, vault: &Uuid) -> StoreResult<u64> {
         Store::cursor(self, vault).map_err(err)
     }

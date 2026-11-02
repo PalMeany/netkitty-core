@@ -304,8 +304,15 @@ the rows have to parse. The same goes for the results of a batch and the rows of
 
 A `seq` reused after a database restore can land below a device's cursor, and a server cannot
 always tell that it was restored. So a client also pulls each vault from `0` at most once a
-day, on launch if that is due, and reconciles as below. One such pull moves every item in the
-vault, so it costs about 6 KB per item per device per day.
+day, and reconciles as below. One such pull moves every item in the vault, so it costs about
+6 KB per item per device per day.
+
+This is a check on top of a sync, never a replacement for one. It runs after the pull from the
+cursor, which it leaves alone. A pull from `0` that fails stops nothing: the client keeps where
+it got to, and what the server had returned so far, and carries on from there at a later sync.
+The same goes for a first pull and for a refetch after `410`, except that those do move the
+cursor, once they finish. A failed pull of any kind does not hold back pending writes, unless
+the session ended or the server rate limited the client.
 
 Tombstones are kept for 90 days. A `since` older than that horizon returns
 `410 resync_required`, and the client refetches from `0` and reconciles. `410` fires only
