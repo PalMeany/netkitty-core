@@ -795,7 +795,6 @@ impl NetKittyCore {
         let remote = inner.remote();
         let store = inner.store();
         let vaults = store.vaults()?;
-        let email = store.email()?;
         let pin = store.kdf_pin()?;
         let (mut pending, mut needing_update, mut conflicts) = (0, 0, 0);
         for vault in &vaults {
@@ -809,17 +808,12 @@ impl NetKittyCore {
                 needing_update += (read_only + session.unreadable().len()) as u64;
             }
         }
-        let held = email
-            .as_deref()
-            .is_some_and(|email| matches!(inner.held_secret_key(email), Ok(Some(_))));
-        let security = match (held, pin) {
-            (true, _) => Some(AccountSecurity::PasswordAndSecretKey),
-            (false, Some(pin)) if pin.uses_secret_key() => {
-                Some(AccountSecurity::PasswordAndSecretKey)
-            }
-            (false, Some(_)) => Some(AccountSecurity::Password),
-            (false, None) => None,
-        };
+        // From the pin alone: this runs on the caller's thread, where a `SecretStore` read
+        // could block on a biometric prompt.
+        let security = pin.map(|pin| match pin.uses_secret_key() {
+            true => AccountSecurity::PasswordAndSecretKey,
+            false => AccountSecurity::Password,
+        });
         Ok(CoreStatus {
             has_vault: !vaults.is_empty(),
             unlocked: store.is_unlocked(),

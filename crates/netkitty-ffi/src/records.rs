@@ -69,9 +69,8 @@ pub struct CoreStatus {
     pub email: Option<String>,
     pub server_url: String,
     pub device_id: String,
-    /// The account's mode, as this device knows it: a secret key held here, or else what its
-    /// last sign-in or registration used. `None` before either, so ask the user rather than
-    /// assume. Default change-password and recovery to this, because choosing `Password`
+    /// The account's mode, as this device knows it: what its last sign-in or registration
+    /// used. `None` before either, so ask the user rather than assume. Default change-password and recovery to this, because choosing `Password`
     /// for a secret key account takes the key off it.
     pub security: Option<AccountSecurity>,
     /// Local writes the server has not accepted yet.

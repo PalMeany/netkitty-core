@@ -1125,6 +1125,27 @@ async fn locking_empties_every_flow_in_progress() {
     invalid(first.core.complete_recovery(recovery).await.map(|_| ()));
 }
 
+/// `status` runs on the caller's thread, where a `SecretStore` read could block on a prompt.
+#[tokio::test]
+async fn status_takes_the_mode_from_the_pin_and_leaves_the_secret_store_alone() {
+    let fake = FakeServer::new();
+    let (app, _, _) = registered(&fake, AccountSecurity::PasswordAndSecretKey).await;
+    assert_eq!(
+        app.core.status().unwrap().security,
+        Some(AccountSecurity::PasswordAndSecretKey)
+    );
+    app.core.accept_kdf_change().unwrap();
+    assert!(
+        app.secrets
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("secret_key."))
+    );
+    assert_eq!(app.core.status().unwrap().security, None);
+}
+
 /// Registering someone else's address gets the same answer, and used to leave the device
 /// with a vault, a pin and a key for an account it had no part in.
 #[tokio::test]
