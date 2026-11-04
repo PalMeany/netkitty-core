@@ -3519,6 +3519,73 @@ fn assert_refusal_reported(committed: &CredentialsCommitted) {
 }
 
 #[tokio::test]
+async fn a_refused_key_write_at_sign_in_leaves_the_device_as_it_was() {
+    let fake = FakeServer::new();
+    let address = email();
+    let first = app(&fake);
+    register(
+        &first.core,
+        address.clone(),
+        PASSWORD.to_owned(),
+        AccountSecurity::Password,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let device = refusing_app(&fake);
+    device.refuse(Some("account_key"));
+    let refused = device
+        .core
+        .login(address.clone(), PASSWORD.to_owned(), None)
+        .await;
+    assert!(
+        matches!(refused, Err(CoreError::SecretStore { .. })),
+        "{refused:?}"
+    );
+    let status = device.core.status().unwrap();
+    assert_eq!(status.account_id, None, "no account it cannot unlock");
+    assert!(!status.signed_in && !status.unlocked);
+
+    device.refuse(None);
+    device
+        .core
+        .login(address, PASSWORD.to_owned(), None)
+        .await
+        .unwrap();
+    assert!(device.core.status().unwrap().signed_in);
+}
+
+#[tokio::test]
+async fn a_device_left_with_only_an_account_id_can_make_a_local_vault() {
+    // What a sign-in that failed on the key write used to leave behind.
+    let fake = FakeServer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    netkitty_store::Store::open(&path)
+        .unwrap()
+        .adopt_account(
+            netkitty_crypto::random_uuid().unwrap(),
+            &netkitty_crypto::AccountKey::generate().unwrap(),
+        )
+        .unwrap();
+    let core = NetKittyCore::for_testing(
+        path.to_str().unwrap(),
+        Arc::new(MemorySecrets::default()),
+        Arc::new(fake.clone()),
+        Arc::new(fake.live()),
+        URL,
+    )
+    .unwrap();
+    let status = core.status().unwrap();
+    assert!(!status.unlocked && !status.has_vault && !status.signed_in);
+
+    core.create_local_vault().await.unwrap();
+    let status = core.status().unwrap();
+    assert!(status.unlocked && status.has_vault);
+}
+
+#[tokio::test]
 async fn a_refused_secret_store_write_after_register_is_reported_and_loses_nothing() {
     let fake = FakeServer::new();
     let device = refusing_app(&fake);

@@ -282,7 +282,7 @@ impl Inner {
 
     fn ensure_local_vault(&self) -> Result<(), CoreError> {
         let mut store = self.store();
-        if store.account_id()?.is_some() {
+        if store.account_id()?.is_some() && !store.account_is_unused()? {
             if !store.is_unlocked() {
                 return Err(CoreError::Locked);
             }
@@ -340,11 +340,14 @@ impl Inner {
         if self.locked_since(generation) {
             return Err(CoreError::Locked);
         }
-        store.adopt_account(outcome.account_id, &outcome.account_key)?;
+        // The key is kept before the account reaches the disk, so a refused write leaves
+        // the device as it was, and not holding an account it cannot unlock.
+        store.check_can_adopt(outcome.account_id)?;
         self.secrets.set(
             KEY_ACCOUNT.to_owned(),
             outcome.account_key.expose_secret().to_vec(),
         )?;
+        store.adopt_account(outcome.account_id, &outcome.account_key)?;
         store.mark_registered(self.remote().api.server().as_str(), email)?;
         store.set_kdf_pin(&KdfPin::new(email, outcome.kdf.clone()))?;
         Ok(())

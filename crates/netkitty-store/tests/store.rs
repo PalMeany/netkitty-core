@@ -462,6 +462,48 @@ fn a_local_vault_is_never_silently_replaced_by_another_account() {
 }
 
 #[test]
+fn an_account_id_with_no_vault_and_no_server_gives_way() {
+    let stale = random_uuid().unwrap();
+
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .adopt_account(stale, &AccountKey::generate().unwrap())
+        .unwrap();
+    store.lock();
+    assert!(store.account_is_unused().unwrap());
+    let account = random_uuid().unwrap();
+    store
+        .adopt_account(account, &AccountKey::generate().unwrap())
+        .unwrap();
+    assert_eq!(store.account_id().unwrap(), Some(account));
+
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .adopt_account(stale, &AccountKey::generate().unwrap())
+        .unwrap();
+    store.lock();
+    let local = store
+        .create_local(&AccountKey::generate().unwrap())
+        .unwrap();
+    assert_ne!(local.account_id, stale);
+    assert!(store.is_unlocked());
+    assert!(!store.account_is_unused().unwrap());
+
+    // Signed in on a new device, before the first sync brings its vault: still in use.
+    let key = AccountKey::generate().unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.adopt_account(stale, &key).unwrap();
+    store
+        .mark_registered("https://example.test", "a@example.com")
+        .unwrap();
+    assert!(!store.account_is_unused().unwrap());
+    assert!(matches!(
+        store.adopt_account(random_uuid().unwrap(), &key),
+        Err(StoreError::LocalVaultExists)
+    ));
+}
+
+#[test]
 fn wipe_removes_everything_but_the_device_id() {
     let (mut store, key, vault) = new_store();
     let device = store.device_id();

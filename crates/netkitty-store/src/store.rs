@@ -439,7 +439,7 @@ impl Store {
         account_id: Uuid,
         account_key: &AccountKey,
     ) -> Result<LocalAccount> {
-        if self.account_id()?.is_some() {
+        if self.account_id()?.is_some() && !self.account_is_unused()? {
             return Err(StoreError::AlreadyInitialized);
         }
         self.meta_set(KEY_ACCOUNT, &account_id.to_string())?;
@@ -480,7 +480,7 @@ impl Store {
     /// that vault; the caller has to resolve that with the user first.
     pub fn adopt_account(&mut self, account_id: Uuid, account_key: &AccountKey) -> Result<()> {
         self.check_can_adopt(account_id)?;
-        if self.account_id()?.is_none() {
+        if self.account_id()? != Some(account_id) {
             self.meta_set(KEY_ACCOUNT, &account_id.to_string())?;
         }
         self.unlock(account_key)
@@ -491,9 +491,18 @@ impl Store {
     /// own account ID, so it counts as another account.
     pub fn check_can_adopt(&self, account_id: Uuid) -> Result<()> {
         match self.account_id()? {
-            Some(existing) if existing != account_id => Err(StoreError::LocalVaultExists),
+            Some(existing) if existing != account_id && !self.account_is_unused()? => {
+                Err(StoreError::LocalVaultExists)
+            }
             _ => Ok(()),
         }
+    }
+
+    /// An account ID with no vault and no server, which is what a sign-in that failed
+    /// before keeping its key used to leave. Nothing was ever encrypted under it, so a new
+    /// local vault or another account may take its place.
+    pub fn account_is_unused(&self) -> Result<bool> {
+        Ok(self.account_id()?.is_some() && !self.is_registered()? && self.vaults()?.is_empty())
     }
 
     /// Unlocks with the `account_key` from the `SecretStore`, decrypting every item into
