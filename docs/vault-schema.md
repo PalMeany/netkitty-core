@@ -110,6 +110,11 @@ Because `known_host` items sync, a key accepted on one device is trusted on all 
 | `label` | string | |
 | `script` | string | |
 | `tags` | string[] | |
+| `target_host_ids` | uuid[] | Ordered. The hosts the snippet runs on. Absent when empty |
+
+A snippet written before `target_host_ids` existed has no such field, and reads as one with
+no targets. Writers leave the field out when the list is empty, so saving such a snippet
+changes nothing in its JSON.
 
 ### `port_forward`
 

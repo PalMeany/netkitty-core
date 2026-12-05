@@ -60,7 +60,9 @@ fn samples() -> Vec<(&'static str, Value)> {
         ),
         (
             "snippet",
-            json!({ "label": "s", "script": "uptime", "tags": ["ops"] }),
+            json!({
+                "label": "s", "script": "uptime", "tags": ["ops"], "target_host_ids": [REF],
+            }),
         ),
         (
             "port_forward",
@@ -164,6 +166,38 @@ fn optional_fields_may_be_absent_or_null() {
     assert_eq!(absent.port, 22, "default port");
     assert!(!absent.agent_forwarding, "default agent forwarding");
     assert!(absent.tags.is_empty() && absent.jump_host_ids.is_empty());
+}
+
+/// A snippet stored before `target_host_ids` existed, byte for byte as an older client
+/// wrote it.
+#[test]
+fn a_snippet_from_before_targets_loads_and_saves_unchanged() {
+    let stored = include_str!("fixtures/snippet_before_targets.json").trim_end();
+    let item = Item::decode(stored.as_bytes()).unwrap();
+    let Some(ItemData::Snippet(snippet)) = item.typed().unwrap() else {
+        panic!("expected a snippet");
+    };
+    assert_eq!(snippet.label, "Disk usage");
+    assert_eq!(snippet.tags, ["ops", "daily"]);
+    assert!(snippet.target_host_ids.is_empty());
+    assert_eq!(item.encode().unwrap().as_slice(), stored.as_bytes());
+
+    // Saving it through the typed view writes no empty list either.
+    let edited = item
+        .with_data(&ItemData::Snippet(snippet.clone()), item.hlc.clone())
+        .unwrap();
+    assert_eq!(edited.encode().unwrap().as_slice(), stored.as_bytes());
+
+    // Targets are kept in order once set.
+    let mut targeted = snippet;
+    targeted.target_host_ids = vec![Uuid::from_u128(2), Uuid::from_u128(1)];
+    let saved = item
+        .with_data(&ItemData::Snippet(targeted), item.hlc.clone())
+        .unwrap();
+    assert_eq!(
+        reencode(&saved)["data"]["target_host_ids"],
+        json!([Uuid::from_u128(2), Uuid::from_u128(1)])
+    );
 }
 
 #[test]

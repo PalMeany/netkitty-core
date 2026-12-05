@@ -1,0 +1,1 @@
+{"schema":1,"kind":"snippet","hlc":{"wall_ms":1793620800000,"counter":2,"device":"11111111-2222-4333-8444-555555555555"},"deleted":false,"data":{"label":"Disk usage","script":"df -h","tags":["ops","daily"]}}

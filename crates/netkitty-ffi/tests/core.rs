@@ -465,6 +465,7 @@ async fn every_item_kind_saves_lists_and_deletes() {
     me.ssh_key_id = Some(key.clone());
     let identity_id = first.core.save_identity(me).unwrap();
     let host = first.core.save_host(new_host("web", "h", 22)).unwrap();
+    let other_host = first.core.save_host(new_host("db", "d", 22)).unwrap();
     first
         .core
         .save_snippet(SnippetRecord {
@@ -472,10 +473,21 @@ async fn every_item_kind_saves_lists_and_deletes() {
             label: "s".to_owned(),
             script: "uptime".to_owned(),
             tags: vec![],
+            target_host_ids: vec![other_host.clone(), host.clone()],
             read_only: false,
             extra_json: String::new(),
         })
         .unwrap();
+    assert_eq!(
+        first.core.list_snippets().unwrap()[0].target_host_ids,
+        [other_host, host.clone()]
+    );
+    let mut bad_target = first.core.list_snippets().unwrap().remove(0);
+    bad_target.target_host_ids = vec!["not a uuid".to_owned()];
+    assert!(matches!(
+        first.core.save_snippet(bad_target),
+        Err(CoreError::InvalidInput { .. })
+    ));
     first
         .core
         .save_port_forward(PortForwardRecord {

@@ -160,6 +160,10 @@ pub struct Snippet {
     pub script: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The hosts the snippet runs on, in the order the user picked them. Absent when empty,
+    /// so a snippet saved before this field existed is written back unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_host_ids: Vec<Uuid>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

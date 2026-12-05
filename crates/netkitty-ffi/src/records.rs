@@ -699,6 +699,9 @@ pub struct SnippetRecord {
     pub label: String,
     pub script: String,
     pub tags: Vec<String>,
+    /// Host item IDs the snippet runs on, in order. References may dangle: skip those.
+    #[uniffi(default)]
+    pub target_host_ids: Vec<String>,
     pub read_only: bool,
     pub extra_json: String,
 }
@@ -710,6 +713,7 @@ impl SnippetRecord {
             label: value.label.clone(),
             script: value.script.clone(),
             tags: value.tags.clone(),
+            target_host_ids: ids_to_strings(&value.target_host_ids),
             read_only: meta.read_only,
             extra_json: extra_to_json(&value.extra),
         }
@@ -720,6 +724,7 @@ impl SnippetRecord {
             label: self.label.clone(),
             script: self.script.clone(),
             tags: self.tags.clone(),
+            target_host_ids: parse_list(&self.target_host_ids)?,
             extra: json_to_extra(&self.extra_json)?,
         }))
     }
