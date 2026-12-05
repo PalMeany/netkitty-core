@@ -113,12 +113,34 @@ impl Session {
         Ok(())
     }
 
+    /// Asks for agent forwarding, if the host wants it and there is an agent. A refusal is
+    /// only noted in the log.
+    async fn request_agent(
+        &self,
+        channel: &mut Channel<Msg>,
+        early: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        if !self.shell_setup.agent_forwarding {
+            return Ok(());
+        }
+        channel.agent_forward(true).await?;
+        match await_reply(channel, early).await {
+            Ok(()) => self.log.info("Agent forwarding is on"),
+            Err(SshError::Refused) => self
+                .log
+                .warn("The server refused agent forwarding. Connecting without it"),
+            Err(other) => return Err(other),
+        }
+        Ok(())
+    }
+
     /// Opens a PTY and starts the user's shell. Fails with [`SshError::Refused`] if the
     /// server declines either request, and [`SshError::ChannelTimeout`] if it ignores one.
     pub async fn open_shell(&self, options: &PtyOptions) -> Result<ShellSession> {
         let mut early = Vec::new();
         let channel = within(self.channel_timeout, async {
             let mut channel = self.handle.channel_open_session().await?;
+            self.request_agent(&mut channel, &mut early).await?;
             channel
                 .request_pty(
                     true,

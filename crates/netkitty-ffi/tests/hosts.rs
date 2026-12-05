@@ -301,6 +301,7 @@ async fn a_saved_host_is_reached_through_its_jump_hosts() {
                 passphrase: None,
                 keepalive_secs: None,
                 jump_host_ids: vec![second_id.clone()],
+                agent_forwarding: false,
             },
             Arc::new(Verifier::default()),
             Arc::new(Asker::default()),
@@ -377,6 +378,7 @@ async fn routes_that_cannot_work_are_refused_before_dialling() {
                 passphrase: None,
                 keepalive_secs: None,
                 jump_host_ids: vec!["not a uuid".to_owned()],
+                agent_forwarding: false,
             },
             Arc::new(Verifier::default()),
             Arc::new(Asker::default()),
@@ -409,4 +411,53 @@ async fn a_failing_jump_host_is_named() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("connected"),
     }
+}
+
+#[tokio::test]
+async fn agent_forwarding_follows_the_host_setting() {
+    let app = local_app().await;
+    let agent = ssh_support::FakeAgent::start();
+    let server = TestServer::start("host_a").await;
+    let id = saved_host(&app, "forwarding", &server);
+    let mut host = find_host(&app, &id);
+    host.agent_forwarding = true;
+    app.core.save_host(host).unwrap();
+
+    // No agent: connects anyway, and the log says why forwarding is off.
+    let connection = connect(&app, &id).await.unwrap();
+    let terminal = Arc::new(Terminal::default());
+    connection
+        .open_terminal(80, 24, None, terminal.clone(), CancelHandle::new())
+        .await
+        .unwrap();
+    wait_until(|| terminal.0.lock().unwrap().starts_with(b"$ ")).await;
+    let log = connection.connection_log();
+    assert!(
+        log.iter()
+            .any(|entry| entry.level == ConnectionLogLevel::Warning
+                && entry.message.contains("SSH_AUTH_SOCK")),
+        "{log:?}"
+    );
+    assert!(
+        !server
+            .observed()
+            .requests
+            .contains(&"auth-agent".to_owned())
+    );
+    connection.close().await.unwrap();
+
+    // With an agent, the server reaches it.
+    app.core
+        .set_agent_socket_for_testing(Some(agent.socket.to_str().unwrap().to_owned()));
+    let connection = connect(&app, &id).await.unwrap();
+    let terminal = Arc::new(Terminal::default());
+    connection
+        .open_terminal(80, 24, None, terminal.clone(), CancelHandle::new())
+        .await
+        .unwrap();
+    wait_until(|| !server.observed().agent_replies.is_empty()).await;
+    assert_eq!(
+        server.observed().agent_replies,
+        [Ok(ssh_support::FakeAgent::ANSWER.to_vec())]
+    );
 }

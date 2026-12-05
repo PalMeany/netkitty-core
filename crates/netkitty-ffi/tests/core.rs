@@ -2690,6 +2690,7 @@ async fn quick_connect_needs_no_saved_secret() {
         passphrase: None,
         keepalive_secs: None,
         jump_host_ids: vec![],
+        agent_forwarding: false,
     };
 
     let connection = app
@@ -2715,6 +2716,7 @@ fn direct_to(port: u16) -> DirectConnection {
         passphrase: None,
         keepalive_secs: None,
         jump_host_ids: vec![],
+        agent_forwarding: false,
     }
 }
 

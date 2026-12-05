@@ -487,6 +487,9 @@ pub struct DirectConnection {
     /// Saved hosts to go through first, as in [`HostRecord::jump_host_ids`].
     #[uniffi(default)]
     pub jump_host_ids: Vec<String>,
+    /// As in [`HostRecord::agent_forwarding`].
+    #[uniffi(default)]
+    pub agent_forwarding: bool,
 }
 
 fn parse_id(text: &str) -> Result<Uuid, CoreError> {
@@ -586,7 +589,9 @@ pub struct HostRecord {
     /// for the first one, as with OpenSSH's `ProxyJump`. Each hop signs in with its own
     /// identity and has its own host key check. At most 8 hops in all, and none twice.
     pub jump_host_ids: Vec<String>,
-    /// M2. Preserved, not acted on.
+    /// Forwards the local agent (`SSH_AUTH_SOCK`) to this host, never to its jump hosts.
+    /// Without an agent, or if the server refuses, the connection goes on without it and
+    /// [`crate::SshConnection::connection_log`] says so.
     pub agent_forwarding: bool,
     /// M2. Preserved, not acted on.
     pub startup_snippet_id: Option<String>,

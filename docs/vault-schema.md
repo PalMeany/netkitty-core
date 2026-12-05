@@ -56,7 +56,7 @@ items sync independently. Treat a dangling reference as unset.
 | `notes` | string? | |
 | `keepalive_secs` | integer? | |
 | `jump_host_ids` | uuid[] | Ordered hosts to go through first. See below |
-| `agent_forwarding` | boolean | Default false. M2 |
+| `agent_forwarding` | boolean | Default false. Forwards the local agent to this host only |
 | `startup_snippet_id` | uuid? | M2 |
 | `env` | object[] | Ordered `{ "name", "value" }` pairs. Absent when empty |
 | `charset` | string? | Terminal character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R`, `Windows-1251`. Absent means `UTF-8` |
@@ -70,6 +70,12 @@ first jump host's own `jump_host_ids` go in front of it, recursively, as with Op
 before them. A route that passes any host twice, including this one, loops and is refused,
 as is one with more than 8 jump hosts or one whose reference dangles: skipping a missing
 jump host would connect another way than the user set up.
+
+With `agent_forwarding`, each shell asks for `auth-agent-req@openssh.com`, and the agent
+channels the server opens are relayed to the local agent (`SSH_AUTH_SOCK`). Jump hosts never
+get the agent, and a server that opens an agent channel for a host without the setting is
+refused. No local agent, or a server that refuses, is a note in the connection log; the
+connection goes on without forwarding.
 
 `env` goes to the server as `env` requests before the shell starts, in order. A name must
 match `[A-Za-z_][A-Za-z0-9_]*`: clients refuse to save any other, and the core skips one

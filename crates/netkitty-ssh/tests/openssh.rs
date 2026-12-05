@@ -485,3 +485,55 @@ async fn real_openssh_jump_host() {
     );
     session.close().await.unwrap();
 }
+
+/// A local agent holding the fixture key, served by russh's agent server on a socket in a
+/// temp directory. Nothing touches the user's own agent.
+async fn fixture_agent(dir: &std::path::Path) -> std::path::PathBuf {
+    use russh::keys::agent::client::AgentClient;
+    let socket = dir.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        let accepted = listener.accept().await.map(|(stream, _)| stream);
+        Some((accepted, listener))
+    });
+    tokio::spawn(russh::keys::agent::server::serve(Box::pin(incoming), ()));
+    let key = russh::keys::decode_secret_key(&fixture("id_ecdsa"), None).unwrap();
+    let mut client = AgentClient::connect_uds(&socket).await.unwrap();
+    client.add_identity(&key, &[]).await.unwrap();
+    socket
+}
+
+/// The real sshd hands the forwarded agent to the shell, and `ssh-add -l` there lists the
+/// key held by the local agent.
+#[tokio::test]
+async fn real_openssh_agent_forwarding() {
+    let Some(binary) = sshd_binary("real_openssh_agent_forwarding") else {
+        return;
+    };
+    let sshd = start_sshd(&binary, "AllowAgentForwarding yes\n");
+    let agent_dir = tempfile::tempdir().unwrap();
+    let socket = fixture_agent(agent_dir.path()).await;
+    let mut options = options(&sshd, saved_key(&fixture("id_ed25519"), None));
+    options.agent_forwarding = true;
+    options.agent_socket = Some(socket);
+    let session = sign_in(options, &Typist::silent()).await.expect("connect");
+    let mut shell = session.open_shell(&PtyOptions::new(200, 24)).await.unwrap();
+    shell
+        .write(b"ssh-add -l; echo marker-$((40+2))\n")
+        .await
+        .unwrap();
+    let output = read_until(&mut shell, "marker-42").await;
+    let expected = russh::keys::decode_secret_key(&fixture("id_ecdsa"), None)
+        .unwrap()
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    assert!(output.contains(&expected), "{output}");
+    assert!(
+        session
+            .log()
+            .iter()
+            .any(|entry| entry.message == "Agent forwarding is on")
+    );
+    session.close().await.unwrap();
+}

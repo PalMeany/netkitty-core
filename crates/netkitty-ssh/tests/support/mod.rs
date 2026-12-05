@@ -51,6 +51,9 @@ pub struct Observed {
     /// Session channel requests in the order they came: `pty`, `env NAME=value`, `shell`,
     /// `auth-agent`.
     pub requests: Vec<String>,
+    /// What came back through each agent channel the server opened: the agent's whole
+    /// answer to `REQUEST_IDENTITIES`, or why the channel did not open.
+    pub agent_replies: Vec<Result<Vec<u8>, String>>,
 }
 
 /// Environment variables whose name starts with this are refused, as a server without them
@@ -112,6 +115,11 @@ pub struct AuthPolicy {
     pub offer_password_after_interactive: bool,
     /// Signs its host key with nothing but SHA-1.
     pub only_sha1_host_key: bool,
+    /// Refuses `auth-agent-req`.
+    pub refuse_agent: bool,
+    /// Opens an agent channel when a shell starts, whether or not the client asked for
+    /// agent forwarding, as a hostile server would.
+    pub open_agent_unasked: bool,
 }
 
 impl Default for AuthPolicy {
@@ -131,6 +139,8 @@ impl Default for AuthPolicy {
             ignore_channel_requests: false,
             offer_password_after_interactive: false,
             only_sha1_host_key: false,
+            refuse_agent: false,
+            open_agent_unasked: false,
         }
     }
 }
@@ -360,6 +370,25 @@ impl server::Handler for Connection {
         Ok(())
     }
 
+    async fn agent_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        self.observed
+            .lock()
+            .unwrap()
+            .requests
+            .push("auth-agent".to_owned());
+        if self.policy.refuse_agent {
+            session.channel_failure(channel)?;
+            return Ok(false);
+        }
+        session.channel_success(channel)?;
+        probe_agent(session.handle(), self.observed.clone());
+        Ok(true)
+    }
+
     async fn env_request(
         &mut self,
         channel: ChannelId,
@@ -391,6 +420,9 @@ impl server::Handler for Connection {
             .unwrap()
             .requests
             .push("shell".to_owned());
+        if self.policy.open_agent_unasked {
+            probe_agent(session.handle(), self.observed.clone());
+        }
         session.channel_success(channel)?;
         session.data(channel, CryptoVec::from_slice(b"$ ").to_vec())?;
         Ok(())
@@ -553,6 +585,35 @@ impl server::Handler for Connection {
         }
         Ok(true)
     }
+}
+
+/// Asks the client's forwarded agent for its keys, as `ssh-add -l` on the server would,
+/// and records the answer.
+fn probe_agent(handle: server::Handle, observed: Arc<Mutex<Observed>>) {
+    use tokio::io::AsyncReadExt;
+    tokio::spawn(async move {
+        let reply = async {
+            let channel = handle
+                .channel_open_agent()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut stream = channel.into_stream();
+            // SSH_AGENTC_REQUEST_IDENTITIES
+            stream
+                .write_all(&[0, 0, 0, 1, 11])
+                .await
+                .map_err(|error| error.to_string())?;
+            let length = stream.read_u32().await.map_err(|error| error.to_string())?;
+            let mut body = vec![0u8; length as usize];
+            stream
+                .read_exact(&mut body)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(body)
+        }
+        .await;
+        observed.lock().unwrap().agent_replies.push(reply);
+    });
 }
 
 /// Serves `root` over SFTP. Enough of the protocol for the client, and no more.
@@ -1135,4 +1196,46 @@ pub async fn logged_in(server: &TestServer) -> Session {
     )
     .await
     .unwrap()
+}
+
+/// A local agent on a Unix socket that holds no keys and says so, counting the
+/// connections it gets.
+#[cfg(unix)]
+pub struct FakeAgent {
+    pub socket: PathBuf,
+    pub connections: Arc<AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl FakeAgent {
+    /// SSH_AGENT_IDENTITIES_ANSWER with no keys.
+    pub const ANSWER: [u8; 5] = [12, 0, 0, 0, 0];
+
+    pub fn start() -> Self {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 5];
+                    if stream.read_exact(&mut request).await.is_ok() {
+                        let mut reply = vec![0, 0, 0, 5];
+                        reply.extend_from_slice(&Self::ANSWER);
+                        let _ = stream.write_all(&reply).await;
+                    }
+                });
+            }
+        });
+        Self {
+            socket,
+            connections,
+            _dir: dir,
+        }
+    }
 }

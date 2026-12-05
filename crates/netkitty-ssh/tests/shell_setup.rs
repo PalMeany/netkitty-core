@@ -98,3 +98,108 @@ async fn without_env_only_pty_and_shell_go_out() {
             .all(|entry| entry.level == LogLevel::Info)
     );
 }
+
+async fn connect_to(
+    server: &TestServer,
+    agent_forwarding: bool,
+    agent_socket: Option<std::path::PathBuf>,
+) -> netkitty_ssh::Session {
+    let mut options = password_options(server, PASSWORD);
+    options.agent_forwarding = agent_forwarding;
+    options.agent_socket = agent_socket;
+    connect(
+        options,
+        Arc::new(MemoryKnownHosts::default()),
+        Prompt::answering(true),
+        Typist::silent(),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn agent_replies(server: &TestServer, count: usize) -> Vec<Result<Vec<u8>, String>> {
+    support::wait_until("the agent probe", || {
+        server.observed().agent_replies.len() >= count
+    })
+    .await;
+    server.observed().agent_replies
+}
+
+#[tokio::test]
+async fn agent_forwarding_relays_the_servers_agent_channel_to_the_local_agent() {
+    let agent = support::FakeAgent::start();
+    let server = TestServer::start("host_a").await;
+    let session = connect_to(&server, true, Some(agent.socket.clone())).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    read_until(&mut shell, b"$ ").await;
+    assert_eq!(server.observed().requests, ["auth-agent", "pty", "shell"]);
+    let replies = agent_replies(&server, 1).await;
+    assert_eq!(replies, [Ok(support::FakeAgent::ANSWER.to_vec())]);
+    assert_eq!(
+        agent.connections.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(
+        session
+            .log()
+            .iter()
+            .any(|entry| entry.message == "Agent forwarding is on")
+    );
+}
+
+#[tokio::test]
+async fn without_an_agent_forwarding_is_off_and_the_log_says_why() {
+    let server = TestServer::start("host_a").await;
+    let session = connect_to(&server, true, None).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    read_until(&mut shell, b"$ ").await;
+    assert_eq!(server.observed().requests, ["pty", "shell"]);
+    let warnings: Vec<_> = session
+        .log()
+        .into_iter()
+        .filter(|entry| entry.level == LogLevel::Warning)
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].message.contains("SSH_AUTH_SOCK"));
+}
+
+#[tokio::test]
+async fn a_refused_agent_request_is_a_warning_and_the_shell_still_opens() {
+    let agent = support::FakeAgent::start();
+    let policy = support::AuthPolicy {
+        refuse_agent: true,
+        ..support::AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let session = connect_to(&server, true, Some(agent.socket.clone())).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    read_until(&mut shell, b"$ ").await;
+    assert!(
+        session
+            .log()
+            .iter()
+            .any(|entry| entry.level == LogLevel::Warning
+                && entry.message.contains("refused agent forwarding"))
+    );
+}
+
+#[tokio::test]
+async fn a_server_cannot_reach_the_agent_of_a_host_without_forwarding() {
+    let agent = support::FakeAgent::start();
+    let policy = support::AuthPolicy {
+        open_agent_unasked: true,
+        ..support::AuthPolicy::default()
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    // An agent exists, but this host does not forward it.
+    let session = connect_to(&server, false, Some(agent.socket.clone())).await;
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    read_until(&mut shell, b"$ ").await;
+    let replies = agent_replies(&server, 1).await;
+    assert!(replies[0].is_err(), "{replies:?}");
+    assert_eq!(
+        agent.connections.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}

@@ -23,4 +23,5 @@ workspace = true
 
 [dev-dependencies]
 async-trait = "0.1.92"
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
 tempfile = "3.27.0"

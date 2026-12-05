@@ -2,6 +2,7 @@ use core::fmt;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,6 +78,12 @@ pub struct ConnectOptions {
     /// Servers to go through first, in order: the first is dialled, and each next one is
     /// reached from the one before. At most [`MAX_JUMP_HOSTS`].
     pub jump_hosts: Vec<JumpHost>,
+    /// Asks for agent forwarding on each shell, relaying the server's agent channels to
+    /// `agent_socket`. Without a socket the connection goes on without it, and says so in
+    /// [`Session::log`]. Jump hosts never get the agent.
+    pub agent_forwarding: bool,
+    /// The local agent's Unix socket, usually `SSH_AUTH_SOCK`.
+    pub agent_socket: Option<PathBuf>,
 }
 
 /// Environment values may hold tokens, so only their names are shown.
@@ -92,6 +99,8 @@ impl fmt::Debug for ConnectOptions {
             .field("channel_timeout_secs", &self.channel_timeout_secs)
             .field("env", &env)
             .field("jump_hosts", &self.jump_hosts)
+            .field("agent_forwarding", &self.agent_forwarding)
+            .field("agent_socket", &self.agent_socket)
             .finish()
     }
 }
@@ -114,6 +123,8 @@ impl ConnectOptions {
             channel_timeout_secs: None,
             env: Vec::new(),
             jump_hosts: Vec::new(),
+            agent_forwarding: false,
+            agent_socket: None,
         }
     }
 }
@@ -122,6 +133,8 @@ impl ConnectOptions {
 #[derive(Debug, Default)]
 pub(crate) struct ShellSetup {
     pub env: Vec<(String, String)>,
+    /// Whether to ask for agent forwarding. Only set when there is an agent to forward.
+    pub agent_forwarding: bool,
 }
 
 /// An authenticated connection. Shells, SFTP and forwards all run on its channels, so
@@ -270,6 +283,8 @@ struct Route<'a> {
     prompter: Arc<dyn AuthPrompter>,
     attempt: &'a CancelToken,
     log: ConnectionLog,
+    /// The local agent, for the destination's agent channels.
+    agent_socket: Option<PathBuf>,
 }
 
 impl Route<'_> {
@@ -296,6 +311,12 @@ impl Route<'_> {
             remote_targets,
             attempt: self.attempt.clone(),
             clock: clock.clone(),
+            agent_socket: if hop.place.jump_index.is_none() {
+                self.agent_socket.clone()
+            } else {
+                None
+            },
+            log: self.log.clone(),
         };
         let config = Arc::new(client_config(hop.keepalive_secs));
         let stream = AttemptStream::new(stream, self.attempt.clone());
@@ -377,12 +398,25 @@ async fn establish(
         credentials: options.credentials,
         keepalive_secs: options.keepalive_secs,
     });
+    let log = ConnectionLog::default();
+    let agent_socket = if options.agent_forwarding {
+        if options.agent_socket.is_none() {
+            log.warn(
+                "Agent forwarding is unavailable: there is no local agent, because \
+                 SSH_AUTH_SOCK is not set. Connecting without it",
+            );
+        }
+        options.agent_socket
+    } else {
+        None
+    };
     let route = Route {
         known_hosts,
         verifier,
         prompter,
         attempt,
-        log: ConnectionLog::default(),
+        log,
+        agent_socket: agent_socket.clone(),
     };
     // Jump hosts signed in so far, in order.
     let mut through: Vec<(Arc<client::Handle<ClientHandler>>, Place)> = Vec::new();
@@ -443,7 +477,10 @@ async fn establish(
             jumps: through.into_iter().map(|(handle, _)| handle).collect(),
             remote_targets,
             channel_timeout: Duration::from_secs(u64::from(channel_timeout)),
-            shell_setup: Arc::new(ShellSetup { env: options.env }),
+            shell_setup: Arc::new(ShellSetup {
+                env: options.env,
+                agent_forwarding: agent_socket.is_some(),
+            }),
             log: route.log,
         });
     }

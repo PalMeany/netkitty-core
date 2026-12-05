@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use russh::client::{self, Msg, Session};
@@ -8,6 +9,7 @@ use tokio::net::TcpStream;
 
 use crate::cancel::{CancelToken, HandshakeClock};
 use crate::known_hosts::{HostKeyChanged, HostKeyVerifier, KnownHosts, PresentedKey};
+use crate::log::ConnectionLog;
 use crate::{Result, SshError};
 
 /// Where a remote-forward connection on a given server port goes.
@@ -28,6 +30,10 @@ pub(crate) struct ClientHandler {
     /// nothing else can reach while it waits here.
     pub attempt: CancelToken,
     pub clock: HandshakeClock,
+    /// The local agent the server's agent channels go to. `None` refuses them, which is
+    /// what a jump host or a host without agent forwarding gets.
+    pub agent_socket: Option<PathBuf>,
+    pub log: ConnectionLog,
 }
 
 impl ClientHandler {
@@ -96,6 +102,24 @@ impl client::Handler for ClientHandler {
         }
     }
 
+    /// The server's side of agent forwarding: each channel is one connection to the
+    /// local agent. Only a host with agent forwarding on has a socket to relay to.
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<()> {
+        let Some(socket) = self.agent_socket.clone() else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        relay_agent(socket, channel, reply, self.log.clone()).await;
+        Ok(())
+    }
+
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: Channel<Msg>,
@@ -127,4 +151,40 @@ impl client::Handler for ClientHandler {
         });
         Ok(())
     }
+}
+
+#[cfg(unix)]
+async fn relay_agent(
+    socket: PathBuf,
+    channel: Channel<Msg>,
+    reply: russh::client::ChannelOpenHandle,
+    log: ConnectionLog,
+) {
+    match tokio::net::UnixStream::connect(&socket).await {
+        Ok(mut agent) => {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let mut remote = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut agent, &mut remote).await;
+            });
+        }
+        Err(error) => {
+            log.warn(format!(
+                "The server asked for the forwarded agent, and the local agent could not \
+                 be reached: {error}"
+            ));
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn relay_agent(
+    _socket: PathBuf,
+    _channel: Channel<Msg>,
+    reply: russh::client::ChannelOpenHandle,
+    log: ConnectionLog,
+) {
+    log.warn("Agent forwarding needs a Unix socket agent, which this platform does not have");
+    reply.reject(ChannelOpenFailure::ConnectFailed).await;
 }

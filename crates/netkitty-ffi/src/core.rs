@@ -59,6 +59,16 @@ struct Inner {
     /// Moves on every lock, before anything is wiped. A flow is out of its slot while it
     /// waits for the server, so this is how it finds out that it has to end there.
     lock_generation: AtomicU64,
+    /// Where agent forwarding finds the local agent.
+    agent: Mutex<AgentSource>,
+}
+
+/// The local SSH agent for agent forwarding.
+enum AgentSource {
+    /// `SSH_AUTH_SOCK`, read at each connect.
+    Environment,
+    /// Set by a test, so that no test reaches the agent of whoever runs it.
+    Fixed(Option<std::path::PathBuf>),
 }
 
 /// The kinds of flow that can leave credentials undecided.
@@ -488,6 +498,16 @@ impl Inner {
         None
     }
 
+    /// The local agent's socket, if there is one.
+    fn agent_socket(&self) -> Option<std::path::PathBuf> {
+        match &*locked(&self.agent) {
+            AgentSource::Environment => std::env::var_os("SSH_AUTH_SOCK")
+                .filter(|value| !value.is_empty())
+                .map(Into::into),
+            AgentSource::Fixed(socket) => socket.clone(),
+        }
+    }
+
     /// The username and saved secrets for signing in to `host`.
     fn sign_in_for(&self, host: &netkitty_model::Host) -> Option<(String, Credentials)> {
         let identity = self.identity_for(host)?;
@@ -576,6 +596,10 @@ impl Inner {
             .map(|var| (var.name.clone(), var.value.clone()))
             .collect();
         options.jump_hosts = self.jump_hosts(&host.jump_host_ids, &mut vec![host_id])?;
+        if host.agent_forwarding {
+            options.agent_forwarding = true;
+            options.agent_socket = self.agent_socket();
+        }
         Ok(options)
     }
 
@@ -801,11 +825,20 @@ impl NetKittyCore {
                 live_writes: Mutex::new(None),
                 pending: Mutex::new(Vec::new()),
                 lock_generation: AtomicU64::new(0),
+                agent: Mutex::new(AgentSource::Environment),
             }),
         }))
     }
 
-    /// Builds a core on injected transports, for tests.
+    /// Uses this socket as the local agent instead of `SSH_AUTH_SOCK`. `None` acts as if
+    /// no agent were running. For tests.
+    #[doc(hidden)]
+    pub fn set_agent_socket_for_testing(&self, socket: Option<String>) {
+        *locked(&self.inner.agent) = AgentSource::Fixed(socket.map(Into::into));
+    }
+
+    /// Builds a core on injected transports, for tests. It sees no local agent until
+    /// [`Self::set_agent_socket_for_testing`] gives it one.
     #[doc(hidden)]
     pub fn for_testing(
         db_path: &str,
@@ -814,7 +847,7 @@ impl NetKittyCore {
         live: Arc<dyn LiveTransport>,
         server_url: &str,
     ) -> Result<Arc<Self>, CoreError> {
-        Self::with_transports(
+        let core = Self::with_transports(
             db_path,
             "test device".to_owned(),
             Platform::Macos,
@@ -823,7 +856,9 @@ impl NetKittyCore {
             live,
             Some(server_url),
             false,
-        )
+        )?;
+        core.set_agent_socket_for_testing(None);
+        Ok(core)
     }
 }
 
@@ -1915,6 +1950,10 @@ impl NetKittyCore {
                 ConnectOptions::new(details.host, details.port, details.username, credentials);
             options.keepalive_secs = details.keepalive_secs;
             options.jump_hosts = inner.jump_hosts(&jump_ids, &mut Vec::new())?;
+            if details.agent_forwarding {
+                options.agent_forwarding = true;
+                options.agent_socket = inner.agent_socket();
+            }
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;
