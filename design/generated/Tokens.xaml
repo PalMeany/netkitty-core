@@ -5,7 +5,7 @@
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Dark">
       <Color x:Key="NkBgApp">#FF1E2032</Color>
-      <Color x:Key="NkBgSidebar">#FF25273A</Color>
+      <Color x:Key="NkBgSidebar">#FF292B3C</Color>
       <Color x:Key="NkBgSurface">#FF292B3C</Color>
       <Color x:Key="NkBgTitlebar">#FF2A2C3A</Color>
       <Color x:Key="NkBgSelected">#FF3F4256</Color>
@@ -38,10 +38,10 @@
       <Color x:Key="NkOsGeneric">#FF4A5066</Color>
     </ResourceDictionary>
     <ResourceDictionary x:Key="Light">
-      <Color x:Key="NkBgApp">#FFF3F4F7</Color>
-      <Color x:Key="NkBgSidebar">#FFEAECF1</Color>
+      <Color x:Key="NkBgApp">#FFEEF0F5</Color>
+      <Color x:Key="NkBgSidebar">#FFFFFFFF</Color>
       <Color x:Key="NkBgSurface">#FFFFFFFF</Color>
-      <Color x:Key="NkBgTitlebar">#FFE6E8EE</Color>
+      <Color x:Key="NkBgTitlebar">#FFE4E7ED</Color>
       <Color x:Key="NkBgSelected">#FFDFE3EA</Color>
       <Color x:Key="NkBgHover">#FFECEFF4</Color>
       <Color x:Key="NkBgOverlay">#FFFFFFFF</Color>
@@ -98,8 +98,8 @@
   <x:Double x:Key="NkSizeOmnibox">38</x:Double>
   <x:Double x:Key="NkSizeTrafficLights">78</x:Double>
   <x:Double x:Key="NkSizeTabMinWidth">120</x:Double>
-  <x:Double x:Key="NkSizeTabMaxWidth">220</x:Double>
-  <x:Double x:Key="NkSizePalette">560</x:Double>
+  <x:Double x:Key="NkSizeTabMaxWidth">180</x:Double>
+  <x:Double x:Key="NkSizePalette">520</x:Double>
   <x:Double x:Key="NkFontTitle">15</x:Double>
   <x:Double x:Key="NkFontBody">14</x:Double>
   <x:Double x:Key="NkFontTable">13</x:Double>

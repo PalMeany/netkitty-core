@@ -15,8 +15,8 @@ extension TerminalTheme {
             ]),
         TerminalTheme(
             id: "netkitty-light", name: "NetKitty Light", isDark: false,
-            foreground: 0x24263A, background: 0xFBFBFD, cursor: 0x0B7A70,
-            selection: 0xCFE9E6, accent: 0x0B7A70,
+            foreground: 0x24263A, background: 0xEBEFF3, cursor: 0x0B7A70,
+            selection: 0xC5E2DF, accent: 0x0B7A70,
             ansi: [
                 0x24263A, 0xC8303B, 0x2A8A4F, 0xA07200, 0x2F68C8, 0x9040B8, 0x0B7A70, 0xC9CCD6,
                 0x6A6E82, 0xE0434E, 0x36A462, 0xB88600, 0x4A82E0, 0xA856CC, 0x12968A, 0xF2F3F7,

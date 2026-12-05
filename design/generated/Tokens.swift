@@ -12,10 +12,10 @@ enum DesignTokens {
     }
 
     enum Color {
-        static let bgApp = ColorPair(dark: 0x1E2032, light: 0xF3F4F7)
-        static let bgSidebar = ColorPair(dark: 0x25273A, light: 0xEAECF1)
+        static let bgApp = ColorPair(dark: 0x1E2032, light: 0xEEF0F5)
+        static let bgSidebar = ColorPair(dark: 0x292B3C, light: 0xFFFFFF)
         static let bgSurface = ColorPair(dark: 0x292B3C, light: 0xFFFFFF)
-        static let bgTitlebar = ColorPair(dark: 0x2A2C3A, light: 0xE6E8EE)
+        static let bgTitlebar = ColorPair(dark: 0x2A2C3A, light: 0xE4E7ED)
         static let bgSelected = ColorPair(dark: 0x3F4256, light: 0xDFE3EA)
         static let bgHover = ColorPair(dark: 0x33364A, light: 0xECEFF4)
         static let bgOverlay = ColorPair(dark: 0x2E3043, light: 0xFFFFFF)
@@ -79,8 +79,8 @@ enum DesignTokens {
         static let omnibox: Double = 38
         static let trafficLights: Double = 78
         static let tabMinWidth: Double = 120
-        static let tabMaxWidth: Double = 220
-        static let palette: Double = 560
+        static let tabMaxWidth: Double = 180
+        static let palette: Double = 520
     }
 
     enum FontSize {

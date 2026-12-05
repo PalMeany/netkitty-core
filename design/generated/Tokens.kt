@@ -8,7 +8,7 @@ import androidx.compose.ui.unit.sp
 
 object NkColorsDark {
     val bgApp = Color(0xFF1E2032)
-    val bgSidebar = Color(0xFF25273A)
+    val bgSidebar = Color(0xFF292B3C)
     val bgSurface = Color(0xFF292B3C)
     val bgTitlebar = Color(0xFF2A2C3A)
     val bgSelected = Color(0xFF3F4256)
@@ -42,10 +42,10 @@ object NkColorsDark {
 }
 
 object NkColorsLight {
-    val bgApp = Color(0xFFF3F4F7)
-    val bgSidebar = Color(0xFFEAECF1)
+    val bgApp = Color(0xFFEEF0F5)
+    val bgSidebar = Color(0xFFFFFFFF)
     val bgSurface = Color(0xFFFFFFFF)
-    val bgTitlebar = Color(0xFFE6E8EE)
+    val bgTitlebar = Color(0xFFE4E7ED)
     val bgSelected = Color(0xFFDFE3EA)
     val bgHover = Color(0xFFECEFF4)
     val bgOverlay = Color(0xFFFFFFFF)
@@ -103,8 +103,8 @@ object NkDimens {
     val sizeOmnibox = 38.dp
     val sizeTrafficLights = 78.dp
     val sizeTabMinWidth = 120.dp
-    val sizeTabMaxWidth = 220.dp
-    val sizePalette = 560.dp
+    val sizeTabMaxWidth = 180.dp
+    val sizePalette = 520.dp
     val fontTitle = 15.sp
     val fontBody = 14.sp
     val fontTable = 13.sp

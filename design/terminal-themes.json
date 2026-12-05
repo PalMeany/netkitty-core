@@ -6,7 +6,7 @@
       "ansi": ["#23253a", "#f0606a", "#54c486", "#e8c068", "#5c9cf5", "#c387ea", "#2bc4b4", "#c8cad8",
                "#5e6178", "#ff7a82", "#6edb9c", "#f5d282", "#7db2ff", "#d6a2f5", "#4fdccc", "#ffffff"] },
     { "id": "netkitty-light", "name": "NetKitty Light", "appearance": "light", "license": "own",
-      "background": "#fbfbfd", "foreground": "#24263a", "cursor": "#0b7a70", "selection": "#cfe9e6", "accent": "#0b7a70",
+      "background": "#ebeff3", "foreground": "#24263a", "cursor": "#0b7a70", "selection": "#c5e2df", "accent": "#0b7a70",
       "ansi": ["#24263a", "#c8303b", "#2a8a4f", "#a07200", "#2f68c8", "#9040b8", "#0b7a70", "#c9ccd6",
                "#6a6e82", "#e0434e", "#36a462", "#b88600", "#4a82e0", "#a856cc", "#12968a", "#f2f3f7"] },
     { "id": "dracula", "name": "Dracula", "appearance": "dark", "license": "MIT",

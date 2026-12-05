@@ -27,8 +27,8 @@
   --nk-size-omnibox: 38px;
   --nk-size-traffic-lights: 78px;
   --nk-size-tab-min-width: 120px;
-  --nk-size-tab-max-width: 220px;
-  --nk-size-palette: 560px;
+  --nk-size-tab-max-width: 180px;
+  --nk-size-palette: 520px;
   --nk-font-size-title: 15px;
   --nk-font-size-body: 14px;
   --nk-font-size-table: 13px;
@@ -37,10 +37,10 @@
   --nk-font-size-terminal: 14px;
   --nk-font-ui: "Inter", system-ui, sans-serif;
   --nk-font-mono: "Source Code Pro", ui-monospace, monospace;
-  --nk-bg-app: #f3f4f7;
-  --nk-bg-sidebar: #eaecf1;
+  --nk-bg-app: #eef0f5;
+  --nk-bg-sidebar: #ffffff;
   --nk-bg-surface: #ffffff;
-  --nk-bg-titlebar: #e6e8ee;
+  --nk-bg-titlebar: #e4e7ed;
   --nk-bg-selected: #dfe3ea;
   --nk-bg-hover: #eceff4;
   --nk-bg-overlay: #ffffff;
@@ -74,7 +74,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --nk-bg-app: #1e2032;
-    --nk-bg-sidebar: #25273a;
+    --nk-bg-sidebar: #292b3c;
     --nk-bg-surface: #292b3c;
     --nk-bg-titlebar: #2a2c3a;
     --nk-bg-selected: #3f4256;
@@ -110,7 +110,7 @@
 
 :root[data-theme="dark"] {
   --nk-bg-app: #1e2032;
-  --nk-bg-sidebar: #25273a;
+  --nk-bg-sidebar: #292b3c;
   --nk-bg-surface: #292b3c;
   --nk-bg-titlebar: #2a2c3a;
   --nk-bg-selected: #3f4256;

@@ -35,10 +35,10 @@
       "name": "NetKitty Light",
       "appearance": "light",
       "license": "own",
-      "background": "#fbfbfd",
+      "background": "#ebeff3",
       "foreground": "#24263a",
       "cursor": "#0b7a70",
-      "selection": "#cfe9e6",
+      "selection": "#c5e2df",
       "accent": "#0b7a70",
       "ansi": [
         "#24263a",
