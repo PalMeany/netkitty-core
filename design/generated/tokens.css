@@ -54,9 +54,9 @@
   --nk-accent-fill: #0e8579;
   --nk-accent-fill-hover: #0b7268;
   --nk-accent-soft: #d4efec;
-  --nk-accent-success: #2f9a4e;
-  --nk-accent-warning: #b7791f;
-  --nk-accent-danger: #d93a3f;
+  --nk-accent-success: #1f7a3a;
+  --nk-accent-warning: #8f5c0c;
+  --nk-accent-danger: #c0262b;
   --nk-icon-group: #2a5d96;
   --nk-os-ubuntu: #d85f33;
   --nk-os-debian: #bd2757;
@@ -92,7 +92,7 @@
     --nk-accent-soft: #1d4744;
     --nk-accent-success: #54ab6c;
     --nk-accent-warning: #e5a93d;
-    --nk-accent-danger: #e5484d;
+    --nk-accent-danger: #f2777b;
     --nk-icon-group: #1c4775;
     --nk-os-ubuntu: #d85f33;
     --nk-os-debian: #bd2757;
@@ -128,7 +128,7 @@
   --nk-accent-soft: #1d4744;
   --nk-accent-success: #54ab6c;
   --nk-accent-warning: #e5a93d;
-  --nk-accent-danger: #e5484d;
+  --nk-accent-danger: #f2777b;
   --nk-icon-group: #1c4775;
   --nk-os-ubuntu: #d85f33;
   --nk-os-debian: #bd2757;

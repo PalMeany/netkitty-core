@@ -163,8 +163,41 @@ function gtkLight() {
 function themesJson() {
   return `${JSON.stringify({ $comment: header, themes }, null, 2)}\n`;
 }
+// WCAG relative luminance and contrast, for the check below.
+function luminance(color) {
+  const channel = (value) => {
+    const c = value / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const n = parseInt(color.slice(1), 16);
+  return 0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255);
+}
+
+function contrast(a, b) {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+// Colors that are used as text must read at 4.5:1 on the grounds they sit on, in both
+// themes. Tertiary text is for hints beside a control, and is exempt by design.
+function validateContrast() {
+  const text = ["text.primary", "text.secondary", "accent.primary", "accent.success", "accent.warning", "accent.danger"];
+  const grounds = ["bg.app", "bg.surface"];
+  const byPath = Object.fromEntries(allColors.map(([path, value]) => [path.join("."), value]));
+  for (const mode of ["dark", "light"]) {
+    for (const t of text) {
+      for (const g of grounds) {
+        const ratio = contrast(byPath[t][mode], byPath[g][mode]);
+        if (ratio < 4.5) fail(`color.${t} on color.${g} (${mode}) is ${ratio.toFixed(2)}:1, under 4.5:1`);
+      }
+    }
+    const onFill = contrast(byPath["text.onAccent"][mode], byPath["accent.fill"][mode]);
+    if (onFill < 4.5) fail(`color.text.onAccent on color.accent.fill (${mode}) is ${onFill.toFixed(2)}:1`);
+  }
+}
 
 validateThemes();
+validateContrast();
 const files = {
   "Tokens.swift": swiftTokens(),
   "TerminalThemes.swift": swiftThemes(),

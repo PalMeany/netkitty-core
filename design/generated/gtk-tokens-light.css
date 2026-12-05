@@ -16,9 +16,9 @@
 @define-color nk_accent_fill #0e8579;
 @define-color nk_accent_fill_hover #0b7268;
 @define-color nk_accent_soft #d4efec;
-@define-color nk_accent_success #2f9a4e;
-@define-color nk_accent_warning #b7791f;
-@define-color nk_accent_danger #d93a3f;
+@define-color nk_accent_success #1f7a3a;
+@define-color nk_accent_warning #8f5c0c;
+@define-color nk_accent_danger #c0262b;
 @define-color nk_icon_group #2a5d96;
 @define-color nk_os_ubuntu #d85f33;
 @define-color nk_os_debian #bd2757;

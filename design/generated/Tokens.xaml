@@ -23,7 +23,7 @@
       <Color x:Key="NkAccentSoft">#FF1D4744</Color>
       <Color x:Key="NkAccentSuccess">#FF54AB6C</Color>
       <Color x:Key="NkAccentWarning">#FFE5A93D</Color>
-      <Color x:Key="NkAccentDanger">#FFE5484D</Color>
+      <Color x:Key="NkAccentDanger">#FFF2777B</Color>
       <Color x:Key="NkIconGroup">#FF1C4775</Color>
       <Color x:Key="NkOsUbuntu">#FFD85F33</Color>
       <Color x:Key="NkOsDebian">#FFBD2757</Color>
@@ -55,9 +55,9 @@
       <Color x:Key="NkAccentFill">#FF0E8579</Color>
       <Color x:Key="NkAccentFillHover">#FF0B7268</Color>
       <Color x:Key="NkAccentSoft">#FFD4EFEC</Color>
-      <Color x:Key="NkAccentSuccess">#FF2F9A4E</Color>
-      <Color x:Key="NkAccentWarning">#FFB7791F</Color>
-      <Color x:Key="NkAccentDanger">#FFD93A3F</Color>
+      <Color x:Key="NkAccentSuccess">#FF1F7A3A</Color>
+      <Color x:Key="NkAccentWarning">#FF8F5C0C</Color>
+      <Color x:Key="NkAccentDanger">#FFC0262B</Color>
       <Color x:Key="NkIconGroup">#FF2A5D96</Color>
       <Color x:Key="NkOsUbuntu">#FFD85F33</Color>
       <Color x:Key="NkOsDebian">#FFBD2757</Color>
