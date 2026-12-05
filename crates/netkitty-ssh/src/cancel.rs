@@ -8,7 +8,6 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 /// Cancels a transfer or a connect. Clones share one flag, so one can be held by the UI.
@@ -92,20 +91,20 @@ impl HandshakeClock {
 /// exchange that task listens to nothing but the socket, so dropping the futures around
 /// it does not end it: with a silent server it would keep the socket and the handler for
 /// ever. Failing its reads is the one way in.
-pub(crate) struct AttemptStream {
-    stream: TcpStream,
+pub(crate) struct AttemptStream<S> {
+    stream: S,
     attempt: CancelToken,
     abandoned: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-impl fmt::Debug for AttemptStream {
+impl<S> fmt::Debug for AttemptStream<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AttemptStream").finish_non_exhaustive()
     }
 }
 
-impl AttemptStream {
-    pub(crate) fn new(stream: TcpStream, attempt: CancelToken) -> Self {
+impl<S> AttemptStream<S> {
+    pub(crate) fn new(stream: S, attempt: CancelToken) -> Self {
         let abandoned = {
             let attempt = attempt.clone();
             Box::pin(async move { attempt.cancelled().await })
@@ -127,7 +126,7 @@ impl AttemptStream {
     }
 }
 
-impl AsyncRead for AttemptStream {
+impl<S: AsyncRead + Unpin> AsyncRead for AttemptStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -139,7 +138,7 @@ impl AsyncRead for AttemptStream {
     }
 }
 
-impl AsyncWrite for AttemptStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for AttemptStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

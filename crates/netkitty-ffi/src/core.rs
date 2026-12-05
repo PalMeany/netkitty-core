@@ -8,8 +8,8 @@ use netkitty_crypto::{
 };
 use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
 use netkitty_ssh::{
-    CancelToken, ConnectOptions, Credentials, KeyCredential, KnownHosts, PresentedKey, connect,
-    generate_ed25519, inspect_private_key, same_host,
+    CancelToken, ConnectOptions, Credentials, JumpHost, KeyCredential, KnownHosts, MAX_JUMP_HOSTS,
+    PresentedKey, connect, generate_ed25519, inspect_private_key, same_host,
 };
 use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
@@ -28,7 +28,7 @@ use crate::foreign::{
     AuthPrompter, DelegateListener, HostKeyVerifier, KEY_ACCESS_TOKEN, KEY_ACCOUNT,
     KEY_REFRESH_TOKEN, SecretStore, SecretTokenSink, SyncDelegate, secret_key_name,
 };
-use crate::records::{Meta, parse_item_id};
+use crate::records::{Meta, parse_item_id, parse_list};
 use crate::runtime::{on_runtime, spawn};
 use crate::ssh::{CancelHandle, SavedForwards, SshConnection};
 use crate::{
@@ -488,11 +488,9 @@ impl Inner {
         None
     }
 
-    fn connect_options(&self, host_id: Uuid) -> Result<ConnectOptions, CoreError> {
-        let Some(ItemData::Host(host)) = self.typed_item(host_id) else {
-            return Err(CoreError::NotFound);
-        };
-        let identity = self.identity_for(&host).ok_or(CoreError::NoIdentity)?;
+    /// The username and saved secrets for signing in to `host`.
+    fn sign_in_for(&self, host: &netkitty_model::Host) -> Option<(String, Credentials)> {
+        let identity = self.identity_for(host)?;
         let key = identity
             .ssh_key_id
             .and_then(|id| match self.typed_item(id) {
@@ -506,18 +504,78 @@ impl Inner {
             }),
             password: identity.password.clone().map(Zeroizing::new),
         };
-        let mut options = ConnectOptions::new(
-            host.address.clone(),
-            host.port,
-            identity.username.clone(),
-            credentials,
-        );
+        Some((identity.username.clone(), credentials))
+    }
+
+    /// The jump hosts in front of a destination, in dialling order. The first jump host's
+    /// own jump hosts go in front of it, and so on, as OpenSSH does with `ProxyJump`: the
+    /// later ones are reached from the one before, so theirs would not apply. `seen` holds
+    /// the destination, if it is saved, so a route back to it counts as a loop.
+    fn jump_route(
+        &self,
+        ids: &[Uuid],
+        seen: &mut Vec<Uuid>,
+    ) -> Result<Vec<(Uuid, netkitty_model::Host)>, CoreError> {
+        let invalid = |reason: String| CoreError::JumpChainInvalid { reason };
+        let mut route = Vec::new();
+        for (position, id) in ids.iter().enumerate() {
+            let Some(ItemData::Host(host)) = self.typed_item(*id) else {
+                return Err(invalid(format!(
+                    "jump host {} no longer exists",
+                    position + 1
+                )));
+            };
+            if seen.contains(id) {
+                return Err(invalid(format!(
+                    "the route goes through \"{}\" twice, so it loops",
+                    host.label
+                )));
+            }
+            seen.push(*id);
+            if position == 0 && !host.jump_host_ids.is_empty() {
+                route.extend(self.jump_route(&host.jump_host_ids, seen)?);
+            }
+            route.push((*id, host));
+            if route.len() > MAX_JUMP_HOSTS {
+                return Err(invalid(format!(
+                    "the route has more than {MAX_JUMP_HOSTS} jump hosts"
+                )));
+            }
+        }
+        Ok(route)
+    }
+
+    fn jump_hosts(&self, ids: &[Uuid], seen: &mut Vec<Uuid>) -> Result<Vec<JumpHost>, CoreError> {
+        self.jump_route(ids, seen)?
+            .into_iter()
+            .map(|(_, host)| {
+                let (username, credentials) =
+                    self.sign_in_for(&host)
+                        .ok_or_else(|| CoreError::JumpChainInvalid {
+                            reason: format!("jump host \"{}\" has no identity", host.label),
+                        })?;
+                let mut jump =
+                    JumpHost::new(host.address.clone(), host.port, username, credentials);
+                jump.keepalive_secs = host.keepalive_secs;
+                Ok(jump)
+            })
+            .collect()
+    }
+
+    fn connect_options(&self, host_id: Uuid) -> Result<ConnectOptions, CoreError> {
+        let Some(ItemData::Host(host)) = self.typed_item(host_id) else {
+            return Err(CoreError::NotFound);
+        };
+        let (username, credentials) = self.sign_in_for(&host).ok_or(CoreError::NoIdentity)?;
+        let mut options =
+            ConnectOptions::new(host.address.clone(), host.port, username, credentials);
         options.keepalive_secs = host.keepalive_secs;
         options.env = host
             .env
             .iter()
             .map(|var| (var.name.clone(), var.value.clone()))
             .collect();
+        options.jump_hosts = self.jump_hosts(&host.jump_host_ids, &mut vec![host_id])?;
         Ok(options)
     }
 
@@ -1794,6 +1852,13 @@ impl NetKittyCore {
     /// for the network, never for `verifier` or `prompter`. The call abandons a foreign method still
     /// running, which in Swift cancels the `Task` running it. A handle that is already
     /// cancelled opens no socket, and one cancelled after this returns does nothing.
+    ///
+    /// A host with `jump_host_ids` is reached through them, each signing in with its own
+    /// identity. `verifier` and `prompter` are asked for each hop, and
+    /// [`PresentedHostKey::jump_index`] and [`crate::AuthPromptRequest::jump_index`] say
+    /// which. A route that cannot work fails with [`CoreError::JumpChainInvalid`] before
+    /// anything is dialled, and a jump host that fails on the way with
+    /// [`CoreError::JumpHostFailed`].
     pub async fn connect_host(
         &self,
         host_id: String,
@@ -1823,7 +1888,7 @@ impl NetKittyCore {
     /// Connects with explicit details, for "quick connect". Host keys still use the
     /// vault's `known_host` items, so the vault must be unlocked. Signing in works as in
     /// [`Self::connect_host`], so `details` can leave out every secret, and so does
-    /// `cancel`.
+    /// `cancel`. `details.jump_host_ids` names saved hosts to go through first.
     pub async fn connect_direct(
         &self,
         details: DirectConnection,
@@ -1845,9 +1910,11 @@ impl NetKittyCore {
                     }),
                 password: details.password.map(Zeroizing::new),
             };
+            let jump_ids = parse_list(&details.jump_host_ids)?;
             let mut options =
                 ConnectOptions::new(details.host, details.port, details.username, credentials);
             options.keepalive_secs = details.keepalive_secs;
+            options.jump_hosts = inner.jump_hosts(&jump_ids, &mut Vec::new())?;
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;

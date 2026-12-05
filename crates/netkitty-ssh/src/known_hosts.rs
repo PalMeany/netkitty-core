@@ -30,6 +30,9 @@ pub struct PresentedKey {
     pub public_key: String,
     /// `SHA256:…`
     pub fingerprint_sha256: String,
+    /// `Some` when this is a jump host's key, counting from 0 for the one dialled first,
+    /// and `None` for the destination. Only for showing: it is not stored.
+    pub jump_index: Option<u32>,
 }
 
 impl PresentedKey {
@@ -47,6 +50,7 @@ impl PresentedKey {
             algorithm: key.algorithm().as_str().to_owned(),
             public_key: blob.to_owned(),
             fingerprint_sha256: key.fingerprint(HashAlg::Sha256).to_string(),
+            jump_index: None,
         })
     }
 

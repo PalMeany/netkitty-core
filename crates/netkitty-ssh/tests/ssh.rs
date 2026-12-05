@@ -391,6 +391,7 @@ async fn a_different_algorithm_for_a_known_host_also_counts_as_changed() {
         algorithm: "ssh-rsa".to_owned(),
         public_key: "AAAA".to_owned(),
         fingerprint_sha256: "SHA256:previous".to_owned(),
+        jump_index: None,
     };
     known.remember(&presented).await.unwrap();
     let prompt = Prompt::answering(true);

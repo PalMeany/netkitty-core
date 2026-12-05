@@ -29,6 +29,8 @@ pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey, same_host,
 };
 pub use log::{LogEntry, LogLevel};
-pub use session::{ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
+pub use session::{
+    ConnectOptions, DEFAULT_KEEPALIVE_SECS, JumpHost, MAX_JUMP_HOSTS, Session, connect,
+};
 pub use sftp::{EntryKind, ProgressFn, SftpClient, SftpEntry};
 pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};

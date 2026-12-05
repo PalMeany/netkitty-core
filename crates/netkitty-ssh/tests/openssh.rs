@@ -442,3 +442,46 @@ async fn real_openssh_env_reaches_the_shell() {
     assert!(warnings[0].message.contains("NK_OTHER"));
     session.close().await.unwrap();
 }
+
+/// Through one real sshd to another, as `ssh -J` would go.
+#[tokio::test]
+async fn real_openssh_jump_host() {
+    let Some(binary) = sshd_binary("real_openssh_jump_host") else {
+        return;
+    };
+    let jump = start_sshd(&binary, "");
+    let target = start_sshd(&binary, "");
+    let user = std::env::var("USER").expect("USER");
+    let mut options = options(&target, saved_key(&fixture("id_ed25519"), None));
+    options.jump_hosts = vec![netkitty_ssh::JumpHost::new(
+        "127.0.0.1",
+        jump.port,
+        user,
+        saved_key(&fixture("id_ed25519"), None),
+    )];
+    let known = Arc::new(MemoryKnownHosts::default());
+    let prompt = Prompt::answering(true);
+    let session = connect(
+        options,
+        known.clone(),
+        prompt.clone(),
+        Typist::silent(),
+        &CancelToken::new(),
+    )
+    .await
+    .expect("connect through the jump host");
+    assert_eq!(prompt.times_asked(), 2);
+    assert_eq!(known.entries().len(), 2);
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    // The shell's sshd is the one that saw the connection from the jump host.
+    shell
+        .write(b"echo \"marker-${SSH_CONNECTION##* }-$((40+2))\"\n")
+        .await
+        .unwrap();
+    let output = read_until(&mut shell, "-42").await;
+    assert!(
+        output.contains(&format!("marker-{}-42", target.port)),
+        "{output}"
+    );
+    session.close().await.unwrap();
+}

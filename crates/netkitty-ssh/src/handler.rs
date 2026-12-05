@@ -19,6 +19,7 @@ pub(crate) type HostKeyFailure = Arc<Mutex<Option<SshError>>>;
 pub(crate) struct ClientHandler {
     pub host: String,
     pub port: u16,
+    pub jump_index: Option<u32>,
     pub known_hosts: Arc<dyn KnownHosts>,
     pub verifier: Arc<dyn HostKeyVerifier>,
     pub failure: HostKeyFailure,
@@ -39,7 +40,8 @@ impl ClientHandler {
     }
 
     async fn check(&self, key: &PublicKey) -> Result<bool> {
-        let presented = PresentedKey::new(&self.host, self.port, key)?;
+        let mut presented = PresentedKey::new(&self.host, self.port, key)?;
+        presented.jump_index = self.jump_index;
         let known = self.known_hosts.lookup(&self.host, self.port).await?;
 
         if known.iter().any(|entry| presented.matches(entry)) {

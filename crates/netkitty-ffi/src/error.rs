@@ -102,6 +102,21 @@ pub enum CoreError {
     AuthCancelled,
     #[error("the private key is invalid or the passphrase is wrong")]
     InvalidKey,
+    /// A jump host failed: it could not be reached, refused the sign-in, or could not
+    /// reach the next hop. `hop_index` counts from 0 for the one dialled first. A changed
+    /// or declined host key and a cancelled prompt are not this, but their own errors,
+    /// which name the host.
+    #[error("jump host {} ({host}:{port}) failed: {reason}", .hop_index + 1)]
+    JumpHostFailed {
+        hop_index: u32,
+        host: String,
+        port: u16,
+        reason: String,
+    },
+    /// The host's jump hosts cannot form a route: one is missing or has no identity, one
+    /// appears twice so the route loops, or there are more than 8.
+    #[error("the jump hosts cannot be used: {reason}")]
+    JumpChainInvalid { reason: String },
     /// The host has no identity, so there is no username to sign in with.
     #[error("the host has no usable identity")]
     NoIdentity,
@@ -237,6 +252,18 @@ impl From<SshError> for CoreError {
             SshError::AuthCancelled => Self::AuthCancelled,
             SshError::InvalidKey => Self::InvalidKey,
             SshError::Cancelled => Self::Cancelled,
+            SshError::JumpHost {
+                index,
+                host,
+                port,
+                error,
+            } => Self::JumpHostFailed {
+                hop_index: index,
+                host,
+                port,
+                reason: error.to_string(),
+            },
+            SshError::JumpChain(reason) => Self::JumpChainInvalid { reason },
             other => Self::Ssh {
                 reason: other.to_string(),
             },

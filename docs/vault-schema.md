@@ -55,12 +55,21 @@ items sync independently. Treat a dangling reference as unset.
 | `tags` | string[] | |
 | `notes` | string? | |
 | `keepalive_secs` | integer? | |
-| `jump_host_ids` | uuid[] | Ordered. M2 |
+| `jump_host_ids` | uuid[] | Ordered hosts to go through first. See below |
 | `agent_forwarding` | boolean | Default false. M2 |
 | `startup_snippet_id` | uuid? | M2 |
 | `env` | object[] | Ordered `{ "name", "value" }` pairs. Absent when empty |
 | `charset` | string? | Terminal character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R`, `Windows-1251`. Absent means `UTF-8` |
 | `backspace` | string? | `del` (sends 0x7f) or `ctrl_h` (sends 0x08). Absent means `del` |
+
+`jump_host_ids` is a route: the client dials the first host, and reaches each next one,
+and finally this host, through the one before with a `direct-tcpip` channel. Each hop signs
+in with its own identity and has its own host key check against `known_host` items. The
+first jump host's own `jump_host_ids` go in front of it, recursively, as with OpenSSH's
+`ProxyJump`; those of later jump hosts are not used, because they are reached from the hop
+before them. A route that passes any host twice, including this one, loops and is refused,
+as is one with more than 8 jump hosts or one whose reference dangles: skipping a missing
+jump host would connect another way than the user set up.
 
 `env` goes to the server as `env` requests before the shell starts, in order. A name must
 match `[A-Za-z_][A-Za-z0-9_]*`: clients refuse to save any other, and the core skips one

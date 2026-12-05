@@ -2294,6 +2294,7 @@ async fn a_changed_host_key_is_blocked_until_replaced_explicitly() {
             algorithm: known.algorithm.clone(),
             public_key: known.public_key.clone(),
             fingerprint_sha256: known.fingerprint_sha256.clone(),
+            jump_index: None,
         })
         .unwrap();
 
@@ -2688,6 +2689,7 @@ async fn quick_connect_needs_no_saved_secret() {
         private_openssh: None,
         passphrase: None,
         keepalive_secs: None,
+        jump_host_ids: vec![],
     };
 
     let connection = app
@@ -2712,6 +2714,7 @@ fn direct_to(port: u16) -> DirectConnection {
         private_openssh: None,
         passphrase: None,
         keepalive_secs: None,
+        jump_host_ids: vec![],
     }
 }
 

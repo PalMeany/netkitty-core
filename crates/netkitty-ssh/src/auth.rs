@@ -108,6 +108,9 @@ pub struct PromptRequest {
     pub name: String,
     pub instructions: String,
     pub fields: Vec<PromptField>,
+    /// `Some` when signing in to a jump host, counting from 0 for the one dialled first,
+    /// and `None` for the destination.
+    pub jump_index: Option<u32>,
 }
 
 /// Asks the user whatever authentication needs.
@@ -123,6 +126,7 @@ pub(crate) struct Target {
     pub host: String,
     pub port: u16,
     pub username: String,
+    pub jump_index: Option<u32>,
 }
 
 /// Runs the whole sign-in. Every error leaves the connection unusable, and the caller
@@ -426,6 +430,7 @@ impl Walk<'_> {
             name,
             instructions,
             fields,
+            jump_index: self.target.jump_index,
         };
         let answers = self
             .prompter

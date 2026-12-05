@@ -266,6 +266,10 @@ pub struct PresentedHostKey {
     pub algorithm: String,
     pub public_key: String,
     pub fingerprint_sha256: String,
+    /// `Some` when this key belongs to a jump host on the way, counting from 0 for the
+    /// one dialled first, and `None` for the destination. Use it to say which hop asks.
+    #[uniffi(default)]
+    pub jump_index: Option<u32>,
 }
 
 impl From<&PresentedKey> for PresentedHostKey {
@@ -276,6 +280,7 @@ impl From<&PresentedKey> for PresentedHostKey {
             algorithm: key.algorithm.clone(),
             public_key: key.public_key.clone(),
             fingerprint_sha256: key.fingerprint_sha256.clone(),
+            jump_index: key.jump_index,
         }
     }
 }
@@ -288,6 +293,7 @@ impl From<PresentedHostKey> for PresentedKey {
             algorithm: key.algorithm,
             public_key: key.public_key,
             fingerprint_sha256: key.fingerprint_sha256,
+            jump_index: key.jump_index,
         }
     }
 }
@@ -423,6 +429,10 @@ pub struct AuthPromptRequest {
     pub name: String,
     pub instructions: String,
     pub fields: Vec<AuthPromptField>,
+    /// `Some` when signing in to a jump host, counting from 0 for the one dialled first,
+    /// and `None` for the destination.
+    #[uniffi(default)]
+    pub jump_index: Option<u32>,
 }
 
 impl From<netkitty_ssh::PromptRequest> for AuthPromptRequest {
@@ -447,6 +457,7 @@ impl From<netkitty_ssh::PromptRequest> for AuthPromptRequest {
                     echo: field.echo,
                 })
                 .collect(),
+            jump_index: request.jump_index,
         }
     }
 }
@@ -473,6 +484,9 @@ pub struct DirectConnection {
     pub private_openssh: Option<String>,
     pub passphrase: Option<String>,
     pub keepalive_secs: Option<u32>,
+    /// Saved hosts to go through first, as in [`HostRecord::jump_host_ids`].
+    #[uniffi(default)]
+    pub jump_host_ids: Vec<String>,
 }
 
 fn parse_id(text: &str) -> Result<Uuid, CoreError> {
@@ -485,7 +499,7 @@ fn parse_optional(text: &Option<String>) -> Result<Option<Uuid>, CoreError> {
     text.as_deref().map(parse_id).transpose()
 }
 
-fn parse_list(texts: &[String]) -> Result<Vec<Uuid>, CoreError> {
+pub(crate) fn parse_list(texts: &[String]) -> Result<Vec<Uuid>, CoreError> {
     texts.iter().map(|text| parse_id(text)).collect()
 }
 
@@ -567,7 +581,10 @@ pub struct HostRecord {
     pub tags: Vec<String>,
     pub notes: Option<String>,
     pub keepalive_secs: Option<u32>,
-    /// M2. Preserved, not acted on.
+    /// Host item IDs to go through first, in order: the first is dialled, and each next
+    /// one is reached from the one before. A jump host's own `jump_host_ids` count only
+    /// for the first one, as with OpenSSH's `ProxyJump`. Each hop signs in with its own
+    /// identity and has its own host key check. At most 8 hops in all, and none twice.
     pub jump_host_ids: Vec<String>,
     /// M2. Preserved, not acted on.
     pub agent_forwarding: bool,

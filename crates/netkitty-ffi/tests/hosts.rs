@@ -143,6 +143,17 @@ impl AuthPrompter for Asker {
     }
 }
 
+impl Verifier {
+    fn shown(&self) -> Vec<(u16, Option<u32>)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|key| (key.port, key.jump_index))
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Terminal(Mutex<Vec<u8>>);
 
@@ -216,4 +227,186 @@ async fn env_charset_and_backspace_save_and_env_reaches_the_server() {
                 && entry.message.contains("REFUSED_X")),
         "{log:?}"
     );
+}
+
+fn with_jumps(app: &App, id: &str, jumps: &[&String]) {
+    let mut host = find_host(app, id);
+    host.jump_host_ids = jumps.iter().map(|id| (*id).clone()).collect();
+    app.core.save_host(host).unwrap();
+}
+
+fn chain_error(result: Result<Arc<SshConnection>, CoreError>) -> String {
+    match result {
+        Err(CoreError::JumpChainInvalid { reason }) => reason,
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("connected"),
+    }
+}
+
+#[tokio::test]
+async fn a_saved_host_is_reached_through_its_jump_hosts() {
+    let app = local_app().await;
+    let first = TestServer::start("host_a").await;
+    let second = TestServer::start("host_b").await;
+    let target = TestServer::start("host_a").await;
+    let first_id = saved_host(&app, "first", &first);
+    let second_id = saved_host(&app, "second", &second);
+    let target_id = saved_host(&app, "target", &target);
+    // The first jump host's own jump host goes in front of it.
+    with_jumps(&app, &second_id, &[&first_id]);
+    with_jumps(&app, &target_id, &[&second_id]);
+
+    let verifier = Arc::new(Verifier::default());
+    let connection = app
+        .core
+        .connect_host(
+            target_id.clone(),
+            verifier.clone(),
+            Arc::new(Asker::default()),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        verifier.shown(),
+        [
+            (first.address.port(), Some(0)),
+            (second.address.port(), Some(1)),
+            (target.address.port(), None),
+        ]
+    );
+    assert_eq!(app.core.list_known_hosts().unwrap().len(), 3);
+    let terminal = Arc::new(Terminal::default());
+    connection
+        .open_terminal(80, 24, None, terminal.clone(), CancelHandle::new())
+        .await
+        .unwrap();
+    wait_until(|| terminal.0.lock().unwrap().starts_with(b"$ ")).await;
+    assert!(target.observed().pty.is_some());
+    assert!(first.observed().pty.is_none() && second.observed().pty.is_none());
+    let log = connection.connection_log();
+    assert!(log[0].message.contains("jump host 1 of 2"), "{log:?}");
+    connection.close().await.unwrap();
+
+    // Quick connect takes the same chain by ID.
+    let direct = app
+        .core
+        .connect_direct(
+            DirectConnection {
+                host: "127.0.0.1".to_owned(),
+                port: target.address.port(),
+                username: USER.to_owned(),
+                password: Some(SSH_PASSWORD.to_owned()),
+                private_openssh: None,
+                passphrase: None,
+                keepalive_secs: None,
+                jump_host_ids: vec![second_id.clone()],
+            },
+            Arc::new(Verifier::default()),
+            Arc::new(Asker::default()),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    assert!(direct.connection_log()[0].message.contains("of 2"));
+    direct.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn routes_that_cannot_work_are_refused_before_dialling() {
+    let app = local_app().await;
+    let server = TestServer::start("host_a").await;
+    let target_id = saved_host(&app, "target", &server);
+    let jump_id = saved_host(&app, "bastion", &server);
+
+    // Back to itself.
+    with_jumps(&app, &target_id, &[&target_id]);
+    assert!(chain_error(connect(&app, &target_id).await).contains("loops"));
+
+    // Through each other.
+    with_jumps(&app, &target_id, &[&jump_id]);
+    with_jumps(&app, &jump_id, &[&target_id]);
+    let reason = chain_error(connect(&app, &target_id).await);
+    assert!(
+        reason.contains("loops") && reason.contains("target"),
+        "{reason}"
+    );
+
+    // The same one twice.
+    with_jumps(&app, &jump_id, &[]);
+    with_jumps(&app, &target_id, &[&jump_id, &jump_id]);
+    assert!(chain_error(connect(&app, &target_id).await).contains("bastion"));
+
+    // Deleted.
+    let gone = saved_host(&app, "gone", &server);
+    with_jumps(&app, &target_id, &[&jump_id, &gone]);
+    app.core.delete_item(gone).unwrap();
+    assert!(chain_error(connect(&app, &target_id).await).contains("jump host 2"));
+
+    // No identity.
+    let mut bare = new_host("bare", "127.0.0.1", server.address.port());
+    bare.identity_id = None;
+    let bare = app.core.save_host(bare).unwrap();
+    with_jumps(&app, &target_id, &[&bare]);
+    assert!(chain_error(connect(&app, &target_id).await).contains("no identity"));
+
+    // Too deep: nine jump hosts, each in front of the next.
+    let ids: Vec<String> = (0..9)
+        .map(|index| saved_host(&app, &format!("hop{index}"), &server))
+        .collect();
+    for pair in ids.windows(2) {
+        with_jumps(&app, &pair[1], &[&pair[0]]);
+    }
+    with_jumps(&app, &target_id, &[&ids[8]]);
+    assert!(chain_error(connect(&app, &target_id).await).contains("more than 8"));
+    assert!(
+        server.observed().passwords.is_empty(),
+        "nothing was dialled"
+    );
+
+    // Unknown IDs in quick connect.
+    let result = app
+        .core
+        .connect_direct(
+            DirectConnection {
+                host: "127.0.0.1".to_owned(),
+                port: server.address.port(),
+                username: USER.to_owned(),
+                password: None,
+                private_openssh: None,
+                passphrase: None,
+                keepalive_secs: None,
+                jump_host_ids: vec!["not a uuid".to_owned()],
+            },
+            Arc::new(Verifier::default()),
+            Arc::new(Asker::default()),
+            CancelHandle::new(),
+        )
+        .await;
+    assert!(matches!(result, Err(CoreError::InvalidInput { .. })));
+}
+
+#[tokio::test]
+async fn a_failing_jump_host_is_named() {
+    let app = local_app().await;
+    let jump = TestServer::start("host_a").await;
+    let target = TestServer::start("host_b").await;
+    let mut bastion = new_host("bastion", "127.0.0.1", jump.address.port());
+    bastion.identity_id = Some(password_identity(&app, USER, "wrong"));
+    let jump_id = app.core.save_host(bastion).unwrap();
+    let target_id = saved_host(&app, "target", &target);
+    with_jumps(&app, &target_id, &[&jump_id]);
+    match connect(&app, &target_id).await {
+        Err(CoreError::JumpHostFailed {
+            hop_index,
+            port,
+            reason,
+            ..
+        }) => {
+            assert_eq!((hop_index, port), (0, jump.address.port()));
+            assert!(reason.contains("authentication failed"), "{reason}");
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("connected"),
+    }
 }

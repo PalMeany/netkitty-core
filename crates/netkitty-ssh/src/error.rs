@@ -68,6 +68,19 @@ pub enum SshError {
     Protocol(String),
     #[error("known hosts store error: {0}")]
     KnownHosts(String),
+    /// Something failed on a jump host. `index` counts from 0 for the one dialled first.
+    /// Host key problems and the user's own cancellations are not wrapped: they already
+    /// name the host.
+    #[error("jump host {} ({host}:{port}): {error}", .index + 1)]
+    JumpHost {
+        index: u32,
+        host: String,
+        port: u16,
+        error: Box<SshError>,
+    },
+    /// The jump hosts cannot form a route, such as too many of them.
+    #[error("invalid jump hosts: {0}")]
+    JumpChain(String),
 }
 
 impl From<russh::Error> for SshError {
