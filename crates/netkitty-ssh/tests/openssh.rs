@@ -152,14 +152,14 @@ fn sshd_binary(test: &str) -> Option<String> {
 }
 
 fn options(sshd: &Sshd, credentials: Credentials) -> ConnectOptions {
-    ConnectOptions {
-        host: "127.0.0.1".to_owned(),
-        port: sshd.port,
-        username: std::env::var("USER").expect("USER"),
+    let mut options = ConnectOptions::new(
+        "127.0.0.1",
+        sshd.port,
+        std::env::var("USER").expect("USER"),
         credentials,
-        keepalive_secs: Some(5),
-        channel_timeout_secs: None,
-    }
+    );
+    options.keepalive_secs = Some(5);
+    options
 }
 
 async fn sign_in(options: ConnectOptions, typist: &Arc<Typist>) -> netkitty_ssh::Result<Session> {
@@ -409,5 +409,36 @@ async fn real_openssh_server() {
     assert_eq!(reply[1], 0, "SOCKS success");
     round_trip(&mut stream, b"dynamic forward").await;
 
+    session.close().await.unwrap();
+}
+
+/// `AcceptEnv` decides: an accepted variable reaches the shell, and a refused one is only a
+/// warning in the log.
+#[tokio::test]
+async fn real_openssh_env_reaches_the_shell() {
+    let Some(binary) = sshd_binary("real_openssh_env_reaches_the_shell") else {
+        return;
+    };
+    let sshd = start_sshd(&binary, "AcceptEnv NK_TEST_*\n");
+    let mut options = options(&sshd, saved_key(&fixture("id_ed25519"), None));
+    options.env = vec![
+        ("NK_TEST_VALUE".to_owned(), "from-netkitty".to_owned()),
+        ("NK_OTHER".to_owned(), "refused".to_owned()),
+    ];
+    let session = sign_in(options, &Typist::silent()).await.expect("connect");
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    shell
+        .write(b"echo \"marker-$NK_TEST_VALUE-${NK_OTHER:-unset}-$((40+2))\"\n")
+        .await
+        .unwrap();
+    let output = read_until(&mut shell, "-42").await;
+    assert!(output.contains("marker-from-netkitty-unset-42"), "{output}");
+    let warnings: Vec<_> = session
+        .log()
+        .into_iter()
+        .filter(|entry| entry.level == netkitty_ssh::LogLevel::Warning)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].message.contains("NK_OTHER"));
     session.close().await.unwrap();
 }

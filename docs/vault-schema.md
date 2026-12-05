@@ -58,6 +58,16 @@ items sync independently. Treat a dangling reference as unset.
 | `jump_host_ids` | uuid[] | Ordered. M2 |
 | `agent_forwarding` | boolean | Default false. M2 |
 | `startup_snippet_id` | uuid? | M2 |
+| `env` | object[] | Ordered `{ "name", "value" }` pairs. Absent when empty |
+| `charset` | string? | Terminal character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R`, `Windows-1251`. Absent means `UTF-8` |
+| `backspace` | string? | `del` (sends 0x7f) or `ctrl_h` (sends 0x08). Absent means `del` |
+
+`env` goes to the server as `env` requests before the shell starts, in order. A name must
+match `[A-Za-z_][A-Za-z0-9_]*`: clients refuse to save any other, and the core skips one
+that arrives anyway. A server may refuse any variable (OpenSSH takes only those in
+`AcceptEnv`), and that is noted in the connection log, not treated as a failure. `charset`
+and `backspace` are for the client's terminal: the core stores them and nothing more. A
+client that meets a `backspace` value it does not know keeps it as it is and uses `del`.
 
 ### `identity`
 

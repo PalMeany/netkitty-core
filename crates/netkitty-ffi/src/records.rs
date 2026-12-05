@@ -3,7 +3,8 @@
 //! with a prompt to update, and do not offer to edit it.
 
 use netkitty_model::{
-    Group, Host, Identity, ItemData, KnownHost, Map, PortForward, Snippet, SshKey, Value,
+    EnvVar, Group, Host, Identity, ItemData, KnownHost, Map, PortForward, Snippet, SshKey, Value,
+    is_valid_env_name,
 };
 use netkitty_ssh::{EntryKind as SshEntryKind, KeyInfo, PresentedKey, SftpEntry};
 use netkitty_sync::{AccountInfo, ApiDevice, InstanceInfo, Platform, SecurityMode, SyncReport};
@@ -349,6 +350,32 @@ impl From<SftpEntry> for RemoteEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ConnectionLogLevel {
+    Info,
+    /// Something the host asks for did not happen, and the connection went on without it.
+    Warning,
+}
+
+/// One line of what happened on a connection. Never holds a secret.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ConnectionLogEntry {
+    pub level: ConnectionLogLevel,
+    pub message: String,
+}
+
+impl From<netkitty_ssh::LogEntry> for ConnectionLogEntry {
+    fn from(entry: netkitty_ssh::LogEntry) -> Self {
+        Self {
+            level: match entry.level {
+                netkitty_ssh::LogLevel::Info => ConnectionLogLevel::Info,
+                netkitty_ssh::LogLevel::Warning => ConnectionLogLevel::Warning,
+            },
+            message: entry.message,
+        }
+    }
+}
+
 /// A way of signing in to an SSH server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SshAuthKind {
@@ -546,8 +573,58 @@ pub struct HostRecord {
     pub agent_forwarding: bool,
     /// M2. Preserved, not acted on.
     pub startup_snippet_id: Option<String>,
+    /// Sent before the shell starts, in order. Saving refuses a name that is not
+    /// `[A-Za-z_][A-Za-z0-9_]*`. A server may refuse any variable, which only shows in
+    /// [`crate::SshConnection::connection_log`].
+    #[uniffi(default)]
+    pub env: Vec<HostEnvVar>,
+    /// The terminal's character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R` or
+    /// `Windows-1251`. The core only stores it: decode output and encode input with it.
+    /// `None` means UTF-8.
+    #[uniffi(default)]
+    pub charset: Option<String>,
+    /// What Backspace sends: `del` (0x7f, the default when `None`) or `ctrl_h` (0x08).
+    /// Keep any other value as it is: a newer version wrote it.
+    #[uniffi(default)]
+    pub backspace: Option<String>,
     pub read_only: bool,
     pub extra_json: String,
+}
+
+/// One environment variable of a host.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HostEnvVar {
+    pub name: String,
+    pub value: String,
+    #[uniffi(default)]
+    pub extra_json: String,
+}
+
+impl HostEnvVar {
+    fn from_model(value: &EnvVar) -> Self {
+        Self {
+            name: value.name.clone(),
+            value: value.value.clone(),
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    fn to_model(&self) -> Result<EnvVar, CoreError> {
+        if !is_valid_env_name(&self.name) {
+            return Err(CoreError::InvalidInput {
+                reason: format!(
+                    "{:?} is not a valid environment variable name: use letters, digits and \
+                     underscores, not starting with a digit",
+                    self.name
+                ),
+            });
+        }
+        Ok(EnvVar {
+            name: self.name.clone(),
+            value: self.value.clone(),
+            extra: json_to_extra(&self.extra_json)?,
+        })
+    }
 }
 
 impl HostRecord {
@@ -565,6 +642,9 @@ impl HostRecord {
             jump_host_ids: ids_to_strings(&value.jump_host_ids),
             agent_forwarding: value.agent_forwarding,
             startup_snippet_id: optional_string(&value.startup_snippet_id),
+            env: value.env.iter().map(HostEnvVar::from_model).collect(),
+            charset: value.charset.clone(),
+            backspace: value.backspace.clone(),
             read_only: meta.read_only,
             extra_json: extra_to_json(&value.extra),
         }
@@ -583,6 +663,13 @@ impl HostRecord {
             jump_host_ids: parse_list(&self.jump_host_ids)?,
             agent_forwarding: self.agent_forwarding,
             startup_snippet_id: parse_optional(&self.startup_snippet_id)?,
+            env: self
+                .env
+                .iter()
+                .map(HostEnvVar::to_model)
+                .collect::<Result<_, _>>()?,
+            charset: self.charset.clone(),
+            backspace: self.backspace.clone(),
             extra: json_to_extra(&self.extra_json)?,
         }))
     }

@@ -48,7 +48,14 @@ pub struct Observed {
     pub answers: Vec<Vec<String>>,
     /// Keyboard-interactive exchanges started.
     pub exchanges: usize,
+    /// Session channel requests in the order they came: `pty`, `env NAME=value`, `shell`,
+    /// `auth-agent`.
+    pub requests: Vec<String>,
 }
+
+/// Environment variables whose name starts with this are refused, as a server without them
+/// in `AcceptEnv` would.
+pub const REFUSED_ENV_PREFIX: &str = "REFUSED";
 
 /// One round of keyboard-interactive: `(text, echo, expected answer)` per prompt.
 #[derive(Debug, Clone, Default)]
@@ -346,8 +353,30 @@ impl server::Handler for Connection {
         if self.policy.ignore_channel_requests {
             return Ok(());
         }
-        self.observed.lock().unwrap().pty = Some((term.to_owned(), col_width, row_height));
+        let mut observed = self.observed.lock().unwrap();
+        observed.pty = Some((term.to_owned(), col_width, row_height));
+        observed.requests.push("pty".to_owned());
         session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        variable_name: &str,
+        variable_value: &str,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.observed
+            .lock()
+            .unwrap()
+            .requests
+            .push(format!("env {variable_name}={variable_value}"));
+        if variable_name.starts_with(REFUSED_ENV_PREFIX) {
+            session.channel_failure(channel)?;
+        } else {
+            session.channel_success(channel)?;
+        }
         Ok(())
     }
 
@@ -357,6 +386,11 @@ impl server::Handler for Connection {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         self.shells.insert(channel);
+        self.observed
+            .lock()
+            .unwrap()
+            .requests
+            .push("shell".to_owned());
         session.channel_success(channel)?;
         session.data(channel, CryptoVec::from_slice(b"$ ").to_vec())?;
         Ok(())
@@ -1062,14 +1096,7 @@ impl AuthPrompter for Typist {
 }
 
 pub fn options_with(server: &TestServer, credentials: Credentials) -> ConnectOptions {
-    ConnectOptions {
-        host: "127.0.0.1".to_owned(),
-        port: server.address.port(),
-        username: USER.to_owned(),
-        credentials,
-        keepalive_secs: None,
-        channel_timeout_secs: None,
-    }
+    ConnectOptions::new("127.0.0.1", server.address.port(), USER, credentials)
 }
 
 pub fn saved_password(password: &str) -> Credentials {

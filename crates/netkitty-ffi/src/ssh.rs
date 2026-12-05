@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::foreign::{TerminalDelegate, TransferDelegate};
 use crate::runtime::{on_runtime, spawn};
-use crate::{CoreError, RemoteEntry};
+use crate::{ConnectionLogEntry, CoreError, RemoteEntry};
 
 /// Reads a `port_forward` item of this connection's host from the vault.
 pub(crate) type SavedForwards =
@@ -144,6 +144,13 @@ fn wrap_forward(forward: ForwardHandle) -> Arc<PortForwardHandle> {
 impl SshConnection {
     pub fn is_closed(&self) -> bool {
         self.session.is_closed()
+    }
+
+    /// What happened on this connection so far, oldest first: each hop, the proxy, and
+    /// anything the server refused, such as an environment variable or agent forwarding.
+    /// Opening a terminal can add entries, so read it again after `open_terminal`.
+    pub fn connection_log(&self) -> Vec<ConnectionLogEntry> {
+        self.session.log().into_iter().map(Into::into).collect()
     }
 
     /// Opens a PTY shell. `term` is the `TERM` value, for example `xterm-256color`.

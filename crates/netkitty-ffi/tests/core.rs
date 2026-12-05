@@ -112,6 +112,9 @@ fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
         jump_host_ids: vec![],
         agent_forwarding: false,
         startup_snippet_id: None,
+        env: vec![],
+        charset: None,
+        backspace: None,
         read_only: false,
         extra_json: String::new(),
     }

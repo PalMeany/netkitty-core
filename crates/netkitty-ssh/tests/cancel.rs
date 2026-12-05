@@ -26,14 +26,7 @@ use tokio::time::timeout;
 const PROMPTLY: Duration = Duration::from_secs(2);
 
 fn to_port(port: u16) -> ConnectOptions {
-    ConnectOptions {
-        host: "127.0.0.1".to_owned(),
-        port,
-        username: USER.to_owned(),
-        credentials: Credentials::default(),
-        keepalive_secs: None,
-        channel_timeout_secs: None,
-    }
+    ConnectOptions::new("127.0.0.1", port, USER, Credentials::default())
 }
 
 fn via_relay(tap: &Tap, server: &TestServer, credentials: Credentials) -> ConnectOptions {

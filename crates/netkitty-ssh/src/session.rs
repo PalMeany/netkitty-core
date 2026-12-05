@@ -13,6 +13,7 @@ use crate::auth::{self, AuthPrompter, Credentials, Target};
 use crate::cancel::{AttemptStream, CancelToken, HandshakeClock};
 use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
 use crate::known_hosts::{HostKeyVerifier, KnownHosts, normalize_host};
+use crate::log::{ConnectionLog, LogEntry};
 use crate::{Result, SshError};
 
 /// Used when a host sets no `keepalive_secs`.
@@ -26,7 +27,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// these, and may be off.
 const DEFAULT_CHANNEL_TIMEOUT_SECS: u32 = 30;
 
-#[derive(Debug)]
 pub struct ConnectOptions {
     pub host: String,
     pub port: u16,
@@ -38,6 +38,53 @@ pub struct ConnectOptions {
     /// How long a server gets to answer when opening a shell or SFTP, or setting up a
     /// remote forward. `None` uses 30 seconds.
     pub channel_timeout_secs: Option<u32>,
+    /// Sent in order with `env` requests before each shell starts. A name that is not
+    /// `[A-Za-z_][A-Za-z0-9_]*` is skipped, and a variable the server refuses is noted in
+    /// [`Session::log`]: neither stops the shell.
+    pub env: Vec<(String, String)>,
+}
+
+/// Environment values may hold tokens, so only their names are shown.
+impl fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("ConnectOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("credentials", &self.credentials)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("channel_timeout_secs", &self.channel_timeout_secs)
+            .field("env", &env)
+            .finish()
+    }
+}
+
+impl ConnectOptions {
+    /// Options with keepalive and the channel timeout at their defaults, and nothing else
+    /// set.
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        username: impl Into<String>,
+        credentials: Credentials,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            username: username.into(),
+            credentials,
+            keepalive_secs: None,
+            channel_timeout_secs: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+/// What each shell gets before it starts.
+#[derive(Debug, Default)]
+pub(crate) struct ShellSetup {
+    pub env: Vec<(String, String)>,
 }
 
 /// An authenticated connection. Shells, SFTP and forwards all run on its channels, so
@@ -46,6 +93,8 @@ pub struct Session {
     pub(crate) handle: Arc<client::Handle<ClientHandler>>,
     pub(crate) remote_targets: RemoteTargets,
     pub(crate) channel_timeout: Duration,
+    pub(crate) shell_setup: Arc<ShellSetup>,
+    pub(crate) log: ConnectionLog,
 }
 
 impl fmt::Debug for Session {
@@ -176,7 +225,11 @@ async fn establish(
         port: options.port,
         username: options.username,
     };
+    let log = ConnectionLog::default();
+    log.info(format!("Connected to {}:{}", target.host, target.port));
+    let username = target.username.clone();
     auth::authenticate(&mut handle, target, options.credentials, prompter.as_ref()).await?;
+    log.info(format!("Signed in as {username}"));
     let channel_timeout = options
         .channel_timeout_secs
         .unwrap_or(DEFAULT_CHANNEL_TIMEOUT_SECS);
@@ -184,10 +237,18 @@ async fn establish(
         handle: Arc::new(handle),
         remote_targets,
         channel_timeout: Duration::from_secs(u64::from(channel_timeout)),
+        shell_setup: Arc::new(ShellSetup { env: options.env }),
+        log,
     })
 }
 
 impl Session {
+    /// What happened so far on this connection, oldest first. Opening a shell can add
+    /// entries, such as an environment variable the server refused.
+    pub fn log(&self) -> Vec<LogEntry> {
+        self.log.entries()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }

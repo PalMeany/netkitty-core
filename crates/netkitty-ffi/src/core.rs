@@ -506,14 +506,19 @@ impl Inner {
             }),
             password: identity.password.clone().map(Zeroizing::new),
         };
-        Ok(ConnectOptions {
-            host: host.address.clone(),
-            port: host.port,
-            username: identity.username.clone(),
+        let mut options = ConnectOptions::new(
+            host.address.clone(),
+            host.port,
+            identity.username.clone(),
             credentials,
-            keepalive_secs: host.keepalive_secs,
-            channel_timeout_secs: None,
-        })
+        );
+        options.keepalive_secs = host.keepalive_secs;
+        options.env = host
+            .env
+            .iter()
+            .map(|var| (var.name.clone(), var.value.clone()))
+            .collect();
+        Ok(options)
     }
 
     async fn open_session(
@@ -1831,22 +1836,18 @@ impl NetKittyCore {
             if cancel.token().is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let options = ConnectOptions {
-                host: details.host,
-                port: details.port,
-                username: details.username,
-                credentials: Credentials {
-                    key: details
-                        .private_openssh
-                        .map(|private_openssh| KeyCredential {
-                            private_openssh: Zeroizing::new(private_openssh),
-                            passphrase: details.passphrase.map(Zeroizing::new),
-                        }),
-                    password: details.password.map(Zeroizing::new),
-                },
-                keepalive_secs: details.keepalive_secs,
-                channel_timeout_secs: None,
+            let credentials = Credentials {
+                key: details
+                    .private_openssh
+                    .map(|private_openssh| KeyCredential {
+                        private_openssh: Zeroizing::new(private_openssh),
+                        passphrase: details.passphrase.map(Zeroizing::new),
+                    }),
+                password: details.password.map(Zeroizing::new),
             };
+            let mut options =
+                ConnectOptions::new(details.host, details.port, details.username, credentials);
+            options.keepalive_secs = details.keepalive_secs;
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;

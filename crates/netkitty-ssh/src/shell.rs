@@ -2,6 +2,7 @@ use core::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use netkitty_model::is_valid_env_name;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelWriteHalf, Pty};
 use tokio::sync::{Notify, mpsc};
@@ -86,6 +87,32 @@ pub(crate) async fn await_reply(
 }
 
 impl Session {
+    /// Sends the host's environment variables. The server may refuse any of them, as
+    /// OpenSSH does for a name missing from `AcceptEnv`, and the shell still starts.
+    async fn send_env(&self, channel: &mut Channel<Msg>, early: &mut Vec<Vec<u8>>) -> Result<()> {
+        for (name, value) in &self.shell_setup.env {
+            if !is_valid_env_name(name) {
+                self.log.warn(format!(
+                    "Skipped the environment variable {name:?}: a name has only letters, \
+                     digits and underscores, and does not start with a digit"
+                ));
+                continue;
+            }
+            channel.set_env(true, name.as_str(), value.as_str()).await?;
+            match await_reply(channel, early).await {
+                Ok(()) => self
+                    .log
+                    .info(format!("Set the environment variable {name}")),
+                Err(SshError::Refused) => self.log.warn(format!(
+                    "The server did not accept the environment variable {name}. OpenSSH \
+                     only takes names listed in its AcceptEnv setting"
+                )),
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
+    }
+
     /// Opens a PTY and starts the user's shell. Fails with [`SshError::Refused`] if the
     /// server declines either request, and [`SshError::ChannelTimeout`] if it ignores one.
     pub async fn open_shell(&self, options: &PtyOptions) -> Result<ShellSession> {
@@ -104,6 +131,7 @@ impl Session {
                 )
                 .await?;
             await_reply(&mut channel, &mut early).await?;
+            self.send_env(&mut channel, &mut early).await?;
             channel.request_shell(true).await?;
             await_reply(&mut channel, &mut early).await?;
             Ok(channel)

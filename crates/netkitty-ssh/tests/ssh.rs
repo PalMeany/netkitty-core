@@ -150,14 +150,8 @@ fn inspects_and_generates_keys() {
 #[test]
 fn debug_output_never_contains_credentials() {
     let secret = "hunter2-do-not-log";
-    let options = ConnectOptions {
-        host: "h".to_owned(),
-        port: 22,
-        username: "u".to_owned(),
-        credentials: saved_password(secret),
-        keepalive_secs: None,
-        channel_timeout_secs: None,
-    };
+    let mut options = ConnectOptions::new("h", 22, "u", saved_password(secret));
+    options.env = vec![("SECRET_ENV".to_owned(), secret.to_owned())];
     assert!(!format!("{options:?}").contains(secret));
     let generated = generate_ed25519("k").unwrap();
     assert!(!format!("{generated:?}").contains("PRIVATE KEY"));

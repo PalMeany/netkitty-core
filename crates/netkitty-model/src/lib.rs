@@ -20,8 +20,8 @@ pub use error::{ModelError, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use item::{CURRENT_SCHEMA, Item, Visibility};
 pub use kinds::{
-    ForwardKind, Group, Host, Identity, ItemData, KNOWN_KINDS, KnownHost, PortForward, Snippet,
-    SshKey,
+    Backspace, EnvVar, ForwardKind, Group, Host, Identity, ItemData, KNOWN_KINDS, KnownHost,
+    PortForward, Snippet, SshKey, is_valid_env_name,
 };
 pub use meta::VaultMeta;
 pub use record::{ConflictRecord, ItemRecord};

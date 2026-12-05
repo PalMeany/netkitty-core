@@ -73,8 +73,83 @@ pub struct Host {
     /// M2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_snippet_id: Option<Uuid>,
+    /// Sent with `env` requests before the shell starts, in this order. Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
+    /// The terminal's character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R` or
+    /// `Windows-1251`. Clients decode output and encode input with it; the core only
+    /// stores it. Absent means UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    /// What the Backspace key sends. See [`Backspace`]. Absent means `del`. Kept as a
+    /// string so that a mode added later round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backspace: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// One environment variable of a host.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl EnvVar {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// Whether a name may be sent as an environment variable: `[A-Za-z_][A-Za-z0-9_]*`.
+/// Anything else could be read by a shell as more than a name.
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|rest| rest.is_ascii_alphanumeric() || rest == '_')
+}
+
+/// What the Backspace key sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backspace {
+    /// `0x7f`, what most terminals send. The default.
+    Del,
+    /// `0x08`, Ctrl-H, for systems that expect it.
+    CtrlH,
+}
+
+impl Backspace {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Del => "del",
+            Self::CtrlH => "ctrl_h",
+        }
+    }
+
+    /// The byte the key sends.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Del => 0x7f,
+            Self::CtrlH => 0x08,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "del" => Some(Self::Del),
+            "ctrl_h" => Some(Self::CtrlH),
+            _ => None,
+        }
+    }
 }
 
 impl Host {
@@ -92,7 +167,18 @@ impl Host {
             jump_host_ids: Vec::new(),
             agent_forwarding: false,
             startup_snippet_id: None,
+            env: Vec::new(),
+            charset: None,
+            backspace: None,
             extra: Map::new(),
+        }
+    }
+
+    /// The Backspace mode, or `None` for a mode this build does not know.
+    pub fn backspace_mode(&self) -> Option<Backspace> {
+        match &self.backspace {
+            None => Some(Backspace::Del),
+            Some(text) => Backspace::parse(text),
         }
     }
 }
@@ -217,6 +303,7 @@ impl PortForward {
 redacted_debug!(
     Group,
     Host,
+    EnvVar,
     Identity,
     SshKey,
     KnownHost,

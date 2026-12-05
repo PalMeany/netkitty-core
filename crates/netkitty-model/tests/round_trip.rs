@@ -1,7 +1,8 @@
 use netkitty_crypto::{CryptoError, VaultKey};
 use netkitty_model::{
-    CURRENT_SCHEMA, Group, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, KnownHost, ModelError,
-    PortForward, SshKey, VaultMeta, Visibility, open_item, seal_item,
+    Backspace, CURRENT_SCHEMA, Group, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, KnownHost,
+    ModelError, PortForward, SshKey, VaultMeta, Visibility, is_valid_env_name, open_item,
+    seal_item,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -37,6 +38,8 @@ fn samples() -> Vec<(&'static str, Value)> {
                 "label": "web", "address": "192.0.2.1", "port": 2222, "group_id": REF,
                 "identity_id": REF, "tags": ["a", "b"], "notes": "n", "keepalive_secs": 30,
                 "jump_host_ids": [REF], "agent_forwarding": true, "startup_snippet_id": REF,
+                "env": [{ "name": "LANG", "value": "ru_RU.KOI8-R" }, { "name": "TZ", "value": "UTC" }],
+                "charset": "KOI8-R", "backspace": "ctrl_h",
             }),
         ),
         (
@@ -166,6 +169,48 @@ fn optional_fields_may_be_absent_or_null() {
     assert_eq!(absent.port, 22, "default port");
     assert!(!absent.agent_forwarding, "default agent forwarding");
     assert!(absent.tags.is_empty() && absent.jump_host_ids.is_empty());
+    assert!(absent.env.is_empty() && absent.charset.is_none());
+    assert_eq!(absent.backspace_mode(), Some(Backspace::Del));
+}
+
+#[test]
+fn a_host_from_before_env_charset_and_backspace_saves_unchanged() {
+    let document = wrap(
+        "host",
+        json!({
+            "label": "x", "address": "y", "port": 22, "tags": [], "jump_host_ids": [],
+            "agent_forwarding": false,
+        }),
+    );
+    let item = parse(&document);
+    let typed = item.typed().unwrap().unwrap();
+    let saved = item.with_data(&typed, item.hlc.clone()).unwrap();
+    assert_eq!(reencode(&saved), document);
+}
+
+#[test]
+fn env_names_follow_the_shell_rule() {
+    for good in ["LANG", "_", "_x1", "LC_ALL", "a"] {
+        assert!(is_valid_env_name(good), "{good}");
+    }
+    for bad in ["", "1A", "A-B", "A B", "A=B", "$A", "Ä", "A;rm"] {
+        assert!(!is_valid_env_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn backspace_modes_and_unknown_ones() {
+    let mut host = Host::new("x", "y");
+    host.backspace = Some("ctrl_h".to_owned());
+    assert_eq!(host.backspace_mode(), Some(Backspace::CtrlH));
+    assert_eq!(Backspace::CtrlH.byte(), 0x08);
+    assert_eq!(Backspace::Del.byte(), 0x7f);
+    assert_eq!(
+        Backspace::parse(Backspace::Del.as_str()),
+        Some(Backspace::Del)
+    );
+    host.backspace = Some("meta".to_owned());
+    assert_eq!(host.backspace_mode(), None);
 }
 
 /// A snippet stored before `target_host_ids` existed, byte for byte as an older client

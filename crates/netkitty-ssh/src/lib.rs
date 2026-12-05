@@ -13,6 +13,7 @@ mod forward;
 mod handler;
 mod keys;
 mod known_hosts;
+mod log;
 mod session;
 mod sftp;
 mod shell;
@@ -27,6 +28,7 @@ pub use keys::{GeneratedKey, KeyInfo, generate_ed25519, inspect_private_key};
 pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey, same_host,
 };
+pub use log::{LogEntry, LogLevel};
 pub use session::{ConnectOptions, DEFAULT_KEEPALIVE_SECS, Session, connect};
 pub use sftp::{EntryKind, ProgressFn, SftpClient, SftpEntry};
 pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};
