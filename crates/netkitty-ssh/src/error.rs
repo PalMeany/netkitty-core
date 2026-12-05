@@ -48,6 +48,8 @@ pub enum SshError {
     PromptMismatch { expected: usize, got: usize },
     #[error("the private key is invalid or the passphrase is wrong")]
     InvalidKey,
+    #[error("invalid certificate: {0}")]
+    InvalidCertificate(String),
     #[error("unsupported key algorithm {0}")]
     UnsupportedKey(String),
     #[error("the session is closed")]

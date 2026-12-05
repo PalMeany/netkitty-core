@@ -577,3 +577,81 @@ async fn real_openssh_through_a_proxy_and_a_jump_host() {
     );
     session.close().await.unwrap();
 }
+
+/// RSA keys sign with SHA-2 only: sshd here accepts one of the two at a time.
+#[tokio::test]
+async fn real_openssh_rsa_with_sha2_signatures() {
+    let Some(binary) = sshd_binary("real_openssh_rsa_with_sha2_signatures") else {
+        return;
+    };
+    let keys = tempfile::tempdir().unwrap();
+    let authorized = keys.path().join("authorized_rsa");
+    write_private(&authorized, &fixture("id_rsa.pub"));
+    for algorithm in ["rsa-sha2-256", "rsa-sha2-512"] {
+        let sshd = start_sshd(
+            &binary,
+            &format!(
+                "AuthorizedKeysFile {}\nPubkeyAcceptedAlgorithms {algorithm}\n",
+                authorized.display()
+            ),
+        );
+        let session = sign_in(
+            options(&sshd, saved_key(&fixture("id_rsa"), None)),
+            &Typist::silent(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{algorithm}: {error}"));
+        session.close().await.unwrap();
+    }
+}
+
+/// A user certificate signed by a CA that sshd trusts, for keys sshd does not know.
+fn openssh_certificate(key: &str, principal: &str) -> String {
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    let key = russh::keys::decode_secret_key(&fixture(key), None).unwrap();
+    let ca = russh::keys::decode_secret_key(&fixture("host_b"), None).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut builder = Builder::new_with_random_nonce(
+        &mut russh::keys::key::safe_rng(),
+        key.public_key().key_data().clone(),
+        now - 60,
+        now + 3600,
+    )
+    .unwrap();
+    builder.key_id("netkitty-test").unwrap();
+    builder.cert_type(CertType::User).unwrap();
+    builder.valid_principal(principal).unwrap();
+    builder.sign(&ca).unwrap().to_openssh().unwrap()
+}
+
+#[tokio::test]
+async fn real_openssh_certificate_authentication() {
+    let Some(binary) = sshd_binary("real_openssh_certificate_authentication") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pub");
+    write_private(&ca, &fixture("host_b.pub"));
+    let sshd = start_sshd(&binary, &format!("TrustedUserCAKeys {}\n", ca.display()));
+    let user = std::env::var("USER").expect("USER");
+    for key in ["id_ecdsa", "id_rsa"] {
+        // Neither key is in authorized_keys, so only the certificate can sign in.
+        let without = sign_in(
+            options(&sshd, saved_key(&fixture(key), None)),
+            &Typist::silent(),
+        )
+        .await
+        .expect_err("the plain key is unknown");
+        assert!(matches!(without, SshError::AuthFailed { .. }), "{without}");
+
+        let mut credentials = saved_key(&fixture(key), None);
+        credentials.key.as_mut().unwrap().certificate = Some(openssh_certificate(key, &user));
+        let session = sign_in(options(&sshd, credentials), &Typist::silent())
+            .await
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+        session.close().await.unwrap();
+    }
+}

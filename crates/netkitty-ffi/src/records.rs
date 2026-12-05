@@ -315,6 +315,67 @@ impl From<KeyInfo> for SshKeyFacts {
     }
 }
 
+/// The kinds of key `generate_ssh_key_of_type` makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshKeyType {
+    Ed25519,
+    Rsa2048,
+    Rsa3072,
+    Rsa4096,
+    EcdsaP256,
+    EcdsaP384,
+    EcdsaP521,
+}
+
+impl From<SshKeyType> for netkitty_ssh::KeyType {
+    fn from(kind: SshKeyType) -> Self {
+        match kind {
+            SshKeyType::Ed25519 => Self::Ed25519,
+            SshKeyType::Rsa2048 => Self::Rsa2048,
+            SshKeyType::Rsa3072 => Self::Rsa3072,
+            SshKeyType::Rsa4096 => Self::Rsa4096,
+            SshKeyType::EcdsaP256 => Self::EcdsaP256,
+            SshKeyType::EcdsaP384 => Self::EcdsaP384,
+            SshKeyType::EcdsaP521 => Self::EcdsaP521,
+        }
+    }
+}
+
+/// What an OpenSSH certificate says, for showing before it is attached.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshCertificateFacts {
+    /// For example `ssh-ed25519-cert-v01@openssh.com`.
+    pub algorithm: String,
+    /// Only user certificates sign in.
+    pub is_user_certificate: bool,
+    pub key_id: String,
+    pub serial: u64,
+    /// Empty means any user name.
+    pub principals: Vec<String>,
+    /// Seconds since the epoch.
+    pub valid_after_secs: u64,
+    /// Seconds since the epoch. `u64::MAX` means it never expires.
+    pub valid_before_secs: u64,
+    pub key_fingerprint_sha256: String,
+    pub ca_fingerprint_sha256: String,
+}
+
+impl From<netkitty_ssh::CertificateInfo> for SshCertificateFacts {
+    fn from(info: netkitty_ssh::CertificateInfo) -> Self {
+        Self {
+            algorithm: info.algorithm,
+            is_user_certificate: info.is_user,
+            key_id: info.key_id,
+            serial: info.serial,
+            principals: info.principals,
+            valid_after_secs: info.valid_after,
+            valid_before_secs: info.valid_before,
+            key_fingerprint_sha256: info.key_fingerprint_sha256,
+            ca_fingerprint_sha256: info.ca_fingerprint_sha256,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RemoteEntryKind {
     File,
@@ -795,6 +856,10 @@ pub struct SshKeyRecord {
     pub private_openssh: String,
     pub passphrase: Option<String>,
     pub fingerprint_sha256: String,
+    /// An OpenSSH user certificate for this key (`*-cert.pub`), tried before the plain
+    /// key when signing in. Set it with `set_ssh_certificate`, which checks it.
+    #[uniffi(default)]
+    pub certificate_openssh: Option<String>,
     pub read_only: bool,
     pub extra_json: String,
 }
@@ -809,6 +874,7 @@ impl SshKeyRecord {
             private_openssh: value.private_openssh.clone(),
             passphrase: value.passphrase.clone(),
             fingerprint_sha256: value.fingerprint_sha256.clone(),
+            certificate_openssh: value.certificate_openssh.clone(),
             read_only: meta.read_only,
             extra_json: extra_to_json(&value.extra),
         }
@@ -822,6 +888,7 @@ impl SshKeyRecord {
             private_openssh: self.private_openssh.clone(),
             passphrase: self.passphrase.clone(),
             fingerprint_sha256: self.fingerprint_sha256.clone(),
+            certificate_openssh: self.certificate_openssh.clone(),
             extra: json_to_extra(&self.extra_json)?,
         }))
     }

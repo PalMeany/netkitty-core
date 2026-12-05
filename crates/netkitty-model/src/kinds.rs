@@ -276,6 +276,9 @@ pub struct SshKey {
     pub passphrase: Option<String>,
     /// `SHA256:…`
     pub fingerprint_sha256: String,
+    /// An OpenSSH user certificate for this key, as in a `*-cert.pub` file. Public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_openssh: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

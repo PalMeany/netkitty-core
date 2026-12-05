@@ -505,6 +505,7 @@ async fn a_key_that_cannot_be_read_is_skipped() {
         key: Some(KeyCredential {
             private_openssh: Zeroizing::new(fixture("id_encrypted")),
             passphrase: Some(Zeroizing::new("wrong".to_owned())),
+            certificate: None,
         }),
         password: Some(Zeroizing::new(PASSWORD.to_owned())),
     };

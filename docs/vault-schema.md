@@ -128,6 +128,18 @@ after a rejection, and never to a later round.
 | `private_openssh` | string | OpenSSH PEM format |
 | `passphrase` | string? | Only if the private key is itself encrypted |
 | `fingerprint_sha256` | string | `SHA256:…` |
+| `certificate_openssh` | string? | An OpenSSH user certificate for this key, as in a `*-cert.pub` file. Public |
+
+Keys are Ed25519, ECDSA (P-256, P-384, P-521) or RSA (2048 bits and up). Clients generate
+them unencrypted, since the vault encrypts every item. An imported key in OpenSSH format is
+stored as it is, with `passphrase` if it is encrypted. One in another format (PEM PKCS#1,
+PKCS#8, SEC1, PuTTY) is converted to unencrypted OpenSSH format, and its passphrase is not
+stored. RSA signs with `rsa-sha2-512` or `rsa-sha2-256`, as the server announces in
+`server-sig-algs`.
+
+With `certificate_openssh`, signing in tries the certificate first and the plain key after,
+as OpenSSH does. A client checks that the certificate is a user certificate for this key
+before saving it. A certificate that is not, arriving from another device, is ignored.
 
 ### `known_host`
 

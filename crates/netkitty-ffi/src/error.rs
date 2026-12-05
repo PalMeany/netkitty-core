@@ -102,6 +102,10 @@ pub enum CoreError {
     AuthCancelled,
     #[error("the private key is invalid or the passphrase is wrong")]
     InvalidKey,
+    /// The text is not an OpenSSH certificate, is for another key, or is a host
+    /// certificate.
+    #[error("invalid certificate: {reason}")]
+    InvalidCertificate { reason: String },
     /// A jump host failed: it could not be reached, refused the sign-in, or could not
     /// reach the next hop. `hop_index` counts from 0 for the one dialled first. A changed
     /// or declined host key and a cancelled prompt are not this, but their own errors,
@@ -255,6 +259,7 @@ impl From<SshError> for CoreError {
             },
             SshError::AuthCancelled => Self::AuthCancelled,
             SshError::InvalidKey => Self::InvalidKey,
+            SshError::InvalidCertificate(reason) => Self::InvalidCertificate { reason },
             SshError::Cancelled => Self::Cancelled,
             SshError::JumpHost {
                 index,

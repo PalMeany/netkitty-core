@@ -25,7 +25,11 @@ pub use auth::{
 pub use cancel::CancelToken;
 pub use error::{Result, SshError};
 pub use forward::{DynamicForward, ForwardHandle, LocalForward, RemoteForward};
-pub use keys::{GeneratedKey, KeyInfo, generate_ed25519, inspect_private_key};
+pub use keys::{
+    CertificateInfo, GeneratedKey, ImportedKey, KeyFormat, KeyInfo, KeyType,
+    check_certificate_for_key, generate_ed25519, generate_key, import_private_key,
+    inspect_certificate, inspect_private_key,
+};
 pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey, same_host,
 };

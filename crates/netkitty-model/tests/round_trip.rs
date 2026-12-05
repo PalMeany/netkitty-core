@@ -56,6 +56,7 @@ fn samples() -> Vec<(&'static str, Value)> {
                 "label": "k", "algorithm": "ed25519",
                 "public_openssh": "ssh-ed25519 AAAA", "private_openssh": "-----BEGIN-----",
                 "passphrase": "p", "fingerprint_sha256": "SHA256:abc",
+                "certificate_openssh": "ssh-ed25519-cert-v01@openssh.com AAAA",
             }),
         ),
         (
@@ -426,6 +427,7 @@ fn ciphertext_length_does_not_show_the_kind() {
         private_openssh: format!("{}\n", "B".repeat(70)).repeat(50),
         passphrase: Some("a passphrase of a reasonable length".to_owned()),
         fingerprint_sha256: format!("SHA256:{}", "C".repeat(43)),
+        certificate_openssh: None,
         extra: Default::default(),
     });
     let kinds = [

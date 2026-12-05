@@ -1809,6 +1809,7 @@ async fn app_with_identity(
                 private_openssh,
                 passphrase: None,
                 fingerprint_sha256: facts.fingerprint_sha256,
+                certificate_openssh: None,
                 read_only: false,
                 extra_json: String::new(),
             })

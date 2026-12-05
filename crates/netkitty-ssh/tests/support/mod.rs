@@ -54,6 +54,8 @@ pub struct Observed {
     /// What came back through each agent channel the server opened: the agent's whole
     /// answer to `REQUEST_IDENTITIES`, or why the channel did not open.
     pub agent_replies: Vec<Result<Vec<u8>, String>>,
+    /// Key IDs of the certificates that signed in.
+    pub certificates: Vec<String>,
 }
 
 /// Environment variables whose name starts with this are refused, as a server without them
@@ -120,6 +122,9 @@ pub struct AuthPolicy {
     /// Opens an agent channel when a shell starts, whether or not the client asked for
     /// agent forwarding, as a hostile server would.
     pub open_agent_unasked: bool,
+    /// Accepts user certificates for [`USER`] signed by this fixture key, like
+    /// `TrustedUserCAKeys`.
+    pub trusted_ca: Option<&'static str>,
 }
 
 impl Default for AuthPolicy {
@@ -141,6 +146,7 @@ impl Default for AuthPolicy {
             only_sha1_host_key: false,
             refuse_agent: false,
             open_agent_unasked: false,
+            trusted_ca: None,
         }
     }
 }
@@ -332,6 +338,35 @@ impl server::Handler for Connection {
             .iter()
             .any(|allowed| allowed.key_data() == key.public_key.key_data());
         if user == USER && known && !self.policy.reject_keys {
+            Ok(self.pass(MethodKind::PublicKey))
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let Some(ca) = self.policy.trusted_ca else {
+            return Ok(Auth::reject());
+        };
+        let ca = host_key(ca)
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256);
+        let valid = certificate.validate([&ca]).is_ok()
+            && certificate.cert_type() == russh::keys::ssh_key::certificate::CertType::User
+            && certificate
+                .valid_principals()
+                .iter()
+                .any(|name| name == user);
+        if user == USER && valid {
+            self.observed
+                .lock()
+                .unwrap()
+                .certificates
+                .push(certificate.key_id().to_owned());
             Ok(self.pass(MethodKind::PublicKey))
         } else {
             Ok(Auth::reject())
@@ -1172,6 +1207,7 @@ pub fn saved_key(pem: &str, passphrase: Option<&str>) -> Credentials {
         key: Some(KeyCredential {
             private_openssh: Zeroizing::new(pem.to_owned()),
             passphrase: passphrase.map(|text| Zeroizing::new(text.to_owned())),
+            certificate: None,
         }),
         password: None,
     }

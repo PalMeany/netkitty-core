@@ -561,3 +561,149 @@ async fn with_jump_hosts_the_proxy_reaches_the_first_one() {
     assert_eq!(other.targets(), [jump.address.to_string()]);
     assert_eq!(socks.targets().len(), 1);
 }
+
+#[tokio::test]
+async fn keys_of_every_type_generate_and_pem_keys_import_as_openssh() {
+    let app = local_app().await;
+    for (kind, algorithm) in [
+        (SshKeyType::Ed25519, "ed25519"),
+        (SshKeyType::Rsa2048, "rsa"),
+        (SshKeyType::EcdsaP384, "ecdsa"),
+        (SshKeyType::EcdsaP521, "ecdsa"),
+    ] {
+        let id = app
+            .core
+            .generate_ssh_key_of_type(format!("{kind:?}"), kind)
+            .await
+            .unwrap();
+        let key = app
+            .core
+            .list_ssh_keys()
+            .unwrap()
+            .into_iter()
+            .find(|key| key.id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert_eq!(key.algorithm, algorithm);
+        assert!(key.private_openssh.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(key.passphrase.is_none() && key.certificate_openssh.is_none());
+    }
+
+    let id = app
+        .core
+        .import_ssh_key(
+            "legacy".to_owned(),
+            ssh_support::fixture("pem_rsa_pkcs1_encrypted"),
+            Some(ssh_support::KEY_PASSPHRASE.to_owned()),
+        )
+        .unwrap();
+    let key = app
+        .core
+        .list_ssh_keys()
+        .unwrap()
+        .into_iter()
+        .find(|key| key.id.as_deref() == Some(id.as_str()))
+        .unwrap();
+    assert!(key.private_openssh.contains("BEGIN OPENSSH PRIVATE KEY"));
+    assert!(key.passphrase.is_none());
+    assert_eq!(
+        inspect_ssh_key(key.private_openssh, None)
+            .unwrap()
+            .fingerprint_sha256,
+        key.fingerprint_sha256
+    );
+}
+
+fn user_certificate(key: &str, principal: &str) -> String {
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    let key = russh::keys::decode_secret_key(&ssh_support::fixture(key), None).unwrap();
+    let ca = russh::keys::decode_secret_key(&ssh_support::fixture("host_b"), None).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut builder = Builder::new_with_random_nonce(
+        &mut russh::keys::key::safe_rng(),
+        key.public_key().key_data().clone(),
+        now - 60,
+        now + 3600,
+    )
+    .unwrap();
+    builder.key_id("ffi-cert").unwrap();
+    builder.cert_type(CertType::User).unwrap();
+    builder.valid_principal(principal).unwrap();
+    builder.sign(&ca).unwrap().to_openssh().unwrap()
+}
+
+#[tokio::test]
+async fn a_certificate_attached_to_a_key_signs_in() {
+    let app = local_app().await;
+    let policy = ssh_support::AuthPolicy {
+        reject_keys: true,
+        trusted_ca: Some("host_b"),
+        ..ssh_support::AuthPolicy::offering(&[russh::MethodKind::PublicKey])
+    };
+    let server = TestServer::start_with("host_a", policy).await;
+    let key_id = app
+        .core
+        .import_ssh_key("rsa".to_owned(), ssh_support::fixture("id_rsa"), None)
+        .unwrap();
+    let identity = app
+        .core
+        .save_identity(IdentityRecord {
+            id: None,
+            label: "cert".to_owned(),
+            username: USER.to_owned(),
+            password: None,
+            ssh_key_id: Some(key_id.clone()),
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    let mut host = new_host("certified", "127.0.0.1", server.address.port());
+    host.identity_id = Some(identity);
+    let host_id = app.core.save_host(host).unwrap();
+    assert!(matches!(
+        connect(&app, &host_id).await,
+        Err(CoreError::AuthFailed { .. })
+    ));
+
+    let certificate = user_certificate("id_rsa", USER);
+    let facts = inspect_ssh_certificate(certificate.clone()).unwrap();
+    assert_eq!(facts.algorithm, "ssh-rsa-cert-v01@openssh.com");
+    assert!(facts.is_user_certificate);
+    assert_eq!(facts.principals, [USER]);
+
+    // Not for this key.
+    let wrong = user_certificate("id_ed25519", USER);
+    assert!(matches!(
+        app.core.set_ssh_certificate(key_id.clone(), Some(wrong)),
+        Err(CoreError::InvalidCertificate { .. })
+    ));
+    let attached = app
+        .core
+        .set_ssh_certificate(key_id.clone(), Some(certificate.clone()))
+        .unwrap();
+    assert_eq!(attached.key_id, "ffi-cert");
+    let saved = app
+        .core
+        .list_ssh_keys()
+        .unwrap()
+        .into_iter()
+        .find(|key| key.id.as_deref() == Some(key_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        saved.certificate_openssh.as_deref(),
+        Some(certificate.trim())
+    );
+
+    connect(&app, &host_id)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    assert_eq!(server.observed().certificates, ["ffi-cert"]);
+
+    app.core.set_ssh_certificate(key_id, None).unwrap();
+    assert!(connect(&app, &host_id).await.is_err());
+}

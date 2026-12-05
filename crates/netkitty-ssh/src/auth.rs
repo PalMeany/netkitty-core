@@ -5,6 +5,7 @@
 //! again. Answers exist only in [`Zeroizing`] buffers up to the point they go to russh.
 
 use core::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse, Prompt};
@@ -54,6 +55,9 @@ impl fmt::Display for AuthKind {
 pub struct KeyCredential {
     pub private_openssh: Zeroizing<String>,
     pub passphrase: Option<Zeroizing<String>>,
+    /// An OpenSSH user certificate for this key (`*-cert.pub`), tried before the plain
+    /// key. One that does not parse or is for another key is ignored.
+    pub certificate: Option<String>,
 }
 
 /// What an identity has saved. Either may be missing, since [`AuthPrompter`] can ask for
@@ -297,11 +301,13 @@ impl Walk<'_> {
         }
     }
 
-    /// `None` when the key cannot be read, which leaves the other methods to try.
-    async fn try_key(&mut self, key: KeyCredential) -> Result<Option<AuthResult>> {
-        let passphrase = key.passphrase.as_ref().map(|text| text.as_str());
-        let key = match keys::parse_key(&key.private_openssh, passphrase) {
-            Ok(key) => key,
+    /// `None` when the key cannot be read, which leaves the other methods to try. A key
+    /// with a certificate signs in with the certificate first, and with the plain key if
+    /// the server turns the certificate down, as OpenSSH does.
+    async fn try_key(&mut self, credential: KeyCredential) -> Result<Option<AuthResult>> {
+        let passphrase = credential.passphrase.as_ref().map(|text| text.as_str());
+        let key = match keys::parse_key(&credential.private_openssh, passphrase) {
+            Ok(key) => Arc::new(key),
             Err(error) => {
                 self.key_error = Some(error);
                 return Ok(None);
@@ -313,10 +319,52 @@ impl Walk<'_> {
         } else {
             None
         };
-        let username = self.target.username.as_str();
+        let username = self.target.username.clone();
+        let certificate = credential
+            .certificate
+            .as_deref()
+            .and_then(|text| keys::parse_certificate(text).ok())
+            .filter(|certificate| certificate.public_key() == key.public_key().key_data());
+        if let Some(certificate) = certificate {
+            let mut signer = keys::LocalSigner(key.clone());
+            let result = self
+                .handle
+                .authenticate_certificate_with(
+                    username.as_str(),
+                    certificate,
+                    rsa_hash.flatten(),
+                    &mut signer,
+                )
+                .await;
+            match result {
+                Ok(AuthResult::Success) => return Ok(Some(AuthResult::Success)),
+                Ok(
+                    failure @ AuthResult::Failure {
+                        partial_success: true,
+                        ..
+                    },
+                ) => return Ok(Some(failure)),
+                Ok(failure @ AuthResult::Failure { .. }) => {
+                    let AuthResult::Failure {
+                        remaining_methods, ..
+                    } = &failure
+                    else {
+                        unreachable!("matched above");
+                    };
+                    if !offers(remaining_methods, MethodKind::PublicKey) {
+                        return Ok(Some(failure));
+                    }
+                }
+                Err(russh::AgentAuthError::Send(_)) => return Err(SshError::SessionClosed),
+                // Signing failed here, so the plain key is all there is.
+                Err(russh::AgentAuthError::Key(_)) => {}
+            }
+        }
         let signed = keys::with_hash(key, rsa_hash);
         Ok(Some(
-            self.handle.authenticate_publickey(username, signed).await?,
+            self.handle
+                .authenticate_publickey(username.as_str(), signed)
+                .await?,
         ))
     }
 

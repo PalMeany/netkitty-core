@@ -9,7 +9,8 @@ use netkitty_crypto::{
 use netkitty_model::{HostProxy, Item, ItemData, KnownHost, PortForward, ProxyKind, Visibility};
 use netkitty_ssh::{
     CancelToken, ConnectOptions, Credentials, JumpHost, KeyCredential, KnownHosts, MAX_JUMP_HOSTS,
-    PresentedKey, ProxyOptions, connect, generate_ed25519, inspect_private_key, same_host,
+    PresentedKey, ProxyOptions, check_certificate_for_key, connect, generate_ed25519, generate_key,
+    import_private_key, inspect_certificate, inspect_private_key, same_host,
 };
 use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
@@ -35,7 +36,8 @@ use crate::{
     AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictDirection,
     ConflictEntry, CoreError, CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection,
     GroupRecord, HostRecord, IdentityRecord, IssuedCredentials, KnownHostRecord, PortForwardRecord,
-    PresentedHostKey, ServerInfo, SnippetRecord, SshKeyFacts, SshKeyRecord, SyncSummary,
+    PresentedHostKey, ServerInfo, SnippetRecord, SshCertificateFacts, SshKeyFacts, SshKeyRecord,
+    SshKeyType, SyncSummary,
 };
 
 /// The API client and engine for one server URL.
@@ -521,6 +523,7 @@ impl Inner {
             key: key.map(|key| KeyCredential {
                 private_openssh: Zeroizing::new(key.private_openssh.clone()),
                 passphrase: key.passphrase.clone().map(Zeroizing::new),
+                certificate: key.certificate_openssh.clone(),
             }),
             password: identity.password.clone().map(Zeroizing::new),
         };
@@ -819,7 +822,28 @@ pub fn is_valid_recovery_code(text: String) -> bool {
     RecoveryCode::parse(&text).is_ok()
 }
 
-/// Reads a private key, to fill in an `ssh_key` record on import.
+/// Reads an OpenSSH certificate (`*-cert.pub` contents), to show it before attaching.
+#[uniffi::export]
+pub fn inspect_ssh_certificate(
+    certificate_openssh: String,
+) -> Result<SshCertificateFacts, CoreError> {
+    Ok(inspect_certificate(&certificate_openssh)?.into())
+}
+
+fn generated_item(label: String, generated: &netkitty_ssh::GeneratedKey) -> ItemData {
+    ItemData::SshKey(netkitty_model::SshKey {
+        label,
+        algorithm: generated.info.algorithm.clone(),
+        public_openssh: generated.info.public_openssh.clone(),
+        private_openssh: generated.private_openssh.to_string(),
+        passphrase: None,
+        fingerprint_sha256: generated.info.fingerprint_sha256.clone(),
+        certificate_openssh: None,
+        extra: Default::default(),
+    })
+}
+
+/// Reads a private key in any supported format, to fill in an `ssh_key` record on import.
 #[uniffi::export]
 pub fn inspect_ssh_key(
     private_openssh: String,
@@ -1792,36 +1816,93 @@ impl NetKittyCore {
     /// Generates an ed25519 key and stores it as an `ssh_key` item.
     pub fn generate_ssh_key(&self, label: String) -> Result<String, CoreError> {
         let generated = generate_ed25519(&label)?;
-        let data = ItemData::SshKey(netkitty_model::SshKey {
-            label,
-            algorithm: generated.info.algorithm.clone(),
-            public_openssh: generated.info.public_openssh.clone(),
-            private_openssh: generated.private_openssh.to_string(),
-            passphrase: None,
-            fingerprint_sha256: generated.info.fingerprint_sha256.clone(),
-            extra: Default::default(),
-        });
-        self.inner.save(None, &data)
+        self.inner.save(None, &generated_item(label, &generated))
     }
 
-    /// Validates a private key and stores it as an `ssh_key` item.
+    /// Generates a key of any supported type and stores it as an `ssh_key` item,
+    /// unencrypted since the vault encrypts it. RSA 4096 can take seconds, which run on a
+    /// core thread.
+    pub async fn generate_ssh_key_of_type(
+        &self,
+        label: String,
+        key_type: SshKeyType,
+    ) -> Result<String, CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            let comment = label.clone();
+            let generated =
+                tokio::task::spawn_blocking(move || generate_key(key_type.into(), &comment))
+                    .await
+                    .map_err(|_| CoreError::Internal {
+                        reason: "key generation stopped".to_owned(),
+                    })??;
+            inner.save(None, &generated_item(label, &generated))
+        })
+        .await
+    }
+
+    /// Validates a private key and stores it as an `ssh_key` item. OpenSSH format is kept
+    /// as it is, with `passphrase` if the key is encrypted. PEM PKCS#1, PKCS#8 (also
+    /// encrypted), SEC1 and PuTTY keys are converted to unencrypted OpenSSH format, and
+    /// the passphrase is then not kept. `certificate_openssh`, if given, must be a user
+    /// certificate for this key.
     pub fn import_ssh_key(
         &self,
         label: String,
         private_openssh: String,
         passphrase: Option<String>,
     ) -> Result<String, CoreError> {
-        let info = inspect_private_key(&private_openssh, passphrase.as_deref())?;
+        let imported = import_private_key(&private_openssh, passphrase.as_deref())?;
         let data = ItemData::SshKey(netkitty_model::SshKey {
             label,
-            algorithm: info.algorithm,
-            public_openssh: info.public_openssh,
-            private_openssh,
-            passphrase,
-            fingerprint_sha256: info.fingerprint_sha256,
+            algorithm: imported.info.algorithm.clone(),
+            public_openssh: imported.info.public_openssh.clone(),
+            private_openssh: imported.private_openssh.to_string(),
+            passphrase: imported.passphrase.as_ref().map(|text| text.to_string()),
+            fingerprint_sha256: imported.info.fingerprint_sha256.clone(),
+            certificate_openssh: None,
             extra: Default::default(),
         });
         self.inner.save(None, &data)
+    }
+
+    /// Attaches an OpenSSH user certificate (the contents of a `*-cert.pub` file) to a
+    /// saved key, after checking that it is for that key, or removes it with `None`.
+    /// Signing in then tries the certificate first.
+    pub fn set_ssh_certificate(
+        &self,
+        key_id: String,
+        certificate_openssh: Option<String>,
+    ) -> Result<SshCertificateFacts, CoreError> {
+        let id = parse_item_id(&key_id)?;
+        let Some(ItemData::SshKey(mut key)) = self.inner.typed_item(id) else {
+            return Err(CoreError::NotFound);
+        };
+        let facts = match &certificate_openssh {
+            Some(text) => Some(check_certificate_for_key(
+                text,
+                &key.private_openssh,
+                key.passphrase.as_deref(),
+            )?),
+            None => None,
+        };
+        key.certificate_openssh = certificate_openssh.map(|text| text.trim().to_owned());
+        self.inner
+            .save(Some(&key_id), &ItemData::SshKey(key.clone()))?;
+        Ok(match facts {
+            Some(facts) => facts.into(),
+            None => SshCertificateFacts {
+                algorithm: String::new(),
+                is_user_certificate: false,
+                key_id: String::new(),
+                serial: 0,
+                principals: Vec::new(),
+                valid_after_secs: 0,
+                valid_before_secs: 0,
+                key_fingerprint_sha256: key.fingerprint_sha256.clone(),
+                ca_fingerprint_sha256: String::new(),
+            },
+        })
     }
 
     pub fn list_known_hosts(&self) -> Result<Vec<KnownHostRecord>, CoreError> {
@@ -1983,6 +2064,7 @@ impl NetKittyCore {
                     .map(|private_openssh| KeyCredential {
                         private_openssh: Zeroizing::new(private_openssh),
                         passphrase: details.passphrase.map(Zeroizing::new),
+                        certificate: None,
                     }),
                 password: details.password.map(Zeroizing::new),
             };
