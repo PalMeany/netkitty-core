@@ -78,6 +78,9 @@ pub enum SshError {
         port: u16,
         error: Box<SshError>,
     },
+    /// The proxy could not be reached, refused the credentials, or could not connect on.
+    #[error("proxy error: {0}")]
+    Proxy(String),
     /// The jump hosts cannot form a route, such as too many of them.
     #[error("invalid jump hosts: {0}")]
     JumpChain(String),

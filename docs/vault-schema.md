@@ -61,6 +61,7 @@ items sync independently. Treat a dangling reference as unset.
 | `env` | object[] | Ordered `{ "name", "value" }` pairs. Absent when empty |
 | `charset` | string? | Terminal character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R`, `Windows-1251`. Absent means `UTF-8` |
 | `backspace` | string? | `del` (sends 0x7f) or `ctrl_h` (sends 0x08). Absent means `del` |
+| `proxy` | object? | See below. Absent means a direct connection |
 
 `jump_host_ids` is a route: the client dials the first host, and reaches each next one,
 and finally this host, through the one before with a `direct-tcpip` channel. Each hop signs
@@ -70,6 +71,23 @@ first jump host's own `jump_host_ids` go in front of it, recursively, as with Op
 before them. A route that passes any host twice, including this one, loops and is refused,
 as is one with more than 8 jump hosts or one whose reference dangles: skipping a missing
 jump host would connect another way than the user set up.
+
+`proxy` is kept per host, as Termius does:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `kind` | string | `socks5` (RFC 1928) or `http` (HTTP `CONNECT`) |
+| `host` | string | |
+| `port` | integer | |
+| `username` | string? | Set to authenticate: RFC 1929 for SOCKS5, Basic for HTTP |
+| `password` | string? | A secret, like an identity's `password` |
+
+The proxy carries the TCP connection to the first hop: the first jump host if there are
+any, otherwise this host. If this host has no `proxy`, its first jump host's own `proxy` is
+used. A client that meets a `kind` it does not know keeps it, and fails the connection with a
+message that an update is needed rather than connecting without the proxy. The password
+lives only inside the encrypted item, like other secrets: the web client leaves it out of
+listings unless asked, and names it `proxy.password` among an item's saved secrets.
 
 With `agent_forwarding`, each shell asks for `auth-agent-req@openssh.com`, and the agent
 channels the server opens are relayed to the local agent (`SSH_AUTH_SOCK`). Jump hosts never

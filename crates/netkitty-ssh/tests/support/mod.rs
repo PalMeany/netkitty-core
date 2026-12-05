@@ -1239,3 +1239,146 @@ impl FakeAgent {
         }
     }
 }
+
+/// A SOCKS5 or HTTP `CONNECT` proxy on a loopback port, enough for the client. It records
+/// where each connection asked to go.
+#[derive(Clone)]
+pub struct TestProxy {
+    pub port: u16,
+    pub targets: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestProxy {
+    pub async fn socks5(credentials: Option<(&'static str, &'static str)>) -> Self {
+        Self::start(false, credentials).await
+    }
+
+    pub async fn http(credentials: Option<(&'static str, &'static str)>) -> Self {
+        Self::start(true, credentials).await
+    }
+
+    async fn start(http: bool, credentials: Option<(&'static str, &'static str)>) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy = Self {
+            port: listener.local_addr().unwrap().port(),
+            targets: Arc::default(),
+        };
+        let targets = proxy.targets.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let targets = targets.clone();
+                tokio::spawn(async move {
+                    let target = if http {
+                        http_proxy_handshake(client, credentials).await
+                    } else {
+                        socks_proxy_handshake(client, credentials).await
+                    };
+                    if let Some((mut client, target)) = target {
+                        targets.lock().unwrap().push(target.clone());
+                        if let Ok(mut server) = TcpStream::connect(target).await {
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        }
+                    }
+                });
+            }
+        });
+        proxy
+    }
+
+    pub fn targets(&self) -> Vec<String> {
+        self.targets.lock().unwrap().clone()
+    }
+}
+
+/// The proxy's side of SOCKS5. `None` once it has refused the client.
+async fn socks_proxy_handshake(
+    mut client: TcpStream,
+    credentials: Option<(&str, &str)>,
+) -> Option<(TcpStream, String)> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; 2];
+    client.read_exact(&mut header).await.ok()?;
+    let mut methods = vec![0u8; usize::from(header[1])];
+    client.read_exact(&mut methods).await.ok()?;
+    match credentials {
+        None => client.write_all(&[5, 0]).await.ok()?,
+        Some((username, password)) => {
+            if !methods.contains(&2) {
+                client.write_all(&[5, 0xff]).await.ok()?;
+                return None;
+            }
+            client.write_all(&[5, 2]).await.ok()?;
+            let mut version_length = [0u8; 2];
+            client.read_exact(&mut version_length).await.ok()?;
+            let mut user = vec![0u8; usize::from(version_length[1])];
+            client.read_exact(&mut user).await.ok()?;
+            let mut length = [0u8; 1];
+            client.read_exact(&mut length).await.ok()?;
+            let mut pass = vec![0u8; usize::from(length[0])];
+            client.read_exact(&mut pass).await.ok()?;
+            if user != username.as_bytes() || pass != password.as_bytes() {
+                client.write_all(&[1, 1]).await.ok()?;
+                return None;
+            }
+            client.write_all(&[1, 0]).await.ok()?;
+        }
+    }
+    let mut request = [0u8; 4];
+    client.read_exact(&mut request).await.ok()?;
+    let host = match request[3] {
+        1 => {
+            let mut octets = [0u8; 4];
+            client.read_exact(&mut octets).await.ok()?;
+            Ipv4Addr::from(octets).to_string()
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            client.read_exact(&mut length).await.ok()?;
+            let mut name = vec![0u8; usize::from(length[0])];
+            client.read_exact(&mut name).await.ok()?;
+            String::from_utf8(name).ok()?
+        }
+        _ => return None,
+    };
+    let port = client.read_u16().await.ok()?;
+    client
+        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+        .await
+        .ok()?;
+    Some((client, format!("{host}:{port}")))
+}
+
+/// The proxy's side of HTTP `CONNECT`.
+async fn http_proxy_handshake(
+    mut client: TcpStream,
+    credentials: Option<(&str, &str)>,
+) -> Option<(TcpStream, String)> {
+    use tokio::io::AsyncReadExt;
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        client.read_exact(&mut byte).await.ok()?;
+        header.push(byte[0]);
+    }
+    let text = String::from_utf8(header).ok()?;
+    let target = text.lines().next()?.split_whitespace().nth(1)?.to_owned();
+    if let Some((username, password)) = credentials {
+        use base64::Engine;
+        let expected = format!(
+            "Proxy-Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+        );
+        if !text.lines().any(|line| line == expected) {
+            client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .ok()?;
+            return None;
+        }
+    }
+    client
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await
+        .ok()?;
+    Some((client, target))
+}

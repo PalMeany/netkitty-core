@@ -3,8 +3,8 @@
 //! with a prompt to update, and do not offer to edit it.
 
 use netkitty_model::{
-    EnvVar, Group, Host, Identity, ItemData, KnownHost, Map, PortForward, Snippet, SshKey, Value,
-    is_valid_env_name,
+    EnvVar, Group, Host, HostProxy, Identity, ItemData, KnownHost, Map, PortForward, Snippet,
+    SshKey, Value, is_valid_env_name,
 };
 use netkitty_ssh::{EntryKind as SshEntryKind, KeyInfo, PresentedKey, SftpEntry};
 use netkitty_sync::{AccountInfo, ApiDevice, InstanceInfo, Platform, SecurityMode, SyncReport};
@@ -490,6 +490,9 @@ pub struct DirectConnection {
     /// As in [`HostRecord::agent_forwarding`].
     #[uniffi(default)]
     pub agent_forwarding: bool,
+    /// As in [`HostRecord::proxy`].
+    #[uniffi(default)]
+    pub proxy: Option<HostProxyRecord>,
 }
 
 fn parse_id(text: &str) -> Result<Uuid, CoreError> {
@@ -609,8 +612,53 @@ pub struct HostRecord {
     /// Keep any other value as it is: a newer version wrote it.
     #[uniffi(default)]
     pub backspace: Option<String>,
+    /// The proxy the connection goes through. With jump hosts it carries the connection
+    /// to the first one; if this host has none, the first jump host's own proxy is used.
+    #[uniffi(default)]
+    pub proxy: Option<HostProxyRecord>,
     pub read_only: bool,
     pub extra_json: String,
+}
+
+/// A host's proxy. `password` is a secret, kept in the vault like an identity's password.
+#[derive(Clone, uniffi::Record)]
+pub struct HostProxyRecord {
+    /// `socks5` (SOCKS5, with username and password auth when `username` is set) or
+    /// `http` (HTTP `CONNECT`, with Basic auth when `username` is set). Keep any other
+    /// value as it is: a newer version wrote it, and connecting fails until an update.
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    #[uniffi(default)]
+    pub username: Option<String>,
+    #[uniffi(default)]
+    pub password: Option<String>,
+    #[uniffi(default)]
+    pub extra_json: String,
+}
+
+impl HostProxyRecord {
+    fn from_model(value: &HostProxy) -> Self {
+        Self {
+            kind: value.kind.clone(),
+            host: value.host.clone(),
+            port: value.port,
+            username: value.username.clone(),
+            password: value.password.clone(),
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    pub(crate) fn to_model(&self) -> Result<HostProxy, CoreError> {
+        Ok(HostProxy {
+            kind: self.kind.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            password: self.password.clone(),
+            extra: json_to_extra(&self.extra_json)?,
+        })
+    }
 }
 
 /// One environment variable of a host.
@@ -667,6 +715,7 @@ impl HostRecord {
             env: value.env.iter().map(HostEnvVar::from_model).collect(),
             charset: value.charset.clone(),
             backspace: value.backspace.clone(),
+            proxy: value.proxy.as_deref().map(HostProxyRecord::from_model),
             read_only: meta.read_only,
             extra_json: extra_to_json(&value.extra),
         }
@@ -692,6 +741,11 @@ impl HostRecord {
                 .collect::<Result<_, _>>()?,
             charset: self.charset.clone(),
             backspace: self.backspace.clone(),
+            proxy: self
+                .proxy
+                .as_ref()
+                .map(|proxy| proxy.to_model().map(Box::new))
+                .transpose()?,
             extra: json_to_extra(&self.extra_json)?,
         }))
     }

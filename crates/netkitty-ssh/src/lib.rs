@@ -14,6 +14,7 @@ mod handler;
 mod keys;
 mod known_hosts;
 mod log;
+mod proxy;
 mod session;
 mod sftp;
 mod shell;
@@ -29,6 +30,7 @@ pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey, same_host,
 };
 pub use log::{LogEntry, LogLevel};
+pub use proxy::{ProxyKind, ProxyOptions};
 pub use session::{
     ConnectOptions, DEFAULT_KEEPALIVE_SECS, JumpHost, MAX_JUMP_HOSTS, Session, connect,
 };

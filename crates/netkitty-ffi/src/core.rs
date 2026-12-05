@@ -6,10 +6,10 @@ use futures::channel::oneshot;
 use netkitty_crypto::{
     AccountKey, KdfParams, KdfPin, RecoveryCode, SecretKey, check_password_strength, random_uuid,
 };
-use netkitty_model::{Item, ItemData, KnownHost, PortForward, Visibility};
+use netkitty_model::{HostProxy, Item, ItemData, KnownHost, PortForward, ProxyKind, Visibility};
 use netkitty_ssh::{
     CancelToken, ConnectOptions, Credentials, JumpHost, KeyCredential, KnownHosts, MAX_JUMP_HOSTS,
-    PresentedKey, connect, generate_ed25519, inspect_private_key, same_host,
+    PresentedKey, ProxyOptions, connect, generate_ed25519, inspect_private_key, same_host,
 };
 use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
@@ -565,8 +565,18 @@ impl Inner {
         Ok(route)
     }
 
-    fn jump_hosts(&self, ids: &[Uuid], seen: &mut Vec<Uuid>) -> Result<Vec<JumpHost>, CoreError> {
-        self.jump_route(ids, seen)?
+    /// The jump hosts of a route, and the first one's own proxy, which is the one to use
+    /// when the destination has none.
+    fn jump_hosts(
+        &self,
+        ids: &[Uuid],
+        seen: &mut Vec<Uuid>,
+    ) -> Result<(Vec<JumpHost>, Option<HostProxy>), CoreError> {
+        let route = self.jump_route(ids, seen)?;
+        let first_proxy = route
+            .first()
+            .and_then(|(_, host)| host.proxy.as_deref().cloned());
+        let jumps = route
             .into_iter()
             .map(|(_, host)| {
                 let (username, credentials) =
@@ -579,7 +589,8 @@ impl Inner {
                 jump.keepalive_secs = host.keepalive_secs;
                 Ok(jump)
             })
-            .collect()
+            .collect::<Result<_, CoreError>>()?;
+        Ok((jumps, first_proxy))
     }
 
     fn connect_options(&self, host_id: Uuid) -> Result<ConnectOptions, CoreError> {
@@ -595,7 +606,14 @@ impl Inner {
             .iter()
             .map(|var| (var.name.clone(), var.value.clone()))
             .collect();
-        options.jump_hosts = self.jump_hosts(&host.jump_host_ids, &mut vec![host_id])?;
+        let (jumps, first_proxy) = self.jump_hosts(&host.jump_host_ids, &mut vec![host_id])?;
+        options.jump_hosts = jumps;
+        options.proxy = host
+            .proxy
+            .as_deref()
+            .or(first_proxy.as_ref())
+            .map(proxy_options)
+            .transpose()?;
         if host.agent_forwarding {
             options.agent_forwarding = true;
             options.agent_socket = self.agent_socket();
@@ -633,6 +651,29 @@ impl Inner {
             })
             .ok_or(CoreError::NotFound)
     }
+}
+
+/// The proxy to dial through, from a host's settings.
+fn proxy_options(proxy: &HostProxy) -> Result<ProxyOptions, CoreError> {
+    let kind = match proxy.proxy_kind() {
+        Some(ProxyKind::Socks5) => netkitty_ssh::ProxyKind::Socks5,
+        Some(ProxyKind::Http) => netkitty_ssh::ProxyKind::HttpConnect,
+        None => {
+            return Err(CoreError::ProxyFailed {
+                reason: format!(
+                    "the proxy type {:?} needs a newer version of the app",
+                    proxy.kind
+                ),
+            });
+        }
+    };
+    Ok(ProxyOptions {
+        kind,
+        host: proxy.host.clone(),
+        port: proxy.port,
+        username: proxy.username.clone().filter(|name| !name.is_empty()),
+        password: proxy.password.clone().map(Zeroizing::new),
+    })
 }
 
 /// Known hosts live in the vault, so a key accepted here is trusted on every device.
@@ -1949,7 +1990,18 @@ impl NetKittyCore {
             let mut options =
                 ConnectOptions::new(details.host, details.port, details.username, credentials);
             options.keepalive_secs = details.keepalive_secs;
-            options.jump_hosts = inner.jump_hosts(&jump_ids, &mut Vec::new())?;
+            let (jumps, first_proxy) = inner.jump_hosts(&jump_ids, &mut Vec::new())?;
+            options.jump_hosts = jumps;
+            let proxy = details
+                .proxy
+                .as_ref()
+                .map(crate::HostProxyRecord::to_model)
+                .transpose()?;
+            options.proxy = proxy
+                .as_ref()
+                .or(first_proxy.as_ref())
+                .map(proxy_options)
+                .transpose()?;
             if details.agent_forwarding {
                 options.agent_forwarding = true;
                 options.agent_socket = inner.agent_socket();

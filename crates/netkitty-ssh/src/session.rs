@@ -16,6 +16,7 @@ use crate::cancel::{AttemptStream, CancelToken, HandshakeClock};
 use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
 use crate::known_hosts::{HostKeyVerifier, KnownHosts, normalize_host};
 use crate::log::{ConnectionLog, LogEntry};
+use crate::proxy::{self, ProxyOptions};
 use crate::{Result, SshError};
 
 /// Used when a host sets no `keepalive_secs`.
@@ -84,6 +85,9 @@ pub struct ConnectOptions {
     pub agent_forwarding: bool,
     /// The local agent's Unix socket, usually `SSH_AUTH_SOCK`.
     pub agent_socket: Option<PathBuf>,
+    /// The proxy that carries the connection to the first hop: the first jump host, or
+    /// the destination when there is none.
+    pub proxy: Option<ProxyOptions>,
 }
 
 /// Environment values may hold tokens, so only their names are shown.
@@ -101,6 +105,7 @@ impl fmt::Debug for ConnectOptions {
             .field("jump_hosts", &self.jump_hosts)
             .field("agent_forwarding", &self.agent_forwarding)
             .field("agent_socket", &self.agent_socket)
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -125,6 +130,7 @@ impl ConnectOptions {
             jump_hosts: Vec::new(),
             agent_forwarding: false,
             agent_socket: None,
+            proxy: None,
         }
     }
 }
@@ -350,8 +356,21 @@ impl Route<'_> {
     }
 }
 
-/// The TCP connection to the first hop.
-async fn open_socket(host: &str, port: u16) -> Result<TcpStream> {
+/// The TCP connection to the first hop, through the proxy if there is one.
+async fn open_socket(
+    host: &str,
+    port: u16,
+    proxy: Option<&ProxyOptions>,
+    log: &ConnectionLog,
+) -> Result<TcpStream> {
+    if let Some(proxy) = proxy {
+        let socket = proxy::dial(proxy, host, port).await?;
+        log.info(format!(
+            "Reached {host}:{port} through the {} proxy {}:{}",
+            proxy.kind, proxy.host, proxy.port
+        ));
+        return Ok(socket);
+    }
     let socket = TcpStream::connect((host, port))
         .await
         .map_err(|error| SshError::Connect(error.to_string()))?;
@@ -429,7 +448,12 @@ async fn establish(
             None => {
                 let socket = tokio::select! {
                     () = clock.expired(CONNECT_TIMEOUT) => Err(SshError::ConnectTimeout),
-                    socket = open_socket(&place.host, place.port) => socket,
+                    socket = open_socket(
+                        &place.host,
+                        place.port,
+                        options.proxy.as_ref(),
+                        &route.log,
+                    ) => socket,
                 };
                 let socket = socket.map_err(|error| place.blame(error))?;
                 route.log.info(format!("Connected to {described}"));

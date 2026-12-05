@@ -1167,6 +1167,45 @@ async fn secrets_stay_out_of_listings_and_survive_an_edit() {
 }
 
 #[wasm_bindgen_test]
+async fn a_hosts_proxy_password_is_a_secret_too() {
+    let fake = FakeServer::new();
+    let web = client(&fake, "web");
+    web.prepare_registration(
+        "proxy-secrets@example.com".to_owned(),
+        PASSWORD.to_owned(),
+        "password".to_owned(),
+        None,
+    )
+    .unwrap();
+    web.complete_registration().await.unwrap();
+    let data = js(json!({
+        "label": "web", "address": "h", "port": 22,
+        "proxy": { "kind": "socks5", "host": "p", "port": 1080, "username": "u", "password": "PROXYPW" },
+    }));
+    let id = web.create_item("host".to_owned(), data).unwrap();
+    let listed = String::from(JSON::stringify(&web.items(None, None).unwrap()).unwrap());
+    assert!(!listed.contains("PROXYPW"));
+    let plain = json_of(&web.get_item(id.clone(), None).unwrap());
+    assert_eq!(plain["secrets"], json!(["proxy.password"]));
+    assert_eq!(plain["data"]["proxy"]["username"], "u");
+    assert_eq!(plain["data"]["proxy"].get("password"), None);
+
+    let mut edited = plain["data"].clone();
+    edited["proxy"]["port"] = json!(1081);
+    web.update_item(id.clone(), js(edited)).unwrap();
+    let full = json_of(&web.get_item(id.clone(), Some(true)).unwrap());
+    assert_eq!(full["data"]["proxy"]["password"], "PROXYPW");
+    assert_eq!(full["data"]["proxy"]["port"], 1081);
+
+    let mut removed = full["data"].clone();
+    removed.as_object_mut().unwrap().remove("proxy");
+    web.update_item(id.clone(), js(removed)).unwrap();
+    let full = json_of(&web.get_item(id, Some(true)).unwrap());
+    assert_eq!(full["data"].get("proxy"), None);
+    assert_eq!(full["secrets"], json!([]));
+}
+
+#[wasm_bindgen_test]
 async fn a_write_blocks_lock_until_it_is_exported_or_pushed() {
     let fake = FakeServer::new();
     let web = client(&fake, "web");

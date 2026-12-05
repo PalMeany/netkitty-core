@@ -1,8 +1,8 @@
 use netkitty_crypto::{CryptoError, VaultKey};
 use netkitty_model::{
     Backspace, CURRENT_SCHEMA, Group, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, KnownHost,
-    ModelError, PortForward, SshKey, VaultMeta, Visibility, is_valid_env_name, open_item,
-    seal_item,
+    ModelError, PortForward, ProxyKind, SshKey, VaultMeta, Visibility, is_valid_env_name,
+    open_item, seal_item,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -40,6 +40,10 @@ fn samples() -> Vec<(&'static str, Value)> {
                 "jump_host_ids": [REF], "agent_forwarding": true, "startup_snippet_id": REF,
                 "env": [{ "name": "LANG", "value": "ru_RU.KOI8-R" }, { "name": "TZ", "value": "UTC" }],
                 "charset": "KOI8-R", "backspace": "ctrl_h",
+                "proxy": {
+                    "kind": "socks5", "host": "proxy.example", "port": 1080,
+                    "username": "u", "password": "proxy-secret",
+                },
             }),
         ),
         (
@@ -189,6 +193,31 @@ fn a_host_from_before_env_charset_and_backspace_saves_unchanged() {
 }
 
 #[test]
+fn proxy_kinds_and_unknown_fields_inside_the_proxy() {
+    let document = wrap(
+        "host",
+        json!({
+            "label": "x", "address": "y", "port": 22, "tags": [], "jump_host_ids": [],
+            "agent_forwarding": false,
+            "proxy": { "kind": "socks6", "host": "p", "port": 1, "future": [1, 2] },
+        }),
+    );
+    let item = parse(&document);
+    let Some(ItemData::Host(host)) = item.typed().unwrap() else {
+        panic!("expected a host");
+    };
+    let proxy = host.proxy.as_ref().unwrap();
+    assert_eq!(proxy.proxy_kind(), None, "a kind from a newer version");
+    assert!(proxy.username.is_none() && proxy.password.is_none());
+    let saved = item
+        .with_data(&ItemData::Host(host), item.hlc.clone())
+        .unwrap();
+    assert_eq!(reencode(&saved), document);
+    assert_eq!(ProxyKind::parse("http"), Some(ProxyKind::Http));
+    assert_eq!(ProxyKind::Socks5.as_str(), "socks5");
+}
+
+#[test]
 fn env_names_follow_the_shell_rule() {
     for good in ["LANG", "_", "_x1", "LC_ALL", "a"] {
         assert!(is_valid_env_name(good), "{good}");
@@ -308,8 +337,17 @@ fn debug_output_never_contains_item_contents() {
     let item = Item::new(&data, Hlc::new(1, 0, "d")).unwrap();
     assert!(!format!("{data:?}").contains(secret));
     assert!(!format!("{item:?}").contains(secret));
-    let host = Host::new(secret, secret);
+    let mut host = Host::new(secret, secret);
+    host.proxy = Some(Box::new(netkitty_model::HostProxy {
+        kind: "http".to_owned(),
+        host: secret.to_owned(),
+        port: 1,
+        username: Some(secret.to_owned()),
+        password: Some(secret.to_owned()),
+        extra: Default::default(),
+    }));
     assert!(!format!("{host:?}").contains(secret));
+    assert!(!format!("{:?}", host.proxy).contains(secret));
 }
 
 #[test]

@@ -115,6 +115,7 @@ fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
         env: vec![],
         charset: None,
         backspace: None,
+        proxy: None,
         read_only: false,
         extra_json: String::new(),
     }
@@ -2691,6 +2692,7 @@ async fn quick_connect_needs_no_saved_secret() {
         keepalive_secs: None,
         jump_host_ids: vec![],
         agent_forwarding: false,
+        proxy: None,
     };
 
     let connection = app
@@ -2717,6 +2719,7 @@ fn direct_to(port: u16) -> DirectConnection {
         keepalive_secs: None,
         jump_host_ids: vec![],
         agent_forwarding: false,
+        proxy: None,
     }
 }
 

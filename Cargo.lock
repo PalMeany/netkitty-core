@@ -1841,6 +1841,7 @@ name = "netkitty-ffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "futures",
  "netkitty-crypto",
  "netkitty-model",
@@ -1876,6 +1877,7 @@ name = "netkitty-ssh"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "futures",
  "getrandom 0.4.3",
  "netkitty-model",

@@ -113,6 +113,10 @@ pub enum CoreError {
         port: u16,
         reason: String,
     },
+    /// The proxy could not be reached, refused the username or password, could not
+    /// connect on, or is of a type this version does not know.
+    #[error("proxy error: {reason}")]
+    ProxyFailed { reason: String },
     /// The host's jump hosts cannot form a route: one is missing or has no identity, one
     /// appears twice so the route loops, or there are more than 8.
     #[error("the jump hosts cannot be used: {reason}")]
@@ -264,6 +268,7 @@ impl From<SshError> for CoreError {
                 reason: error.to_string(),
             },
             SshError::JumpChain(reason) => Self::JumpChainInvalid { reason },
+            SshError::Proxy(reason) => Self::ProxyFailed { reason },
             other => Self::Ssh {
                 reason: other.to_string(),
             },

@@ -70,6 +70,7 @@ fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
         env: vec![],
         charset: None,
         backspace: None,
+        proxy: None,
         read_only: false,
         extra_json: String::new(),
     }
@@ -302,6 +303,7 @@ async fn a_saved_host_is_reached_through_its_jump_hosts() {
                 keepalive_secs: None,
                 jump_host_ids: vec![second_id.clone()],
                 agent_forwarding: false,
+                proxy: None,
             },
             Arc::new(Verifier::default()),
             Arc::new(Asker::default()),
@@ -379,6 +381,7 @@ async fn routes_that_cannot_work_are_refused_before_dialling() {
                 keepalive_secs: None,
                 jump_host_ids: vec!["not a uuid".to_owned()],
                 agent_forwarding: false,
+                proxy: None,
             },
             Arc::new(Verifier::default()),
             Arc::new(Asker::default()),
@@ -460,4 +463,101 @@ async fn agent_forwarding_follows_the_host_setting() {
         server.observed().agent_replies,
         [Ok(ssh_support::FakeAgent::ANSWER.to_vec())]
     );
+}
+
+fn proxy(kind: &str, port: u16, credentials: Option<(&str, &str)>) -> HostProxyRecord {
+    HostProxyRecord {
+        kind: kind.to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port,
+        username: credentials.map(|(username, _)| username.to_owned()),
+        password: credentials.map(|(_, password)| password.to_owned()),
+        extra_json: String::new(),
+    }
+}
+
+fn proxy_error(result: Result<Arc<SshConnection>, CoreError>) -> String {
+    match result {
+        Err(CoreError::ProxyFailed { reason }) => reason,
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("connected"),
+    }
+}
+
+#[tokio::test]
+async fn a_hosts_proxy_is_saved_with_its_password_and_used() {
+    let app = local_app().await;
+    let server = TestServer::start("host_a").await;
+    let http = ssh_support::TestProxy::http(Some(("me", "proxy-secret"))).await;
+    let id = saved_host(&app, "proxied", &server);
+    let mut host = find_host(&app, &id);
+    host.proxy = Some(proxy("http", http.port, Some(("me", "proxy-secret"))));
+    app.core.save_host(host).unwrap();
+    let saved = find_host(&app, &id).proxy.unwrap();
+    assert_eq!(
+        (saved.kind.as_str(), saved.password.as_deref()),
+        ("http", Some("proxy-secret"))
+    );
+
+    let connection = connect(&app, &id).await.unwrap();
+    assert_eq!(http.targets(), [server.address.to_string()]);
+    assert!(
+        connection.connection_log()[0]
+            .message
+            .contains("through the HTTP proxy")
+    );
+    connection.close().await.unwrap();
+
+    let mut host = find_host(&app, &id);
+    host.proxy = Some(proxy("http", http.port, Some(("me", "wrong"))));
+    app.core.save_host(host).unwrap();
+    let reason = proxy_error(connect(&app, &id).await);
+    assert!(
+        reason.contains("rejected") && !reason.contains("wrong"),
+        "{reason}"
+    );
+
+    // A kind from a newer version is kept, and connecting says an update is needed.
+    let mut host = find_host(&app, &id);
+    host.proxy = Some(proxy("socks6", http.port, None));
+    app.core.save_host(host).unwrap();
+    assert_eq!(find_host(&app, &id).proxy.unwrap().kind, "socks6");
+    assert!(proxy_error(connect(&app, &id).await).contains("newer version"));
+}
+
+#[tokio::test]
+async fn with_jump_hosts_the_proxy_reaches_the_first_one() {
+    let app = local_app().await;
+    let jump = TestServer::start("host_a").await;
+    let target = TestServer::start("host_b").await;
+    let socks = ssh_support::TestProxy::socks5(None).await;
+    let jump_id = saved_host(&app, "bastion", &jump);
+    let target_id = saved_host(&app, "target", &target);
+    with_jumps(&app, &target_id, &[&jump_id]);
+
+    // The bastion's own proxy, since the target has none.
+    let mut bastion = find_host(&app, &jump_id);
+    bastion.proxy = Some(proxy("socks5", socks.port, None));
+    app.core.save_host(bastion).unwrap();
+    connect(&app, &target_id)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    assert_eq!(socks.targets(), [jump.address.to_string()]);
+
+    // The target's own proxy wins, and still only carries the first hop.
+    let other = ssh_support::TestProxy::socks5(None).await;
+    let mut host = find_host(&app, &target_id);
+    host.proxy = Some(proxy("socks5", other.port, None));
+    app.core.save_host(host).unwrap();
+    connect(&app, &target_id)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    assert_eq!(other.targets(), [jump.address.to_string()]);
+    assert_eq!(socks.targets().len(), 1);
 }

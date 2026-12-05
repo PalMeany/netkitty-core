@@ -214,13 +214,56 @@ fn credentials(issued: &IssuedSecrets) -> JsValue {
     to_js(&value).unwrap_or(JsValue::NULL)
 }
 
+/// A `data` field that holds a secret: the name `secrets` lists it under, and where it is.
+struct SecretField {
+    name: &'static str,
+    path: &'static [&'static str],
+}
+
 /// `data` fields that hold secrets, for each kind that has them.
-fn secret_fields(kind: &str) -> &'static [&'static str] {
+fn secret_fields(kind: &str) -> &'static [SecretField] {
+    const SSH_KEY: &[SecretField] = &[
+        SecretField {
+            name: "private_openssh",
+            path: &["private_openssh"],
+        },
+        SecretField {
+            name: "passphrase",
+            path: &["passphrase"],
+        },
+    ];
+    const IDENTITY: &[SecretField] = &[SecretField {
+        name: "password",
+        path: &["password"],
+    }];
+    const HOST: &[SecretField] = &[SecretField {
+        name: "proxy.password",
+        path: &["proxy", "password"],
+    }];
     match kind {
-        "ssh_key" => &["private_openssh", "passphrase"],
-        "identity" => &["password"],
+        "ssh_key" => SSH_KEY,
+        "identity" => IDENTITY,
+        "host" => HOST,
         _ => &[],
     }
+}
+
+fn value_at<'a>(data: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
+    path.iter()
+        .try_fold(data, |value, key| value.get(*key))
+        .filter(|value| !value.is_null())
+}
+
+/// The object holding the last key of `path`, if every object on the way is there.
+fn parent_at<'a>(
+    data: &'a mut serde_json::Value,
+    path: &[&str],
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let (_, parents) = path.split_last()?;
+    parents
+        .iter()
+        .try_fold(data, |value, key| value.get_mut(*key))?
+        .as_object_mut()
 }
 
 /// `data` as it may reach JS, and the names of the secret fields the item holds. The names
@@ -229,16 +272,24 @@ fn visible_data(item: &Item, include_secrets: bool) -> (serde_json::Value, Vec<&
     let fields = secret_fields(&item.kind);
     let held = fields
         .iter()
-        .copied()
-        .filter(|field| item.data.get(*field).is_some_and(|value| !value.is_null()))
+        .filter(|field| value_at(&item.data, field.path).is_some())
+        .map(|field| field.name)
         .collect();
     let mut data = item.data.clone();
-    if !include_secrets && let Some(data) = data.as_object_mut() {
+    if !include_secrets {
         for field in fields {
-            data.remove(*field);
+            if let (Some(parent), Some(last)) =
+                (parent_at(&mut data, field.path), field.path.last())
+            {
+                parent.remove(*last);
+            }
         }
     }
     (data, held)
+}
+
+fn pointer(path: &[&str]) -> String {
+    path.iter().map(|key| format!("/{key}")).collect()
 }
 
 fn item_to_js(id: &Uuid, item: &Item, include_secrets: bool) -> Result<JsValue, JsValue> {
@@ -997,9 +1048,10 @@ impl NetKittyClient {
     /// `readOnly` items came from a newer version, so show them with a prompt to update.
     /// Unknown kinds and deletions never appear.
     ///
-    /// `data` leaves out private keys, their passphrases and identity passwords unless
-    /// `include_secrets` is set, so that listing a vault does not put them in JS. `secrets`
-    /// names those of them that are saved, as in `["password"]`, either way. It says nothing
+    /// `data` leaves out private keys, their passphrases, identity passwords and host proxy
+    /// passwords unless `include_secrets` is set, so that listing a vault does not put them
+    /// in JS. `secrets` names those of them that are saved, as in `["password"]` or
+    /// `["proxy.password"]`, either way. It says nothing
     /// about a value, not even its length.
     pub fn items(
         &self,
@@ -1078,12 +1130,19 @@ impl NetKittyClient {
             .get(&id)
             .ok_or_else(|| coded("not_found", "no such item"))?;
         let kind = current.kind.clone();
-        if let Some(fields) = value.as_object_mut() {
-            for field in secret_fields(&kind) {
-                if let (false, Some(kept)) = (fields.contains_key(*field), current.data.get(*field))
-                {
-                    fields.insert((*field).to_owned(), kept.clone());
-                }
+        for field in secret_fields(&kind) {
+            let (Some(last), Some(kept)) = (
+                field.path.last(),
+                current.data.pointer(&pointer(field.path)),
+            ) else {
+                continue;
+            };
+            // Only where the object that held it is still there: a removed proxy takes its
+            // password with it.
+            if let Some(parent) = parent_at(&mut value, field.path)
+                && !parent.contains_key(*last)
+            {
+                parent.insert((*last).to_owned(), kept.clone());
             }
         }
         let typed = ItemData::from_parts(&kind, &value).map_err(from_model)?;

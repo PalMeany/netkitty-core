@@ -537,3 +537,43 @@ async fn real_openssh_agent_forwarding() {
     );
     session.close().await.unwrap();
 }
+
+/// An authenticated SOCKS5 proxy carries the connection to a real jump host, which reaches
+/// a second real sshd.
+#[tokio::test]
+async fn real_openssh_through_a_proxy_and_a_jump_host() {
+    let Some(binary) = sshd_binary("real_openssh_through_a_proxy_and_a_jump_host") else {
+        return;
+    };
+    let jump = start_sshd(&binary, "");
+    let target = start_sshd(&binary, "");
+    let socks = support::TestProxy::socks5(Some(("proxy-user", "proxy-pass"))).await;
+    let user = std::env::var("USER").expect("USER");
+    let mut options = options(&target, saved_key(&fixture("id_ed25519"), None));
+    options.jump_hosts = vec![netkitty_ssh::JumpHost::new(
+        "127.0.0.1",
+        jump.port,
+        user,
+        saved_key(&fixture("id_ed25519"), None),
+    )];
+    options.proxy = Some(netkitty_ssh::ProxyOptions {
+        kind: netkitty_ssh::ProxyKind::Socks5,
+        host: "127.0.0.1".to_owned(),
+        port: socks.port,
+        username: Some("proxy-user".to_owned()),
+        password: Some(zeroize::Zeroizing::new("proxy-pass".to_owned())),
+    });
+    let session = sign_in(options, &Typist::silent()).await.expect("connect");
+    assert_eq!(socks.targets(), [format!("127.0.0.1:{}", jump.port)]);
+    let mut shell = session.open_shell(&PtyOptions::new(80, 24)).await.unwrap();
+    shell
+        .write(b"echo \"marker-${SSH_CONNECTION##* }-$((40+2))\"\n")
+        .await
+        .unwrap();
+    let output = read_until(&mut shell, "-42").await;
+    assert!(
+        output.contains(&format!("marker-{}-42", target.port)),
+        "{output}"
+    );
+    session.close().await.unwrap();
+}

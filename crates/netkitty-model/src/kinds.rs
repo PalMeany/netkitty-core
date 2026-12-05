@@ -85,8 +85,68 @@ pub struct Host {
     /// string so that a mode added later round-trips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backspace: Option<String>,
+    /// The proxy the connection goes through. With jump hosts, it carries the connection
+    /// to the first one.
+    /// Boxed, so that a host stays small next to the other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Box<HostProxy>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A host's proxy. The password is a secret like an identity's, kept only inside the
+/// encrypted item and wiped on drop.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostProxy {
+    /// `socks5` or `http`, see [`ProxyKind`]. Kept as a string so that a kind added later
+    /// round-trips.
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Drop for HostProxy {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl HostProxy {
+    pub fn proxy_kind(&self) -> Option<ProxyKind> {
+        ProxyKind::parse(&self.kind)
+    }
+}
+
+/// How a proxy is spoken to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyKind {
+    /// SOCKS5 (RFC 1928), with username and password (RFC 1929) when a username is set.
+    Socks5,
+    /// HTTP `CONNECT`, with Basic authentication when a username is set.
+    Http,
+}
+
+impl ProxyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "socks5" => Some(Self::Socks5),
+            "http" => Some(Self::Http),
+            _ => None,
+        }
+    }
 }
 
 /// One environment variable of a host.
@@ -170,6 +230,7 @@ impl Host {
             env: Vec::new(),
             charset: None,
             backspace: None,
+            proxy: None,
             extra: Map::new(),
         }
     }
@@ -304,6 +365,7 @@ redacted_debug!(
     Group,
     Host,
     EnvVar,
+    HostProxy,
     Identity,
     SshKey,
     KnownHost,

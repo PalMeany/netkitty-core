@@ -37,6 +37,7 @@ uuid = "1.29.0"
 zeroize = "1.9.1"
 
 [dev-dependencies]
+base64 = "0.23.1"
 netkitty-sync = { version = "0.1.0", path = "../netkitty-sync", features = ["native", "sqlite", "testing"] }
 russh = "0.65.0"
 russh-sftp = "3.0.1"
