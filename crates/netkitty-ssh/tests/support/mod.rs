@@ -817,12 +817,17 @@ impl russh_sftp::server::Handler for SftpServer {
         pflags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        use std::os::unix::fs::OpenOptionsExt;
         let path = self.resolve(&filename);
+        #[allow(unused_mut)]
         let mut options = std::fs::OpenOptions::from(pflags);
+        // Windows files have no mode bits; the server there ignores them.
+        #[cfg(unix)]
         if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::OpenOptionsExt;
             options.mode(mode);
         }
+        #[cfg(not(unix))]
+        let _ = attrs;
         let file = options.open(path).map_err(|_| StatusCode::NoSuchFile)?;
         let handle = self.handle();
         self.files.insert(handle.clone(), file);
@@ -901,11 +906,14 @@ impl russh_sftp::server::Handler for SftpServer {
         path: String,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
             let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
             std::fs::set_permissions(self.resolve(&path), permissions).map_err(io_status)?;
         }
+        #[cfg(not(unix))]
+        let _ = (path, attrs);
         Ok(ok(id))
     }
 
