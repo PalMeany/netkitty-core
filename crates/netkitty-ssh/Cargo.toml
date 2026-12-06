@@ -27,10 +27,12 @@ ctap-hid-fido2 = { version = "3.6.1", optional = true }
 
 [features]
 default = []
-# Listing and opening serial ports, through the serialport crate. macOS and Linux.
+# Listing and opening serial ports, through the serialport crate. macOS, Linux and
+# Windows (COM ports).
 serial = ["dep:serialport"]
 # Signing with FIDO2 security keys over USB HID, through ctap-hid-fido2. macOS and Linux;
-# elsewhere the feature compiles to nothing.
+# elsewhere the feature compiles to nothing. On Windows raw HID access to a FIDO device
+# needs an elevated process; apps are meant to use webauthn.dll instead (not done).
 fido2 = ["dep:ctap-hid-fido2"]
 
 [lints]
