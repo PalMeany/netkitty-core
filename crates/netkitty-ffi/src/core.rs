@@ -42,6 +42,7 @@ use crate::{
     ServerInfo, SnippetRecord, SshCertificateFacts, SshConfigParse, SshKeyFacts, SshKeyRecord,
     SshKeyType, SyncSummary, TelnetConnection, TerminalDelegate,
 };
+use crate::{MoshBootstrap, MoshClientLaunch, ProcessEnvVar};
 
 /// The API client and engine for one server URL.
 struct Remote {
@@ -657,6 +658,46 @@ impl Inner {
             })
             .ok_or(CoreError::NotFound)
     }
+}
+
+/// The local `mosh-client`, if one is installed: in `PATH`, or where Homebrew, MacPorts
+/// or Nix put it, since an app started from the Finder has a short `PATH`.
+#[uniffi::export]
+pub fn find_mosh_client() -> Option<String> {
+    let path = std::env::var("PATH").ok();
+    netkitty_ssh::find_mosh_client(path.as_deref())
+        .map(|found| found.to_string_lossy().into_owned())
+}
+
+/// How to run `mosh-client` for `bootstrap`: `client_path`, or the one
+/// [`find_mosh_client`] finds, with the host's address and port as arguments, and
+/// `MOSH_KEY` and a UTF-8 `LANG` (`lang`, or `en_US.UTF-8`) in the environment, which
+/// `mosh-client` needs. Start it in a PTY with `TERM` set as for any terminal, within a
+/// minute of `start_mosh`. Fails with [`CoreError::NotFound`] when there is no client.
+#[uniffi::export]
+pub fn mosh_client_launch(
+    bootstrap: MoshBootstrap,
+    client_path: Option<String>,
+    lang: Option<String>,
+) -> Result<MoshClientLaunch, CoreError> {
+    let program = client_path
+        .filter(|path| !path.is_empty())
+        .or_else(find_mosh_client)
+        .ok_or(CoreError::NotFound)?;
+    Ok(MoshClientLaunch {
+        program,
+        arguments: vec![bootstrap.ip, bootstrap.port.to_string()],
+        environment: vec![
+            ProcessEnvVar {
+                name: "MOSH_KEY".to_owned(),
+                value: bootstrap.key,
+            },
+            ProcessEnvVar {
+                name: "LANG".to_owned(),
+                value: lang.unwrap_or_else(|| netkitty_ssh::DEFAULT_MOSH_LANG.to_owned()),
+            },
+        ],
+    })
 }
 
 /// The serial ports on this machine, for picking a device. It only lists them: nothing is
@@ -2269,6 +2310,10 @@ impl NetKittyCore {
             }
             let host_id = parse_item_id(&host_id)?;
             let options = inner.connect_options(host_id)?;
+            let mosh_server = match inner.typed_item(host_id) {
+                Some(ItemData::Host(host)) => host.mosh_server.clone(),
+                _ => None,
+            };
             let saved: SavedForwards = {
                 let inner = inner.clone();
                 Box::new(move |id| inner.saved_forward(host_id, id))
@@ -2276,7 +2321,7 @@ impl NetKittyCore {
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;
-            Ok(Arc::new(SshConnection::new(session, saved)))
+            Ok(Arc::new(SshConnection::new(session, saved, mosh_server)))
         })
         .await
     }
@@ -2331,7 +2376,7 @@ impl NetKittyCore {
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;
             let no_saved_host: SavedForwards = Box::new(|_| Err(CoreError::NotFound));
-            Ok(Arc::new(SshConnection::new(session, no_saved_host)))
+            Ok(Arc::new(SshConnection::new(session, no_saved_host, None)))
         })
         .await
     }

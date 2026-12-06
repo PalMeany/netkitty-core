@@ -697,6 +697,10 @@ pub struct HostRecord {
     /// The Telnet port. `None` means 23. `port` stays the SSH port.
     #[uniffi(default)]
     pub telnet_port: Option<u16>,
+    /// The command that starts `mosh-server` on the host, for `mosh`. `None` runs
+    /// `mosh-server` from the host's `PATH`.
+    #[uniffi(default)]
+    pub mosh_server: Option<String>,
     pub read_only: bool,
     pub extra_json: String,
 }
@@ -799,6 +803,7 @@ impl HostRecord {
             proxy: value.proxy.as_deref().map(HostProxyRecord::from_model),
             protocol: value.protocol.clone(),
             telnet_port: value.telnet_port,
+            mosh_server: value.mosh_server.clone(),
             read_only: meta.read_only,
             extra_json: extra_to_json(&value.extra),
         }
@@ -831,6 +836,10 @@ impl HostRecord {
                 .transpose()?,
             protocol: self.protocol.clone().filter(|text| !text.is_empty()),
             telnet_port: self.telnet_port,
+            mosh_server: self
+                .mosh_server
+                .clone()
+                .filter(|text| !text.trim().is_empty()),
             extra: json_to_extra(&self.extra_json)?,
         }))
     }
@@ -1404,4 +1413,46 @@ impl From<netkitty_ssh::SerialPortInfo> for SerialPortRecord {
             product: info.product,
         }
     }
+}
+
+/// How to start `mosh-server`. Every field may be left out.
+#[derive(Clone, Default, uniffi::Record)]
+pub struct MoshStartOptions {
+    /// Overrides the host's `mosh_server` for this start.
+    #[uniffi(default)]
+    pub server_command: Option<String>,
+    /// The host's `LANG`, such as `en_US.UTF-8`, the default. It must be a UTF-8 locale
+    /// the host has.
+    #[uniffi(default)]
+    pub lang: Option<String>,
+    /// A UDP port or range for the server, such as `60001` or `60000:60010`. `None` lets
+    /// it pick from 60000 to 61000.
+    #[uniffi(default)]
+    pub port_range: Option<String>,
+}
+
+/// Where a Mosh session waits. `key` is a secret: pass it to `mosh-client` only in the
+/// `MOSH_KEY` environment variable, never on its command line, and do not log or keep it.
+#[derive(Clone, uniffi::Record)]
+pub struct MoshBootstrap {
+    /// The host's IP address, as `mosh-client` needs it.
+    pub ip: String,
+    pub port: u16,
+    pub key: String,
+}
+
+/// One environment variable for a process the app starts.
+#[derive(Clone, uniffi::Record)]
+pub struct ProcessEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+/// How to run `mosh-client` in the app's PTY: `program` with `arguments`, and
+/// `environment` added to the process environment. `environment` holds the session key.
+#[derive(Clone, uniffi::Record)]
+pub struct MoshClientLaunch {
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub environment: Vec<ProcessEnvVar>,
 }

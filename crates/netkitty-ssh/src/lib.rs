@@ -1,5 +1,6 @@
 //! SSH sessions, SFTP and port forwarding, built on russh, and the other ways to reach a
-//! terminal: Telnet, and serial ports with the `serial` feature.
+//! terminal: Telnet, serial ports with the `serial` feature, and the start of a Mosh
+//! session.
 //!
 //! Terminal emulation is not here: a shell is a byte stream, and each client feeds it to
 //! its platform terminal widget. Host keys are trust on first use, and a changed key
@@ -16,6 +17,7 @@ mod keys;
 mod known_hosts;
 mod known_hosts_file;
 mod log;
+mod mosh;
 mod proxy;
 mod serial;
 mod session;
@@ -43,6 +45,10 @@ pub use known_hosts_file::{
     KnownHostsEntry, KnownHostsFile, KnownHostsSkip, host_key_fingerprint, parse_known_hosts,
 };
 pub use log::{LogEntry, LogLevel};
+pub use mosh::{
+    DEFAULT_MOSH_LANG, MoshBootstrap, MoshOptions, find_mosh_client, mosh_server_command,
+    parse_mosh_connect,
+};
 pub use proxy::{ProxyKind, ProxyOptions};
 pub use serial::{
     COMMON_BAUD_RATES, SerialConfig, SerialPortInfo, SerialPortKind, prefer_callout_devices,

@@ -64,6 +64,7 @@ items sync independently. Treat a dangling reference as unset.
 | `proxy` | object? | See below. Absent means a direct connection |
 | `protocol` | string? | `ssh`, `telnet` or `mosh`. Absent means `ssh`. See below |
 | `telnet_port` | integer? | Port for `telnet`. Absent means 23 |
+| `mosh_server` | string? | The command that starts `mosh-server` on the host, for `mosh`. Absent means `mosh-server` |
 
 `jump_host_ids` is a route: the client dials the first host, and reaches each next one,
 and finally this host, through the one before with a `direct-tcpip` channel. Each hop signs
@@ -108,7 +109,7 @@ an update is needed, rather than falling back to SSH.
   connection would not be the route the user set up. Identities are not used, and
   `env`, `agent_forwarding` and `keepalive_secs` do not apply. Telnet is not encrypted.
 - `mosh` signs in over SSH exactly as `ssh` does, then starts `mosh-server` and hands its
-  UDP port and session key to a local `mosh-client`.
+  UDP port and session key to a local `mosh-client`. See [Mosh](#mosh) below.
 
 `env` goes to the server as `env` requests before the shell starts, in order. A name must
 match `[A-Za-z_][A-Za-z0-9_]*`: clients refuse to save any other, and the core skips one
@@ -116,6 +117,17 @@ that arrives anyway. A server may refuse any variable (OpenSSH takes only those 
 `AcceptEnv`), and that is noted in the connection log, not treated as a failure. `charset`
 and `backspace` are for the client's terminal: the core stores them and nothing more. A
 client that meets a `backspace` value it does not know keeps it as it is and uses `del`.
+
+#### Mosh
+
+A client runs `mosh_server` (or `mosh-server`) over the SSH connection as
+`<command> new -s -c 256 -l 'LANG=<locale>'`, as `mosh` itself does, and reads the line
+`MOSH CONNECT <port> <key>`. The key is 22 characters of base64 and is a secret: it goes to
+`mosh-client` only in the `MOSH_KEY` environment variable, never on a command line, and is
+never logged or stored. `mosh-client` takes the host's IP address and the port. Mosh's UDP
+goes straight to the host, so for a host behind a proxy or jump hosts the address is the
+host's own, resolved locally, and the connection log says so. The core does not speak the
+Mosh protocol itself; the client runs `mosh-client` in a PTY.
 
 ### `identity`
 

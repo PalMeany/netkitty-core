@@ -21,6 +21,8 @@ pub(crate) type SavedForwards =
 pub struct SshConnection {
     session: Arc<Session>,
     saved_forwards: SavedForwards,
+    /// The saved host's `mosh_server`.
+    mosh_server: Option<String>,
 }
 
 /// A running terminal: an SSH shell, a Telnet connection or a serial port. Output goes to
@@ -159,10 +161,15 @@ impl Drop for PortForwardHandle {
 }
 
 impl SshConnection {
-    pub(crate) fn new(session: Session, saved_forwards: SavedForwards) -> Self {
+    pub(crate) fn new(
+        session: Session,
+        saved_forwards: SavedForwards,
+        mosh_server: Option<String>,
+    ) -> Self {
         Self {
             session: Arc::new(session),
             saved_forwards,
+            mosh_server,
         }
     }
 }
@@ -360,6 +367,40 @@ impl SshConnection {
                 None => return Err(CoreError::ReadOnly),
             };
             Ok(wrap_forward(forward))
+        })
+        .await
+    }
+
+    /// Starts `mosh-server` on the host, for a host whose `protocol` is `mosh`, and
+    /// returns where it waits. Then run `mosh-client` locally in a PTY, as
+    /// `mosh_client_launch` describes, within a minute; this connection can be closed once
+    /// it runs. The server command is `options.server_command`, else the saved host's
+    /// `mosh_server`, else `mosh-server`. One that is missing on the host, or prints no
+    /// connect line, fails with [`CoreError::MoshFailed`]. Mosh's UDP goes straight to the
+    /// host even if this connection used a proxy or jump hosts; the connection log says so.
+    pub async fn start_mosh(
+        &self,
+        options: crate::MoshStartOptions,
+        cancel: Arc<CancelHandle>,
+    ) -> Result<crate::MoshBootstrap, CoreError> {
+        let session = self.session.clone();
+        let mosh = netkitty_ssh::MoshOptions {
+            server_command: options.server_command.or_else(|| self.mosh_server.clone()),
+            lang: options.lang.filter(|lang| !lang.is_empty()),
+            port_range: options.port_range.filter(|range| !range.is_empty()),
+        };
+        on_runtime(async move {
+            let started = cancellable(
+                &cancel.token,
+                async move { session.start_mosh_server(&mosh).await },
+                |_| async {},
+            )
+            .await?;
+            Ok(crate::MoshBootstrap {
+                ip: started.ip.to_string(),
+                port: started.port,
+                key: started.key.to_string(),
+            })
         })
         .await
     }

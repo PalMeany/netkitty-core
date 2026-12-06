@@ -45,6 +45,7 @@ fn samples() -> Vec<(&'static str, Value)> {
                     "username": "u", "password": "proxy-secret",
                 },
                 "protocol": "telnet", "telnet_port": 2323,
+                "mosh_server": "/usr/local/bin/mosh-server",
             }),
         ),
         (

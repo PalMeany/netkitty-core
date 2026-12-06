@@ -134,6 +134,10 @@ pub enum CoreError {
     Cancelled,
     #[error("SSH error: {reason}")]
     Ssh { reason: String },
+    /// `mosh-server` is not installed on the host, failed, or did not say where to
+    /// connect. `reason` has what it printed, never the session key.
+    #[error("Mosh error: {reason}")]
+    MoshFailed { reason: String },
     /// A serial port could not be listed or opened, its settings cannot work, or this
     /// build has no serial support.
     #[error("serial port error: {reason}")]
@@ -279,6 +283,7 @@ impl From<SshError> for CoreError {
             SshError::JumpChain(reason) => Self::JumpChainInvalid { reason },
             SshError::Proxy(reason) => Self::ProxyFailed { reason },
             SshError::Serial(reason) => Self::SerialFailed { reason },
+            SshError::Mosh(reason) => Self::MoshFailed { reason },
             other => Self::Ssh {
                 reason: other.to_string(),
             },

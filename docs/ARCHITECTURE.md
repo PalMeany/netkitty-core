@@ -57,7 +57,7 @@ core repository's end-to-end suite runs against a real server to keep the two ho
 | `netkitty-model` | Item types, HLC, schema handling | yes |
 | `netkitty-store` | Encrypted local SQLite store | no |
 | `netkitty-sync` | API client, pull/push engine, conflict resolution | yes (engine) |
-| `netkitty-ssh` | SSH sessions, SFTP, port forwarding, known-hosts checks, Telnet, serial ports (`serial` feature) | no |
+| `netkitty-ssh` | SSH sessions, SFTP, port forwarding, known-hosts checks, Telnet, serial ports (`serial` feature), Mosh bootstrap | no |
 | `netkitty-ffi` | UniFFI surface for Swift, Kotlin and C# | no |
 | `netkitty-wasm` | wasm-bindgen surface for the web client | yes |
 
@@ -100,6 +100,7 @@ These calls are easy to miss, because each exists for a situation a client has t
 | Something a host asks for did not happen: agent forwarding, an environment variable | `SshConnection.connection_log()`, read again after `open_terminal` | Not applicable |
 | Importing `~/.ssh/config` or `known_hosts` | Read the file, then `parse_ssh_config(contents)`, or `parse_known_hosts_for_vault(contents)` and `import_known_hosts(entries)` | Not applicable |
 | A host's `protocol` is `telnet` | `open_telnet(host_id, …)`, or `open_telnet_direct(details, …)`, which give a `TerminalSession` like `open_terminal` | Not applicable |
+| A host's `protocol` is `mosh` | `connect_host`, then `SshConnection.start_mosh(options, cancel)`, then `mosh_client_launch(bootstrap, client_path, lang)` and run that in a local PTY; `find_mosh_client()` says whether one is installed | Not applicable |
 | A serial connection | `list_serial_ports()` to pick a device, then `open_serial_host(id, …)` or `open_serial_port(settings, …)`, which give a `TerminalSession` | Not applicable |
 | Secrets for one item are needed | Always in the record | `getItem(id, true)` |
 | Ending a session with writes neither pushed nor stored (`unsynced_writes`, from `lock`, `logout`, and `login` or a completed flow over an open session) | Not applicable: SQLite keeps them | Sync, or `exportState`, store it and `confirmStateSaved`, or `lock(true)` |

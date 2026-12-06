@@ -17,7 +17,7 @@ The specs that bind every NetKitty repository live here:
 | `netkitty-model` | Item kinds, HLC, forward compatibility |
 | `netkitty-store` | Encrypted local SQLite store |
 | `netkitty-sync` | API client, sync engine, live updates |
-| `netkitty-ssh` | SSH, SFTP, port forwarding, known hosts, Telnet, serial ports |
+| `netkitty-ssh` | SSH, SFTP, port forwarding, known hosts, Telnet, serial ports, Mosh bootstrap |
 | `netkitty-ffi` | UniFFI surface for Swift, Kotlin and C# |
 | `netkitty-wasm` | wasm-bindgen surface for the web client |
 

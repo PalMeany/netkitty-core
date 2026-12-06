@@ -99,6 +99,10 @@ pub struct Host {
     /// that switching the protocol back and forth loses nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telnet_port: Option<u16>,
+    /// The command that starts Mosh's server on the host, such as
+    /// `/usr/local/bin/mosh-server`. Absent means `mosh-server` from the host's `PATH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosh_server: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -275,6 +279,7 @@ impl Host {
             proxy: None,
             protocol: None,
             telnet_port: None,
+            mosh_server: None,
             extra: Map::new(),
         }
     }

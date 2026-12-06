@@ -153,6 +153,11 @@ pub struct Session {
     pub(crate) channel_timeout: Duration,
     pub(crate) shell_setup: Arc<ShellSetup>,
     pub(crate) log: ConnectionLog,
+    /// The destination as dialled.
+    pub(crate) destination: (String, u16),
+    /// The destination's address, when the socket goes straight to it: no proxy and no
+    /// jump hosts.
+    pub(crate) peer: Option<std::net::SocketAddr>,
 }
 
 impl fmt::Debug for Session {
@@ -437,6 +442,13 @@ async fn establish(
         log,
         agent_socket: agent_socket.clone(),
     };
+    let destination = (
+        hops.last()
+            .map(|hop| hop.place.host.clone())
+            .unwrap_or_default(),
+        hops.last().map_or(0, |hop| hop.place.port),
+    );
+    let mut peer = None;
     // Jump hosts signed in so far, in order.
     let mut through: Vec<(Arc<client::Handle<ClientHandler>>, Place)> = Vec::new();
     for hop in hops {
@@ -456,6 +468,9 @@ async fn establish(
                     ) => socket,
                 };
                 let socket = socket.map_err(|error| place.blame(error))?;
+                if jumps == 0 && options.proxy.is_none() {
+                    peer = socket.peer_addr().ok();
+                }
                 route.log.info(format!("Connected to {described}"));
                 route
                     .sign_in(hop, socket, clock, remote_targets.clone())
@@ -506,6 +521,8 @@ async fn establish(
                 agent_forwarding: agent_socket.is_some(),
             }),
             log: route.log,
+            destination,
+            peer,
         });
     }
     Err(SshError::Protocol("a route with no destination".to_owned()))

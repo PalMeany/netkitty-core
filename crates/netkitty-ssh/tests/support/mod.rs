@@ -27,6 +27,8 @@ use zeroize::Zeroizing;
 pub const USER: &str = "alice";
 pub const PASSWORD: &str = "fixture-password";
 pub const KEY_PASSPHRASE: &str = "fixture passphrase";
+/// The session key the fake `mosh-server` hands out.
+pub const MOSH_KEY: &str = "4NeCCgvZFe2RnPgrcU1PQw";
 
 pub fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -460,6 +462,45 @@ impl server::Handler for Connection {
         }
         session.channel_success(channel)?;
         session.data(channel, CryptoVec::from_slice(b"$ ").to_vec())?;
+        Ok(())
+    }
+
+    /// Fakes `mosh-server new`: it prints its banner to stderr and the connect line to
+    /// stdout, as the real one does. A command starting `missing` is not found, and one
+    /// starting `quiet` prints nothing useful.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).into_owned();
+        self.observed
+            .lock()
+            .unwrap()
+            .requests
+            .push(format!("exec {command}"));
+        session.channel_success(channel)?;
+        if command.starts_with("missing") {
+            session.extended_data(channel, 1, b"sh: missing: command not found\n".to_vec())?;
+            session.exit_status_request(channel, 127)?;
+        } else if command.starts_with("quiet") {
+            session.data(channel, b"hello\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+        } else {
+            session.extended_data(
+                channel,
+                1,
+                b"\nmosh-server (mosh 1.4.0) [build mosh 1.4.0]\n".to_vec(),
+            )?;
+            session.data(
+                channel,
+                format!("\r\nMOSH CONNECT 60007 {MOSH_KEY}\r\n").into_bytes(),
+            )?;
+            session.exit_status_request(channel, 0)?;
+        }
+        session.eof(channel)?;
+        session.close(channel)?;
         Ok(())
     }
 

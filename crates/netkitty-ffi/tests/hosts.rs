@@ -73,6 +73,7 @@ fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
         proxy: None,
         protocol: None,
         telnet_port: None,
+        mosh_server: None,
         read_only: false,
         extra_json: String::new(),
     }
@@ -1040,4 +1041,92 @@ async fn serial_ports_list_without_opening_and_bad_settings_fail() {
     )
     .await;
     assert!(matches!(refused, Err(CoreError::SerialFailed { .. })));
+}
+
+#[tokio::test]
+async fn a_mosh_host_starts_the_server_over_ssh_and_describes_the_client() {
+    let app = local_app().await;
+    let server = TestServer::start("host_a").await;
+    let id = saved_host(&app, "mosh", &server);
+    let mut host = find_host(&app, &id);
+    host.protocol = Some("mosh".to_owned());
+    host.mosh_server = Some("/opt/mosh/bin/mosh-server".to_owned());
+    app.core.save_host(host).unwrap();
+    assert_eq!(
+        find_host(&app, &id).mosh_server.as_deref(),
+        Some("/opt/mosh/bin/mosh-server")
+    );
+
+    let connection = connect(&app, &id).await.unwrap();
+    let bootstrap = connection
+        .start_mosh(MoshStartOptions::default(), CancelHandle::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        (bootstrap.ip.as_str(), bootstrap.port),
+        ("127.0.0.1", 60007)
+    );
+    assert_eq!(bootstrap.key, ssh_support::MOSH_KEY);
+    let requests = server.observed.lock().unwrap().requests.clone();
+    assert_eq!(
+        requests,
+        ["exec /opt/mosh/bin/mosh-server new -s -c 256 -l 'LANG=en_US.UTF-8'"]
+    );
+    let log: Vec<String> = connection
+        .connection_log()
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+    assert!(log.iter().all(|line| !line.contains(ssh_support::MOSH_KEY)));
+
+    let launch = mosh_client_launch(
+        bootstrap.clone(),
+        Some("/usr/local/bin/mosh-client".to_owned()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(launch.program, "/usr/local/bin/mosh-client");
+    assert_eq!(launch.arguments, ["127.0.0.1", "60007"]);
+    assert!(
+        launch
+            .arguments
+            .iter()
+            .all(|argument| !argument.contains(ssh_support::MOSH_KEY)),
+        "the key never goes on the command line"
+    );
+    let environment: Vec<(String, String)> = launch
+        .environment
+        .into_iter()
+        .map(|var| (var.name, var.value))
+        .collect();
+    assert_eq!(
+        environment,
+        [
+            ("MOSH_KEY".to_owned(), ssh_support::MOSH_KEY.to_owned()),
+            ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+        ]
+    );
+
+    let failed = connection
+        .start_mosh(
+            MoshStartOptions {
+                server_command: Some("missing-mosh".to_owned()),
+                ..MoshStartOptions::default()
+            },
+            CancelHandle::new(),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(CoreError::MoshFailed { .. })),
+        "{:?}",
+        failed.err()
+    );
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    assert!(matches!(
+        connection
+            .start_mosh(MoshStartOptions::default(), cancel)
+            .await,
+        Err(CoreError::Cancelled)
+    ));
 }
