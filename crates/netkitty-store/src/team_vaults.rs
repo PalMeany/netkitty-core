@@ -1,14 +1,25 @@
 //! Team vaults on this device: a new key after a rotation, the highest key epoch seen, and
 //! removal once the account is no longer a member (`docs/teams.md`).
 
-use netkitty_model::VaultSession;
+use netkitty_model::{ItemData, VaultSession};
 use rusqlite::params;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{KEY_FULL_PULL_PREFIX, KEY_FULL_PULL_PROGRESS_PREFIX, Store};
 use crate::{Result, StoreError};
 
 const KEY_TEAM_EPOCH_PREFIX: &str = "team_epoch:";
+/// On a personal host: the team copies made of it, as `{ "vault_id", "item_id" }` objects.
+pub const SHARED_COPIES_FIELD: &str = "shared_copies";
+
+/// What [`Store::share_host`] made in the team vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedHost {
+    pub host_id: Uuid,
+    pub identity_id: Option<Uuid>,
+    pub ssh_key_id: Option<Uuid>,
+}
 
 impl Store {
     /// The highest key epoch this device accepted for a team vault, or `0`.
@@ -91,6 +102,90 @@ impl Store {
         }
         state.vaults.insert(*vault_id, session);
         Ok(())
+    }
+
+    fn typed(&self, vault_id: &Uuid, item_id: &Uuid) -> Result<Option<ItemData>> {
+        let session = self.session(vault_id)?;
+        match session.get(item_id) {
+            Some(item) if !item.deleted => Ok(item.typed()?),
+            _ => Ok(None),
+        }
+    }
+
+    /// Copies a host into a team vault (`docs/teams.md`, Share a host), with its identity and
+    /// that identity's SSH key as new items. Without credentials, the identity keeps only its
+    /// label and username, and the proxy loses its password. References into the personal
+    /// vault (group, jump hosts, startup snippet) are left out. The personal host records the
+    /// copy under `shared_copies`; the copy is an ordinary team item from then on.
+    pub fn share_host(
+        &mut self,
+        host_id: &Uuid,
+        team_vault: &Uuid,
+        with_credentials: bool,
+    ) -> Result<SharedHost> {
+        let from = self
+            .vault_holding(host_id)?
+            .ok_or(StoreError::UnknownItem)?;
+        self.session(team_vault)?;
+        let Some(ItemData::Host(mut original)) = self.typed(&from, host_id)? else {
+            return Err(StoreError::UnknownItem);
+        };
+        let mut copy = original.clone();
+        copy.group_id = None;
+        copy.jump_host_ids.clear();
+        copy.startup_snippet_id = None;
+        copy.extra.remove(SHARED_COPIES_FIELD);
+        if !with_credentials && let Some(proxy) = copy.proxy.as_mut() {
+            proxy.password = None;
+        }
+
+        let identity = match original.identity_id {
+            Some(id) => match self.typed(&from, &id)? {
+                Some(ItemData::Identity(identity)) => Some(identity),
+                _ => None,
+            },
+            None => None,
+        };
+        let mut shared = SharedHost {
+            host_id: Uuid::nil(),
+            identity_id: None,
+            ssh_key_id: None,
+        };
+        copy.identity_id = None;
+        if let Some(mut identity) = identity {
+            let key = match identity.ssh_key_id.filter(|_| with_credentials) {
+                Some(id) => match self.typed(&from, &id)? {
+                    Some(ItemData::SshKey(key)) => Some(key),
+                    _ => None,
+                },
+                None => None,
+            };
+            identity.ssh_key_id = None;
+            if let Some(key) = key {
+                let id = self.insert(team_vault, &ItemData::SshKey(key))?;
+                identity.ssh_key_id = Some(id);
+                shared.ssh_key_id = Some(id);
+            }
+            if !with_credentials {
+                identity.password = None;
+            }
+            let id = self.insert(team_vault, &ItemData::Identity(identity))?;
+            copy.identity_id = Some(id);
+            shared.identity_id = Some(id);
+        }
+        shared.host_id = self.insert(team_vault, &ItemData::Host(copy))?;
+
+        let link = json!({ "vault_id": team_vault, "item_id": shared.host_id });
+        match original.extra.get_mut(SHARED_COPIES_FIELD) {
+            Some(Value::Array(copies)) => copies.push(link),
+            _ => {
+                original
+                    .extra
+                    .insert(SHARED_COPIES_FIELD.to_owned(), Value::Array(vec![link]));
+            }
+        }
+        self.update(&from, host_id, &ItemData::Host(original))?;
+        Ok(shared)
     }
 
     /// Drops a vault and everything in it from this device, for a team the account left or
@@ -216,6 +311,110 @@ mod tests {
             .unwrap();
         assert!(store.rekey_vault(&vault, &bad).is_err());
         assert_eq!(label(&store, &vault, &kept).as_deref(), Some("db"));
+    }
+
+    #[test]
+    fn sharing_a_host_copies_what_it_needs_and_links_back() {
+        use netkitty_model::{HostProxy, Identity, SshKey};
+
+        let mut store = Store::open_in_memory().unwrap();
+        let local = store
+            .create_local(&AccountKey::generate().unwrap())
+            .unwrap();
+        let personal = local.vault_id;
+        let team = team_vault(&mut store, &VaultKey::generate().unwrap());
+        let key_id = store
+            .insert(
+                &personal,
+                &ItemData::SshKey(SshKey {
+                    label: "deploy".into(),
+                    algorithm: "ed25519".into(),
+                    public_openssh: "ssh-ed25519 AAAA".into(),
+                    private_openssh: "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+                    passphrase: None,
+                    fingerprint_sha256: "SHA256:x".into(),
+                    certificate_openssh: None,
+                    extra: Default::default(),
+                }),
+            )
+            .unwrap();
+        let identity_id = store
+            .insert(
+                &personal,
+                &ItemData::Identity(Identity {
+                    label: "ops".into(),
+                    username: "root".into(),
+                    password: Some("hunter2".into()),
+                    ssh_key_id: Some(key_id),
+                    extra: Default::default(),
+                }),
+            )
+            .unwrap();
+        let mut host = Host::new("db", "192.0.2.1");
+        host.identity_id = Some(identity_id);
+        host.group_id = Some(Uuid::from_u128(9));
+        host.jump_host_ids = vec![Uuid::from_u128(10)];
+        host.proxy = Some(Box::new(HostProxy {
+            kind: "socks5".into(),
+            host: "proxy".into(),
+            port: 1080,
+            username: Some("u".into()),
+            password: Some("p".into()),
+            extra: Default::default(),
+        }));
+        let host_id = store.insert(&personal, &ItemData::Host(host)).unwrap();
+
+        let typed =
+            |store: &Store, vault: &Uuid, id: &Uuid| store.typed(vault, id).unwrap().unwrap();
+
+        let bare = store.share_host(&host_id, &team, false).unwrap();
+        assert!(bare.ssh_key_id.is_none());
+        let ItemData::Host(copy) = typed(&store, &team, &bare.host_id) else {
+            panic!()
+        };
+        assert_eq!(copy.label, "db");
+        assert_eq!(copy.identity_id, bare.identity_id);
+        assert!(copy.group_id.is_none() && copy.jump_host_ids.is_empty());
+        assert!(copy.proxy.as_ref().unwrap().password.is_none());
+        let ItemData::Identity(identity) = typed(&store, &team, &bare.identity_id.unwrap()) else {
+            panic!()
+        };
+        assert_eq!(identity.username, "root");
+        assert!(identity.password.is_none() && identity.ssh_key_id.is_none());
+
+        let full = store.share_host(&host_id, &team, true).unwrap();
+        let ItemData::Identity(identity) = typed(&store, &team, &full.identity_id.unwrap()) else {
+            panic!()
+        };
+        assert_eq!(identity.password.as_deref(), Some("hunter2"));
+        assert_eq!(identity.ssh_key_id, full.ssh_key_id);
+        let ItemData::SshKey(key) = typed(&store, &team, &full.ssh_key_id.unwrap()) else {
+            panic!()
+        };
+        assert_eq!(key.label, "deploy");
+        let ItemData::Host(copy) = typed(&store, &team, &full.host_id) else {
+            panic!()
+        };
+        assert_eq!(copy.proxy.as_ref().unwrap().password.as_deref(), Some("p"));
+        assert!(!copy.extra.contains_key(SHARED_COPIES_FIELD));
+
+        let ItemData::Host(original) = typed(&store, &personal, &host_id) else {
+            panic!()
+        };
+        let links = original.extra[SHARED_COPIES_FIELD].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[1]["item_id"], full.host_id.to_string());
+        assert_eq!(links[1]["vault_id"], team.to_string());
+        assert_eq!(
+            original.group_id,
+            Some(Uuid::from_u128(9)),
+            "the original is untouched"
+        );
+
+        assert!(
+            store.share_host(&identity_id, &team, true).is_err(),
+            "only hosts"
+        );
     }
 
     #[test]

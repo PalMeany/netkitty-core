@@ -1048,3 +1048,4 @@ impl Store {
 
 #[path = "team_vaults.rs"]
 mod team_vaults;
+pub use team_vaults::{SHARED_COPIES_FIELD, SharedHost};

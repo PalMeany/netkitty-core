@@ -13,4 +13,4 @@ mod schema;
 mod store;
 
 pub use error::{Result, StoreError};
-pub use store::{LocalAccount, Store, VaultRow};
+pub use store::{LocalAccount, SHARED_COPIES_FIELD, SharedHost, Store, VaultRow};
