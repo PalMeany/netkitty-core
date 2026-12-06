@@ -18,8 +18,9 @@ own design, and it comes with the key rotation below at the latest.
 ### F6: key rotation
 
 A password change, recovery, mode switch or device revocation leaves `account_key` and
-`vault_key` as they are. **Required before M4 team revocation**, since removing a member means
-nothing unless the keys they held stop opening new data.
+`vault_key` as they are. Team vaults have their own rotation since M4 ([teams.md](teams.md)):
+removing a member, a member leaving or an account that held the key being deleted seals every
+team item again under a new key. Personal vaults and `account_key` still do not rotate.
 
 `detach_from_server` keeps `account_key` too. Registering again wraps the same key for the new
 account, so the old recovery code, and the old password with the copy the old server holds,
@@ -27,6 +28,31 @@ still open it.
 
 Ends when a rotation exists that wraps new keys for every remaining holder and seals the items
 again. Device revocation and detach use it as well, as soon as it does.
+
+### F24: team keys rest on invite secrets, not on signed identities
+
+Trust between team members comes from the invite secret in each invite link (teams.md, trust
+rules 1 to 3). It stops a server on its own from making up a team key or slipping in its own
+public key. It does not stop a removed member that works with the server: that member holds the
+old team key, so it can open every member's invite secret and forge both checks for a key of
+its choosing, which remaining members would then write under. It also makes the invite link the
+trust anchor, so whoever reads the link in transit can learn the secret, and a fresh device has
+no key epoch to compare with.
+
+Ends with member identity keys that sign membership changes and rotations, checked against a
+fingerprint each member confirms out of band. `list_team_members` already shows each public key
+for comparing by hand.
+
+### F25: shared terminal sessions
+
+Every viewer of a shared terminal holds its session key, so a viewer working with the server
+can forge input that names another viewer as its sender; the owner's input switch is the only
+hard guarantee. A link share admits any account on the server that has the link. The server
+sees who watches whom, when, and how much is typed and printed, from frame sizes and timing.
+Shares live in one server process: several instances need sticky routing, and a restart ends
+every share.
+
+Ends, for forged input, with a key per viewer for input. The metadata is inherent to a relay.
 
 ### F23: change-password keeping the caller's tokens
 

@@ -12,8 +12,10 @@ mod engine;
 mod error;
 mod live;
 mod memory;
+pub mod multiplayer;
 mod server_url;
 mod store;
+mod teams;
 mod transport;
 mod wire;
 
@@ -37,6 +39,9 @@ pub use live::{LiveMode, LiveSync, LocalWrites, POLL_INTERVAL_MS, PUSH_DEBOUNCE_
 pub use memory::{MemoryStore, MemoryStoreState};
 pub use server_url::{DEFAULT_SERVER_URL, ServerUrl};
 pub use store::{RemoteVault, StoreResult, SyncStore, VaultUpload};
+pub use teams::{
+    InviteLink, TeamClient, TeamInfo, TeamInvite, TeamMember, TeamRole, TeamSyncReport,
+};
 pub use transport::{
     EventConnection, EventFrame, HttpRequest, HttpResponse, HttpTransport, LiveTransport, Method,
     TransportError,

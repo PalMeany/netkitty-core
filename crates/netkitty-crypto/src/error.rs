@@ -27,6 +27,8 @@ pub enum CryptoError {
     InvalidEncoding,
     #[error("invalid length")]
     InvalidLength,
+    #[error("the public key is not usable")]
+    InvalidKey,
     #[error("the operating system random source failed")]
     Rng,
     #[error("password is too weak: {0}")]
@@ -42,7 +44,7 @@ impl CryptoError {
             Self::WeakPassword(_) => "weak_password",
             Self::Decrypt => "decrypt_failed",
             Self::BadPadding => "bad_padding",
-            Self::InvalidEncoding | Self::InvalidLength => "invalid_input",
+            Self::InvalidEncoding | Self::InvalidLength | Self::InvalidKey => "invalid_input",
             Self::UnknownEnvelopeVersion(_) | Self::TruncatedEnvelope => "invalid_envelope",
             Self::Kdf | Self::Encrypt | Self::Rng => "internal",
         }

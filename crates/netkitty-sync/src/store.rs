@@ -86,4 +86,33 @@ pub trait SyncStore: MaybeSend {
         loser: &ItemRecord,
         winning_rev: u64,
     ) -> StoreResult<()>;
+
+    // Team vaults (`docs/teams.md`). A store without them keeps no team vaults.
+
+    /// Vaults this account holds as a team member rather than as their owner.
+    fn team_vault_ids(&self) -> StoreResult<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
+    /// The highest key epoch accepted for a team vault, or `0`.
+    fn team_epoch(&self, _vault: &Uuid) -> StoreResult<u64> {
+        Ok(0)
+    }
+    fn set_team_epoch(&mut self, _vault: &Uuid, _epoch: u64) -> StoreResult<()> {
+        Err(NO_TEAMS.to_owned())
+    }
+    /// Seals everything held for the vault again under the key in `wrapped_vault_key`, and
+    /// starts its pull again from `0`.
+    fn rekey_vault(&mut self, _vault: &Uuid, _wrapped_vault_key: &[u8]) -> StoreResult<()> {
+        Err(NO_TEAMS.to_owned())
+    }
+    /// Records this member's role in a team vault, `editor` or `viewer`.
+    fn set_vault_role(&mut self, _vault: &Uuid, _role: &str) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Forgets a team vault this account is no longer a member of.
+    fn remove_vault(&mut self, _vault: &Uuid) -> StoreResult<()> {
+        Err(NO_TEAMS.to_owned())
+    }
 }
+
+const NO_TEAMS: &str = "this store does not keep team vaults";

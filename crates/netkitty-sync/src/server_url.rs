@@ -70,6 +70,12 @@ impl ServerUrl {
     }
 
     /// The `/v1/events` WebSocket URL.
+    /// A WebSocket URL for `path` on this server, such as a terminal share's stream.
+    pub fn websocket_url(&self, path: &str) -> String {
+        let events = self.events_url();
+        format!("{}{path}", events.trim_end_matches("/v1/events"))
+    }
+
     pub fn events_url(&self) -> String {
         let mut url = self.base.clone();
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };

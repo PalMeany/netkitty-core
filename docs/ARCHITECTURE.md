@@ -12,6 +12,7 @@ If an implementation needs to differ from a spec, change the spec in the same MR
 | [crypto.md](crypto.md) | Key hierarchy, envelope format, KDF rules (normative) |
 | [sync-protocol.md](sync-protocol.md) | HTTP and WebSocket API (normative) |
 | [vault-schema.md](vault-schema.md) | Decrypted item formats (normative) |
+| [teams.md](teams.md) | Teams, shared hosts and multiplayer sessions (normative, M4) |
 
 ## Principles
 
@@ -105,6 +106,9 @@ These calls are easy to miss, because each exists for a situation a client has t
 | A host's `protocol` is `mosh` | `connect_host`, then `SshConnection.start_mosh(options, cancel)`, then `mosh_client_launch(bootstrap, client_path, lang)` and run that in a local PTY; `find_mosh_client()` says whether one is installed | Not applicable |
 | A serial connection | `list_serial_ports()` to pick a device, then `open_serial_host(id, …)` or `open_serial_port(settings, …)`, which give a `TerminalSession` | Not applicable |
 | Secrets for one item are needed | Always in the record | `getItem(id, true)` |
+| A sync fails with `stale_key`, or the app unlocks: a team key may have rotated | `sync_teams()`; `sync_now()` also runs it | Not available yet |
+| `sync_teams()` reports `refused` | A team's key or a member failed a trust check: show it, since the server may be misbehaving | Not available yet |
+| Sharing a live terminal | `start_multiplayer`, then feed the terminal's output to `send_output` and write `on_input` to the shell | Not applicable |
 | Ending a session with writes neither pushed nor stored (`unsynced_writes`, from `lock`, `logout`, and `login` or a completed flow over an open session) | Not applicable: SQLite keeps them | Sync, or `exportState`, store it and `confirmStateSaved`, or `lock(true)` |
 
 While live sync runs, local writes go up on their own, two seconds after they stop, and a failed

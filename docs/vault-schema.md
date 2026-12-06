@@ -65,6 +65,7 @@ items sync independently. Treat a dangling reference as unset.
 | `protocol` | string? | `ssh`, `telnet` or `mosh`. Absent means `ssh`. See below |
 | `telnet_port` | integer? | Port for `telnet`. Absent means 23 |
 | `mosh_server` | string? | The command that starts `mosh-server` on the host, for `mosh`. Absent means `mosh-server` |
+| `shared_copies` | object[] | `{ "vault_id", "item_id" }` of each team copy made by sharing this host ([teams.md](teams.md)). Absent when never shared |
 
 `jump_host_ids` is a route: the client dials the first host, and reaches each next one,
 and finally this host, through the one before with a `direct-tcpip` channel. Each hop signs

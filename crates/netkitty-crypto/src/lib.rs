@@ -15,6 +15,7 @@ mod padding;
 mod recovery;
 mod rng;
 mod strength;
+mod team;
 mod x25519;
 
 pub use aad::{
@@ -34,6 +35,10 @@ pub use padding::{PADDING_CLASSES, TOMBSTONE_PADDED_LEN, pad, pad_tombstone, unp
 pub use recovery::{RecoveryAuth, RecoveryCode, RecoveryKey};
 pub use rng::random_uuid;
 pub use strength::{MIN_PASSWORD_CHARS, check_password_strength};
+pub use team::{
+    FrameDirection, InviteSecret, SEALED_BOX_OVERHEAD, TerminalKey, seal_to, team_key_aad,
+    team_secret_aad, team_self_aad, terminal_frame_aad, terminal_key_aad,
+};
 pub use x25519::{X25519Keypair, X25519PublicKey};
 
 /// Length in bytes of every symmetric key and secret in the hierarchy.

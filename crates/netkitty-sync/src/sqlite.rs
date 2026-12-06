@@ -159,4 +159,34 @@ impl SyncStore for Store {
     ) -> StoreResult<()> {
         Store::save_conflict(self, vault, loser, winning_rev).map_err(err)
     }
+
+    fn team_vault_ids(&self) -> StoreResult<Vec<Uuid>> {
+        Ok(self
+            .vaults()
+            .map_err(err)?
+            .into_iter()
+            .filter(|row| row.role != "owner")
+            .map(|row| row.id)
+            .collect())
+    }
+
+    fn team_epoch(&self, vault: &Uuid) -> StoreResult<u64> {
+        Store::team_epoch(self, vault).map_err(err)
+    }
+
+    fn set_team_epoch(&mut self, vault: &Uuid, epoch: u64) -> StoreResult<()> {
+        Store::set_team_epoch(self, vault, epoch).map_err(err)
+    }
+
+    fn rekey_vault(&mut self, vault: &Uuid, wrapped_vault_key: &[u8]) -> StoreResult<()> {
+        Store::rekey_vault(self, vault, wrapped_vault_key).map_err(err)
+    }
+
+    fn set_vault_role(&mut self, vault: &Uuid, role: &str) -> StoreResult<()> {
+        Store::set_vault_role(self, vault, role).map_err(err)
+    }
+
+    fn remove_vault(&mut self, vault: &Uuid) -> StoreResult<()> {
+        Store::remove_vault(self, vault).map_err(err)
+    }
 }
