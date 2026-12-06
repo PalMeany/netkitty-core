@@ -134,6 +134,11 @@ pub enum CoreError {
     Cancelled,
     #[error("SSH error: {reason}")]
     Ssh { reason: String },
+    /// A FIDO2 security key could not sign or make a key: none or more than one plugged
+    /// in, a wrong PIN or a locked token, no touch in time, a token that does not hold the
+    /// key, or no security key support in this build. `reason` says which, for the user.
+    #[error("security key error: {reason}")]
+    SecurityKeyFailed { reason: String },
     /// `mosh-server` is not installed on the host, failed, or did not say where to
     /// connect. `reason` has what it printed, never the session key.
     #[error("Mosh error: {reason}")]
@@ -284,6 +289,7 @@ impl From<SshError> for CoreError {
             SshError::Proxy(reason) => Self::ProxyFailed { reason },
             SshError::Serial(reason) => Self::SerialFailed { reason },
             SshError::Mosh(reason) => Self::MoshFailed { reason },
+            SshError::SecurityKey(reason) => Self::SecurityKeyFailed { reason },
             other => Self::Ssh {
                 reason: other.to_string(),
             },

@@ -22,10 +22,16 @@ tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-ut
 uuid = "1.29.0"
 zeroize = "1.9.1"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ctap-hid-fido2 = { version = "3.6.1", optional = true }
+
 [features]
 default = []
 # Listing and opening serial ports, through the serialport crate. macOS and Linux.
 serial = ["dep:serialport"]
+# Signing with FIDO2 security keys over USB HID, through ctap-hid-fido2. macOS and Linux;
+# elsewhere the feature compiles to nothing.
+fido2 = ["dep:ctap-hid-fido2"]
 
 [lints]
 workspace = true

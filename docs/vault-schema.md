@@ -150,7 +150,7 @@ after a rejection, and never to a later round.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `label` | string | |
-| `algorithm` | string | `ed25519`, `ecdsa`, `rsa` |
+| `algorithm` | string | `ed25519`, `ecdsa`, `rsa`, or `sk-ed25519`, `sk-ecdsa` for a FIDO2 security key |
 | `public_openssh` | string | `authorized_keys` format |
 | `private_openssh` | string | OpenSSH PEM format |
 | `passphrase` | string? | Only if the private key is itself encrypted |
@@ -163,6 +163,15 @@ stored as it is, with `passphrase` if it is encrypted. One in another format (PE
 PKCS#8, SEC1, PuTTY) is converted to unencrypted OpenSSH format, and its passphrase is not
 stored. RSA signs with `rsa-sha2-512` or `rsa-sha2-256`, as the server announces in
 `server-sig-algs`.
+
+A FIDO2 security key (`sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`)
+is stored the same way: `private_openssh` is the OpenSSH `*_sk` file, which holds the public
+key, the application (`ssh:`), flags and the key handle, while the private key never leaves
+the token. Signing in asks the token for a CTAP2 assertion over the sign-in data, as OpenSSH
+does, with a touch unless the key was made with `no-touch-required`, and with the PIN when
+the key was made with `verify-required` or the token asks for it. The key works only with the
+token it was made on. Clients make new ones with the same flags as `ssh-keygen -t ed25519-sk`
+(touch required, and optionally the PIN), and never as resident keys.
 
 With `certificate_openssh`, signing in tries the certificate first and the plain key after,
 as OpenSSH does. A client checks that the certificate is a user certificate for this key

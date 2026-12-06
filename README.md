@@ -17,7 +17,7 @@ The specs that bind every NetKitty repository live here:
 | `netkitty-model` | Item kinds, HLC, forward compatibility |
 | `netkitty-store` | Encrypted local SQLite store |
 | `netkitty-sync` | API client, sync engine, live updates |
-| `netkitty-ssh` | SSH, SFTP, port forwarding, known hosts, Telnet, serial ports, Mosh bootstrap |
+| `netkitty-ssh` | SSH, SFTP, port forwarding, known hosts, FIDO2 security keys, Telnet, serial ports, Mosh bootstrap |
 | `netkitty-ffi` | UniFFI surface for Swift, Kotlin and C# |
 | `netkitty-wasm` | wasm-bindgen surface for the web client |
 
@@ -67,7 +67,7 @@ scripts/build-apple.sh     # build/apple/NetKittyCore.xcframework and swift/netk
 scripts/apple-smoke/run.sh # compiles a Swift program against it and runs it
 ```
 
-Add the xcframework and `netkitty_ffi.swift` to the app target, and link the `Security`, `SystemConfiguration` and `IOKit` frameworks. IOKit lists serial ports. A sandboxed app also needs the `com.apple.security.device.serial` entitlement to open one. Slices are a list at the top of the script, so iOS is only more entries there.
+Add the xcframework and `netkitty_ffi.swift` to the app target, and link the `Security`, `SystemConfiguration`, `IOKit` and `AppKit` frameworks. IOKit lists serial ports and reaches FIDO2 security keys over USB HID. A sandboxed app also needs the `com.apple.security.device.serial` entitlement to open a serial port, and `com.apple.security.device.usb` to use a security key. Slices are a list at the top of the script, so iOS is only more entries there.
 
 ## WebAssembly build
 

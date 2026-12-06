@@ -13,6 +13,7 @@ use russh::{Disconnect, MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
 use crate::handler::ClientHandler;
+use crate::sk::{self, SecurityKeys};
 use crate::{Result, SshError, keys};
 
 /// Rounds in one keyboard-interactive exchange, so a server cannot keep the client busy
@@ -140,11 +141,13 @@ pub(crate) async fn authenticate(
     target: Target,
     credentials: Credentials,
     prompter: &dyn AuthPrompter,
+    security_keys: Option<&SecurityKeys>,
 ) -> Result<()> {
     let mut walk = Walk {
         handle,
         target,
         prompter,
+        security_keys,
         attempted: Vec::new(),
         offered: Vec::new(),
         key_error: None,
@@ -168,6 +171,7 @@ struct Walk<'a> {
     handle: &'a mut client::Handle<ClientHandler>,
     target: Target,
     prompter: &'a dyn AuthPrompter,
+    security_keys: Option<&'a SecurityKeys>,
     attempted: Vec<AuthKind>,
     offered: Vec<AuthKind>,
     /// Why a saved key could not be used, which matters only if nothing else works.
@@ -293,6 +297,8 @@ impl Walk<'_> {
         let key_error = self.key_error.take();
         match key_error {
             Some(error) if self.attempted.is_empty() => error,
+            // Says what to do about the token, which a bare failure would not.
+            Some(error @ SshError::SecurityKey(_)) => error,
             other => SshError::AuthFailed {
                 attempted: core::mem::take(&mut self.attempted),
                 offered: core::mem::take(&mut self.offered),
@@ -313,6 +319,11 @@ impl Walk<'_> {
                 return Ok(None);
             }
         };
+        if sk::is_security_key(&key) {
+            return self
+                .try_security_key(&key, credential.certificate.as_deref())
+                .await;
+        }
         self.note_attempt(AuthKind::PublicKey);
         let rsa_hash = if key.algorithm().is_rsa() {
             self.handle.best_supported_rsa_hash().await?
@@ -366,6 +377,91 @@ impl Walk<'_> {
                 .authenticate_publickey(username.as_str(), signed)
                 .await?,
         ))
+    }
+
+    /// Signs in with a key whose private half is on a FIDO2 token: the certificate first,
+    /// if there is one for it, then the key. `None` when the token cannot be used, which
+    /// leaves the other methods to try and keeps the reason.
+    async fn try_security_key(
+        &mut self,
+        key: &russh::keys::PrivateKey,
+        certificate: Option<&str>,
+    ) -> Result<Option<AuthResult>> {
+        let Some(keys) = self.security_keys else {
+            self.key_error = Some(SshError::SecurityKey(
+                "this key is on a FIDO2 security key, which this build cannot use".to_owned(),
+            ));
+            return Ok(None);
+        };
+        self.note_attempt(AuthKind::PublicKey);
+        let username = self.target.username.clone();
+        let mut signer = sk::SkSigner {
+            keys,
+            key,
+            notice: sk::SkNotice {
+                purpose: sk::SkPurpose::SignIn,
+                host: Some(self.target.host.clone()),
+                port: Some(self.target.port),
+                username: Some(username.clone()),
+                jump_index: self.target.jump_index,
+                key_fingerprint: Some(
+                    key.public_key()
+                        .fingerprint(russh::keys::HashAlg::Sha256)
+                        .to_string(),
+                ),
+            },
+        };
+        let certificate = certificate
+            .and_then(|text| keys::parse_certificate(text).ok())
+            .filter(|certificate| certificate.public_key() == key.public_key().key_data());
+        let result = match certificate {
+            Some(certificate) => {
+                let first = self
+                    .handle
+                    .authenticate_certificate_with(
+                        username.as_str(),
+                        certificate,
+                        None,
+                        &mut signer,
+                    )
+                    .await;
+                match first {
+                    Ok(AuthResult::Failure {
+                        ref remaining_methods,
+                        partial_success: false,
+                    }) if offers(remaining_methods, MethodKind::PublicKey) => {
+                        self.handle
+                            .authenticate_publickey_with(
+                                username.as_str(),
+                                key.public_key().clone(),
+                                None,
+                                &mut signer,
+                            )
+                            .await
+                    }
+                    other => other,
+                }
+            }
+            None => {
+                self.handle
+                    .authenticate_publickey_with(
+                        username.as_str(),
+                        key.public_key().clone(),
+                        None,
+                        &mut signer,
+                    )
+                    .await
+            }
+        };
+        match result {
+            Ok(result) => Ok(Some(result)),
+            Err(sk::SkSignError::Send) => Err(SshError::SessionClosed),
+            Err(sk::SkSignError::Sign(SshError::AuthCancelled)) => Err(SshError::AuthCancelled),
+            Err(sk::SkSignError::Sign(error)) => {
+                self.key_error = Some(error);
+                Ok(None)
+            }
+        }
     }
 
     async fn try_password(&mut self, saved: Option<&Zeroizing<String>>) -> Result<AuthResult> {

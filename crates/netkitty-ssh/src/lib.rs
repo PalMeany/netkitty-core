@@ -23,6 +23,7 @@ mod serial;
 mod session;
 mod sftp;
 mod shell;
+mod sk;
 mod ssh_config;
 mod telnet;
 mod terminal;
@@ -60,6 +61,15 @@ pub use session::{
 };
 pub use sftp::{EntryKind, ProgressFn, SftpClient, SftpEntry};
 pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};
+#[cfg(all(feature = "fido2", any(target_os = "macos", target_os = "linux")))]
+pub use sk::HidSecurityKey;
+pub use sk::{
+    Assertion as SkAssertion, AssertionRequest as SkAssertionRequest,
+    CredentialRequest as SkCredentialRequest, NewCredential as SkNewCredential, SK_APPLICATION,
+    SK_RESIDENT, SK_USER_PRESENCE_REQUIRED, SK_USER_VERIFICATION_REQUIRED, SecurityKey,
+    SecurityKeyPrompter, SecurityKeys, SkAlgorithm, SkError, SkNotice, SkPurpose, is_security_key,
+    sk_key_file, sk_signature_blob,
+};
 pub use ssh_config::{
     ConfigForward, ConfigHost, ConfigJump, ConfigSkip, SshConfig, parse_ssh_config,
 };

@@ -1130,3 +1130,143 @@ async fn a_mosh_host_starts_the_server_over_ssh_and_describes_the_client() {
         Err(CoreError::Cancelled)
     ));
 }
+
+/// The app's side of a security key: counts touches and answers PINs from a script.
+#[derive(Default)]
+struct KeyUser {
+    pins: Mutex<VecDeque<Option<String>>>,
+    touches: Mutex<Vec<SecurityKeyRequest>>,
+    finished: Mutex<usize>,
+    pin_requests: Mutex<Vec<(SecurityKeyRequest, bool)>>,
+}
+
+#[async_trait]
+impl SecurityKeyPrompter for KeyUser {
+    fn on_touch_needed(&self, request: SecurityKeyRequest) {
+        self.touches.lock().unwrap().push(request);
+    }
+    fn on_touch_finished(&self) {
+        *self.finished.lock().unwrap() += 1;
+    }
+    async fn request_pin(&self, request: SecurityKeyRequest, retry: bool) -> Option<String> {
+        self.pin_requests.lock().unwrap().push((request, retry));
+        self.pins.lock().unwrap().pop_front().flatten()
+    }
+}
+
+fn sk_key(app: &App, id: &str) -> SshKeyRecord {
+    app.core
+        .list_ssh_keys()
+        .unwrap()
+        .into_iter()
+        .find(|key| key.id.as_deref() == Some(id))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_security_key_is_made_on_the_token_and_signs_in_with_a_touch() {
+    let app = local_app().await;
+    let token = ssh_support::SoftwareToken::with_pin("2468");
+    app.core.set_security_key_for_testing(Some(token.clone()));
+    let user = Arc::new(KeyUser {
+        pins: Mutex::new(vec![Some("2468".to_owned()), Some("2468".to_owned())].into()),
+        ..KeyUser::default()
+    });
+    app.core.set_security_key_prompter(Some(user.clone()));
+
+    let key_id = app
+        .core
+        .generate_security_key("yubikey".to_owned(), SecurityKeyType::Ed25519, false)
+        .await
+        .unwrap();
+    let key = sk_key(&app, &key_id);
+    assert_eq!(key.algorithm, "sk-ed25519");
+    assert!(
+        key.public_openssh
+            .starts_with("sk-ssh-ed25519@openssh.com ")
+    );
+    assert!(key.passphrase.is_none());
+
+    let server = TestServer::start_with(
+        "host_a",
+        ssh_support::AuthPolicy {
+            extra_authorized: vec![key.public_openssh.clone()],
+            ..ssh_support::AuthPolicy::offering(&[russh::MethodKind::PublicKey])
+        },
+    )
+    .await;
+    let identity = app
+        .core
+        .save_identity(IdentityRecord {
+            id: None,
+            label: "alice".to_owned(),
+            username: USER.to_owned(),
+            password: None,
+            ssh_key_id: Some(key_id),
+            read_only: false,
+            extra_json: String::new(),
+        })
+        .unwrap();
+    let mut host = new_host("fido", "127.0.0.1", server.address.port());
+    host.identity_id = Some(identity);
+    let host_id = app.core.save_host(host).unwrap();
+    let connection = connect(&app, &host_id).await.unwrap();
+    assert!(!connection.is_closed());
+
+    assert_eq!(token.calls(), ["make pin", "sign pin"]);
+    let touches = user.touches.lock().unwrap().clone();
+    // One failed try each before the token asked for its PIN, then one that worked.
+    assert_eq!(touches.len(), 4);
+    assert_eq!(*user.finished.lock().unwrap(), 4);
+    assert_eq!(touches[0].purpose, SecurityKeyPurpose::Generate);
+    let signing = touches.last().unwrap();
+    assert_eq!(signing.purpose, SecurityKeyPurpose::SignIn);
+    assert_eq!(signing.username.as_deref(), Some(USER));
+    assert_eq!(signing.port, Some(server.address.port()));
+    assert_eq!(
+        signing.key_fingerprint,
+        Some(key.fingerprint_sha256.clone())
+    );
+    assert_eq!(user.pin_requests.lock().unwrap().len(), 2);
+
+    // Without a prompter, a token that needs a PIN cannot be used, and that is the error.
+    app.core.set_security_key_prompter(None);
+    let failed = connect(&app, &host_id).await;
+    assert!(
+        matches!(&failed, Err(CoreError::SecurityKeyFailed { reason }) if reason.contains("PIN")),
+        "{:?}",
+        failed.err()
+    );
+}
+
+#[tokio::test]
+async fn security_key_files_import_and_a_build_without_a_token_says_so() {
+    let app = local_app().await;
+    let token = Arc::new(ssh_support::SoftwareToken::default());
+    app.core.set_security_key_for_testing(Some(token.clone()));
+    app.core
+        .set_security_key_prompter(Some(Arc::new(KeyUser::default())));
+    let made = app
+        .core
+        .generate_security_key("k".to_owned(), SecurityKeyType::EcdsaP256, false)
+        .await
+        .unwrap();
+    let file = sk_key(&app, &made).private_openssh;
+    let imported = app
+        .core
+        .import_ssh_key("imported".to_owned(), file, None)
+        .unwrap();
+    let imported = sk_key(&app, &imported);
+    assert_eq!(imported.algorithm, "sk-ecdsa");
+    assert_eq!(
+        imported.fingerprint_sha256,
+        sk_key(&app, &made).fingerprint_sha256
+    );
+
+    app.core.set_security_key_for_testing(None);
+    let refused = app
+        .core
+        .generate_security_key("k".to_owned(), SecurityKeyType::Ed25519, false)
+        .await;
+    assert!(matches!(refused, Err(CoreError::SecurityKeyFailed { .. })));
+}

@@ -16,9 +16,11 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["cli"]
 
 [features]
-default = ["serial"]
+default = ["serial", "fido2"]
 # Serial ports through the serialport crate. macOS and Linux.
 serial = ["netkitty-ssh/serial"]
+# FIDO2 security keys over USB HID. macOS and Linux.
+fido2 = ["netkitty-ssh/fido2"]
 # The bindgen CLI, used by scripts/build-apple.sh.
 cli = ["uniffi/cli"]
 

@@ -83,6 +83,10 @@ pub enum SshError {
     /// The proxy could not be reached, refused the credentials, or could not connect on.
     #[error("proxy error: {0}")]
     Proxy(String),
+    /// A FIDO2 security key could not sign or make a key: none plugged in, a wrong or
+    /// missing PIN, no touch, or no support for security keys in this build.
+    #[error("security key: {0}")]
+    SecurityKey(String),
     /// `mosh-server` could not be started, or did not say where to connect.
     #[error("Mosh error: {0}")]
     Mosh(String),

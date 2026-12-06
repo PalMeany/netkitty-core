@@ -3,7 +3,8 @@ use std::sync::Arc;
 use netkitty_sync::{LiveMode, SyncError, SyncListener, SyncReport, TokenSink, Tokens};
 
 use crate::{
-    AuthPromptRequest, AuthPromptResponse, CoreError, LiveState, PresentedHostKey, SyncSummary,
+    AuthPromptRequest, AuthPromptResponse, CoreError, LiveState, PresentedHostKey,
+    SecurityKeyRequest, SyncSummary,
 };
 
 pub(crate) const KEY_ACCOUNT: &str = "account_key";
@@ -41,6 +42,19 @@ pub trait HostKeyVerifier: Send + Sync {
 #[async_trait::async_trait]
 pub trait AuthPrompter: Send + Sync {
     async fn prompt(&self, request: AuthPromptRequest) -> AuthPromptResponse;
+}
+
+/// Talks to the user about a FIDO2 security key. Calls arrive on a core thread.
+#[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
+pub trait SecurityKeyPrompter: Send + Sync {
+    /// The key is waiting to be touched. Show that until `on_touch_finished`.
+    fn on_touch_needed(&self, request: SecurityKeyRequest);
+    fn on_touch_finished(&self);
+    /// The key's PIN, or `None` to cancel, which fails the sign-in with
+    /// [`CoreError::AuthCancelled`]. `retry` is true after a wrong PIN. The PIN is a
+    /// secret: do not log or keep it.
+    async fn request_pin(&self, request: SecurityKeyRequest, retry: bool) -> Option<String>;
 }
 
 /// Receives terminal output. Calls arrive in order, on a core thread.

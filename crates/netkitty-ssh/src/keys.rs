@@ -16,7 +16,7 @@ use crate::{Result, SshError};
 /// The public facts of a private key, for building an `ssh_key` item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInfo {
-    /// `ed25519`, `ecdsa` or `rsa`.
+    /// `ed25519`, `ecdsa`, `rsa`, or `sk-ed25519` or `sk-ecdsa` for a FIDO2 security key.
     pub algorithm: String,
     /// `authorized_keys` format.
     pub public_openssh: String,
@@ -104,11 +104,13 @@ pub(crate) fn parse_key(pem: &str, passphrase: Option<&str>) -> Result<PrivateKe
     decode_secret_key(pem, passphrase).map_err(|_| SshError::InvalidKey)
 }
 
-fn key_info(key: &PrivateKey) -> Result<KeyInfo> {
+pub(crate) fn key_info(key: &PrivateKey) -> Result<KeyInfo> {
     let algorithm = match key.algorithm() {
         Algorithm::Ed25519 => "ed25519",
         Algorithm::Ecdsa { .. } => "ecdsa",
         Algorithm::Rsa { .. } => "rsa",
+        Algorithm::SkEd25519 => "sk-ed25519",
+        Algorithm::SkEcdsaSha2NistP256 => "sk-ecdsa",
         other => return Err(SshError::UnsupportedKey(other.as_str().to_owned())),
     };
     let public_openssh = key

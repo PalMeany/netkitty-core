@@ -127,6 +127,8 @@ pub struct AuthPolicy {
     /// Accepts user certificates for [`USER`] signed by this fixture key, like
     /// `TrustedUserCAKeys`.
     pub trusted_ca: Option<&'static str>,
+    /// More authorized keys, as `authorized_keys` lines.
+    pub extra_authorized: Vec<String>,
 }
 
 impl Default for AuthPolicy {
@@ -149,6 +151,7 @@ impl Default for AuthPolicy {
             refuse_agent: false,
             open_agent_unasked: false,
             trusted_ca: None,
+            extra_authorized: Vec::new(),
         }
     }
 }
@@ -987,6 +990,12 @@ impl TestServer {
                     .public_key()
                     .clone(),
             ])
+            .chain(
+                policy
+                    .extra_authorized
+                    .iter()
+                    .map(|line| PublicKey::from_openssh(line).unwrap()),
+            )
             .collect();
         let root = Arc::new(tempfile::tempdir().unwrap());
         let observed = Arc::new(Mutex::new(Observed::default()));
@@ -1612,4 +1621,166 @@ async fn telnet_serve(mut socket: TcpStream, echo: bool, seen: Arc<Mutex<TelnetS
         }
     }
     seen.lock().unwrap().hung_up = true;
+}
+
+/// A FIDO2 token in software, for tests: it keeps its keys in memory and signs as a real
+/// token does, over the authenticator data and the hash of the message. With a PIN set,
+/// every call needs it.
+#[derive(Default)]
+pub struct SoftwareToken {
+    keys: Mutex<HashMap<Vec<u8>, PrivateKey>>,
+    counter: std::sync::atomic::AtomicU32,
+    pub pin: Option<&'static str>,
+    /// Every call, as `make`, `sign`, `sign without touch`, with ` pin` when one came.
+    pub calls: Mutex<Vec<String>>,
+}
+
+impl SoftwareToken {
+    pub fn with_pin(pin: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            pin: Some(pin),
+            ..Self::default()
+        })
+    }
+
+    fn check_pin(&self, given: Option<&Zeroizing<String>>) -> Result<bool, netkitty_ssh::SkError> {
+        match (self.pin, given) {
+            (None, _) => Ok(false),
+            (Some(_), None) => Err(netkitty_ssh::SkError::PinRequired),
+            (Some(pin), Some(given)) if given.as_str() == pin => Ok(true),
+            (Some(_), Some(_)) => Err(netkitty_ssh::SkError::PinInvalid),
+        }
+    }
+
+    fn note(&self, call: &str, pin: bool) {
+        let suffix = if pin { " pin" } else { "" };
+        self.calls.lock().unwrap().push(format!("{call}{suffix}"));
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// An ASN.1 DER `Ecdsa-Sig-Value` from SSH's `mpint r, mpint s`, as tokens return it.
+fn ssh_ecdsa_to_der(ssh: &[u8]) -> Vec<u8> {
+    let mut reader = ssh;
+    let mut integers = Vec::new();
+    for _ in 0..2 {
+        let length = u32::from_be_bytes(reader[..4].try_into().unwrap()) as usize;
+        let value = &reader[4..4 + length];
+        reader = &reader[4 + length..];
+        let mut integer = vec![0x02, value.len() as u8];
+        integer.extend_from_slice(value);
+        integers.extend(integer);
+    }
+    let mut der = vec![0x30, integers.len() as u8];
+    der.extend(integers);
+    der
+}
+
+impl netkitty_ssh::SecurityKey for SoftwareToken {
+    fn get_assertion(
+        &self,
+        request: &netkitty_ssh::SkAssertionRequest,
+    ) -> Result<netkitty_ssh::SkAssertion, netkitty_ssh::SkError> {
+        use russh::keys::HashAlg;
+        use russh::keys::signature::Signer;
+        let verified = self.check_pin(request.pin.as_ref())?;
+        let call = if request.user_presence {
+            "sign"
+        } else {
+            "sign without touch"
+        };
+        self.note(call, verified);
+        let keys = self.keys.lock().unwrap();
+        let key = keys
+            .get(&request.key_handle)
+            .ok_or(netkitty_ssh::SkError::WrongDevice)?;
+        let mut flags = 0u8;
+        if request.user_presence {
+            flags |= 0x01;
+        }
+        if verified {
+            flags |= 0x04;
+        }
+        let counter = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut signed = HashAlg::Sha256.digest(request.application.as_bytes());
+        signed.push(flags);
+        signed.extend_from_slice(&counter.to_be_bytes());
+        signed.extend(HashAlg::Sha256.digest(&request.message));
+        let signature: russh::keys::ssh_key::Signature =
+            Signer::try_sign(key.key_data(), &signed).unwrap();
+        let signature = match request.algorithm {
+            netkitty_ssh::SkAlgorithm::Ed25519 => signature.as_bytes().to_vec(),
+            netkitty_ssh::SkAlgorithm::EcdsaP256 => ssh_ecdsa_to_der(signature.as_bytes()),
+        };
+        Ok(netkitty_ssh::SkAssertion {
+            flags,
+            counter,
+            signature,
+        })
+    }
+
+    fn make_credential(
+        &self,
+        request: &netkitty_ssh::SkCredentialRequest,
+    ) -> Result<netkitty_ssh::SkNewCredential, netkitty_ssh::SkError> {
+        let verified = self.check_pin(request.pin.as_ref())?;
+        self.note("make", verified);
+        let key_type = match request.algorithm {
+            netkitty_ssh::SkAlgorithm::Ed25519 => netkitty_ssh::KeyType::Ed25519,
+            netkitty_ssh::SkAlgorithm::EcdsaP256 => netkitty_ssh::KeyType::EcdsaP256,
+        };
+        let generated = netkitty_ssh::generate_key(key_type, "token").unwrap();
+        let key = PrivateKey::from_openssh(generated.private_openssh.as_str()).unwrap();
+        let public_key = match key.public_key().key_data() {
+            russh::keys::ssh_key::public::KeyData::Ed25519(public) => public.0.to_vec(),
+            russh::keys::ssh_key::public::KeyData::Ecdsa(public) => public.as_sec1_bytes().to_vec(),
+            _ => unreachable!("only the two kinds are made"),
+        };
+        let mut keys = self.keys.lock().unwrap();
+        let key_handle = format!("handle-{}", keys.len()).into_bytes();
+        keys.insert(key_handle.clone(), key);
+        Ok(netkitty_ssh::SkNewCredential {
+            key_handle,
+            public_key,
+        })
+    }
+}
+
+/// Plays the user at a security key: counts touches, answers PIN prompts from a script
+/// (`None` cancels, as does running out), and records what it was asked.
+#[derive(Default)]
+pub struct TokenUser {
+    pins: Mutex<VecDeque<Option<&'static str>>>,
+    pub touches: AtomicUsize,
+    pub finished: AtomicUsize,
+    pub asked: Mutex<Vec<(netkitty_ssh::SkNotice, bool)>>,
+}
+
+impl TokenUser {
+    pub fn typing(pins: Vec<Option<&'static str>>) -> Arc<Self> {
+        Arc::new(Self {
+            pins: Mutex::new(pins.into()),
+            ..Self::default()
+        })
+    }
+}
+
+#[async_trait]
+impl netkitty_ssh::SecurityKeyPrompter for TokenUser {
+    fn touch_needed(&self, _notice: &netkitty_ssh::SkNotice) {
+        self.touches.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn touch_finished(&self) {
+        self.finished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn pin(&self, notice: &netkitty_ssh::SkNotice, retry: bool) -> Option<Zeroizing<String>> {
+        self.asked.lock().unwrap().push((notice.clone(), retry));
+        let pin = self.pins.lock().unwrap().pop_front().flatten()?;
+        Some(Zeroizing::new(pin.to_owned()))
+    }
 }

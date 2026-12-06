@@ -17,6 +17,7 @@ use crate::handler::{ClientHandler, HostKeyFailure, RemoteTargets};
 use crate::known_hosts::{HostKeyVerifier, KnownHosts, normalize_host};
 use crate::log::{ConnectionLog, LogEntry};
 use crate::proxy::{self, ProxyOptions};
+use crate::sk::SecurityKeys;
 use crate::{Result, SshError};
 
 /// Used when a host sets no `keepalive_secs`.
@@ -88,6 +89,9 @@ pub struct ConnectOptions {
     /// The proxy that carries the connection to the first hop: the first jump host, or
     /// the destination when there is none.
     pub proxy: Option<ProxyOptions>,
+    /// The FIDO2 token for `*_sk` keys, on any hop. Without it, such a key is skipped as
+    /// unusable.
+    pub security_keys: Option<SecurityKeys>,
 }
 
 /// Environment values may hold tokens, so only their names are shown.
@@ -106,6 +110,7 @@ impl fmt::Debug for ConnectOptions {
             .field("agent_forwarding", &self.agent_forwarding)
             .field("agent_socket", &self.agent_socket)
             .field("proxy", &self.proxy)
+            .field("security_keys", &self.security_keys)
             .finish()
     }
 }
@@ -131,6 +136,7 @@ impl ConnectOptions {
             agent_forwarding: false,
             agent_socket: None,
             proxy: None,
+            security_keys: None,
         }
     }
 }
@@ -296,6 +302,7 @@ struct Route<'a> {
     log: ConnectionLog,
     /// The local agent, for the destination's agent channels.
     agent_socket: Option<PathBuf>,
+    security_keys: Option<SecurityKeys>,
 }
 
 impl Route<'_> {
@@ -355,7 +362,14 @@ impl Route<'_> {
             jump_index: hop.place.jump_index,
         };
         let username = target.username.clone();
-        auth::authenticate(&mut handle, target, hop.credentials, self.prompter.as_ref()).await?;
+        auth::authenticate(
+            &mut handle,
+            target,
+            hop.credentials,
+            self.prompter.as_ref(),
+            self.security_keys.as_ref(),
+        )
+        .await?;
         self.log.info(format!("Signed in as {username}"));
         Ok(handle)
     }
@@ -441,6 +455,7 @@ async fn establish(
         attempt,
         log,
         agent_socket: agent_socket.clone(),
+        security_keys: options.security_keys,
     };
     let destination = (
         hops.last()

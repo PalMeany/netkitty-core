@@ -28,7 +28,8 @@ use zeroize::Zeroizing;
 
 use crate::foreign::{
     AuthPrompter, DelegateListener, HostKeyVerifier, KEY_ACCESS_TOKEN, KEY_ACCOUNT,
-    KEY_REFRESH_TOKEN, SecretStore, SecretTokenSink, SyncDelegate, secret_key_name,
+    KEY_REFRESH_TOKEN, SecretStore, SecretTokenSink, SecurityKeyPrompter, SyncDelegate,
+    secret_key_name,
 };
 use crate::records::{Meta, parse_item_id, parse_list};
 use crate::runtime::{on_runtime, spawn};
@@ -42,7 +43,11 @@ use crate::{
     ServerInfo, SnippetRecord, SshCertificateFacts, SshConfigParse, SshKeyFacts, SshKeyRecord,
     SshKeyType, SyncSummary, TelnetConnection, TerminalDelegate,
 };
-use crate::{MoshBootstrap, MoshClientLaunch, ProcessEnvVar};
+use crate::{
+    MoshBootstrap, MoshClientLaunch, ProcessEnvVar, SecurityKeyPurpose, SecurityKeyRequest,
+    SecurityKeyType,
+};
+use netkitty_ssh::SecurityKeys;
 
 /// The API client and engine for one server URL.
 struct Remote {
@@ -67,6 +72,9 @@ struct Inner {
     lock_generation: AtomicU64,
     /// Where agent forwarding finds the local agent.
     agent: Mutex<AgentSource>,
+    /// The FIDO2 token for `*_sk` keys: USB HID when built with `fido2`.
+    security_device: Mutex<Option<Arc<dyn netkitty_ssh::SecurityKey>>>,
+    security_prompter: Mutex<Option<Arc<dyn SecurityKeyPrompter>>>,
 }
 
 /// The local SSH agent for agent forwarding.
@@ -514,6 +522,15 @@ impl Inner {
         }
     }
 
+    /// The token and prompter for `*_sk` keys, if this build can use a token.
+    fn security_keys(&self) -> Option<SecurityKeys> {
+        let device = locked(&self.security_device).clone()?;
+        let prompter = locked(&self.security_prompter)
+            .clone()
+            .map(|prompter| Arc::new(ForeignSecurityPrompter(prompter)) as _);
+        Some(SecurityKeys { device, prompter })
+    }
+
     /// The username and saved secrets for signing in to `host`.
     fn sign_in_for(&self, host: &netkitty_model::Host) -> Option<(String, Credentials)> {
         let identity = self.identity_for(host)?;
@@ -625,6 +642,7 @@ impl Inner {
             options.agent_forwarding = true;
             options.agent_socket = self.agent_socket();
         }
+        options.security_keys = self.security_keys();
         Ok(options)
     }
 
@@ -886,6 +904,60 @@ impl netkitty_ssh::AuthPrompter for ForeignPrompter {
     }
 }
 
+struct ForeignSecurityPrompter(Arc<dyn SecurityKeyPrompter>);
+
+fn security_request(notice: &netkitty_ssh::SkNotice) -> SecurityKeyRequest {
+    SecurityKeyRequest {
+        purpose: match notice.purpose {
+            netkitty_ssh::SkPurpose::SignIn => SecurityKeyPurpose::SignIn,
+            netkitty_ssh::SkPurpose::Generate => SecurityKeyPurpose::Generate,
+        },
+        host: notice.host.clone(),
+        port: notice.port,
+        username: notice.username.clone(),
+        jump_index: notice.jump_index,
+        key_fingerprint: notice.key_fingerprint.clone(),
+    }
+}
+
+#[async_trait]
+impl netkitty_ssh::SecurityKeyPrompter for ForeignSecurityPrompter {
+    fn touch_needed(&self, notice: &netkitty_ssh::SkNotice) {
+        self.0.on_touch_needed(security_request(notice));
+    }
+
+    fn touch_finished(&self) {
+        self.0.on_touch_finished();
+    }
+
+    async fn pin(&self, notice: &netkitty_ssh::SkNotice, retry: bool) -> Option<Zeroizing<String>> {
+        self.0
+            .request_pin(security_request(notice), retry)
+            .await
+            .map(Zeroizing::new)
+    }
+}
+
+/// The USB token, when this build has one.
+fn hardware_security_key() -> Option<Arc<dyn netkitty_ssh::SecurityKey>> {
+    #[cfg(all(feature = "fido2", any(target_os = "macos", target_os = "linux")))]
+    {
+        Some(Arc::new(netkitty_ssh::HidSecurityKey))
+    }
+    #[cfg(not(all(feature = "fido2", any(target_os = "macos", target_os = "linux"))))]
+    {
+        None
+    }
+}
+
+/// Whether this build can sign with FIDO2 security keys and make new ones (USB, on macOS
+/// and Linux). Without it, `*_sk` keys still import and are skipped at sign-in with a
+/// reason.
+#[uniffi::export]
+pub fn security_keys_supported() -> bool {
+    hardware_security_key().is_some()
+}
+
 struct ForeignVerifier(Arc<dyn HostKeyVerifier>);
 
 #[async_trait]
@@ -1033,6 +1105,8 @@ impl NetKittyCore {
                 pending: Mutex::new(Vec::new()),
                 lock_generation: AtomicU64::new(0),
                 agent: Mutex::new(AgentSource::Environment),
+                security_device: Mutex::new(hardware_security_key()),
+                security_prompter: Mutex::new(None),
             }),
         }))
     }
@@ -1042,6 +1116,12 @@ impl NetKittyCore {
     #[doc(hidden)]
     pub fn set_agent_socket_for_testing(&self, socket: Option<String>) {
         *locked(&self.inner.agent) = AgentSource::Fixed(socket.map(Into::into));
+    }
+
+    /// Uses this token instead of USB, or none. For tests, which never touch a real key.
+    #[doc(hidden)]
+    pub fn set_security_key_for_testing(&self, device: Option<Arc<dyn netkitty_ssh::SecurityKey>>) {
+        *locked(&self.inner.security_device) = device;
     }
 
     /// Builds a core on injected transports, for tests. It sees no local agent until
@@ -2024,6 +2104,44 @@ impl NetKittyCore {
         .await
     }
 
+    /// Sets who tells the user to touch their security key and asks for its PIN, for
+    /// every later connect and `generate_security_key`. `None` removes it, after which a
+    /// key that needs a PIN cannot be used.
+    pub fn set_security_key_prompter(&self, prompter: Option<Arc<dyn SecurityKeyPrompter>>) {
+        *locked(&self.inner.security_prompter) = prompter;
+    }
+
+    /// Makes a new key on the plugged-in FIDO2 token, as `ssh-keygen -t ed25519-sk` or
+    /// `ecdsa-sk` would, and stores it as an `ssh_key` item whose file holds the key handle
+    /// (the private key stays on the token). The prompter set with
+    /// [`Self::set_security_key_prompter`] is told to ask for a touch, and for the PIN if
+    /// the token has one. With `require_pin`, the key needs the PIN on every use
+    /// (`verify-required`). Fails with [`CoreError::SecurityKeyFailed`] when there is no
+    /// token, more than one, or this build has no security key support, and with
+    /// [`CoreError::AuthCancelled`] when the PIN prompt is cancelled.
+    pub async fn generate_security_key(
+        &self,
+        label: String,
+        key_type: SecurityKeyType,
+        require_pin: bool,
+    ) -> Result<String, CoreError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            let keys = inner
+                .security_keys()
+                .ok_or_else(|| CoreError::SecurityKeyFailed {
+                    reason: "this build cannot use security keys".to_owned(),
+                })?;
+            let algorithm = match key_type {
+                SecurityKeyType::Ed25519 => netkitty_ssh::SkAlgorithm::Ed25519,
+                SecurityKeyType::EcdsaP256 => netkitty_ssh::SkAlgorithm::EcdsaP256,
+            };
+            let generated = keys.generate(algorithm, require_pin, &label).await?;
+            inner.save(None, &generated_item(label, &generated))
+        })
+        .await
+    }
+
     /// Validates a private key and stores it as an `ssh_key` item. OpenSSH format is kept
     /// as it is, with `passphrase` if the key is encrypted. PEM PKCS#1, PKCS#8 (also
     /// encrypted), SEC1 and PuTTY keys are converted to unencrypted OpenSSH format, and
@@ -2372,6 +2490,7 @@ impl NetKittyCore {
                 options.agent_forwarding = true;
                 options.agent_socket = inner.agent_socket();
             }
+            options.security_keys = inner.security_keys();
             let session = inner
                 .open_session(options, verifier, prompter, cancel.token())
                 .await?;

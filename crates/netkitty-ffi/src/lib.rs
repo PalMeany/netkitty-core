@@ -30,7 +30,8 @@ pub use crate::core::{
 };
 pub use error::CoreError;
 pub use foreign::{
-    AuthPrompter, HostKeyVerifier, SecretStore, SyncDelegate, TerminalDelegate, TransferDelegate,
+    AuthPrompter, HostKeyVerifier, SecretStore, SecurityKeyPrompter, SyncDelegate,
+    TerminalDelegate, TransferDelegate,
 };
 pub use records::*;
 pub use ssh::{CancelHandle, PortForwardHandle, SftpSession, SshConnection, TerminalSession};

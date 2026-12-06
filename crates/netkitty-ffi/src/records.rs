@@ -1456,3 +1456,33 @@ pub struct MoshClientLaunch {
     pub arguments: Vec<String>,
     pub environment: Vec<ProcessEnvVar>,
 }
+
+/// Why a security key is being used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SecurityKeyPurpose {
+    SignIn,
+    Generate,
+}
+
+/// What a security key prompt is about, so that the app can word it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SecurityKeyRequest {
+    pub purpose: SecurityKeyPurpose,
+    /// For signing in: where, and as whom.
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    /// `Some` when signing in to a jump host, counting from 0.
+    pub jump_index: Option<u32>,
+    /// `SHA256:…` of the key, for signing in.
+    pub key_fingerprint: Option<String>,
+}
+
+/// The kinds of key `generate_security_key` makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SecurityKeyType {
+    /// `sk-ssh-ed25519@openssh.com`. Most tokens since 2020 make these.
+    Ed25519,
+    /// `sk-ecdsa-sha2-nistp256@openssh.com`. Every FIDO2 token makes these.
+    EcdsaP256,
+}
