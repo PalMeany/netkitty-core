@@ -17,9 +17,12 @@ required-features = ["cli"]
 
 [features]
 default = ["serial", "fido2"]
-# Serial ports through the serialport crate. macOS and Linux.
+# Serial ports through the serialport crate: /dev/cu.* and /dev/tty* on macOS and Linux,
+# COM ports on Windows.
 serial = ["netkitty-ssh/serial"]
-# FIDO2 security keys over USB HID. macOS and Linux.
+# FIDO2 security keys over USB HID. macOS and Linux. On Windows it compiles to nothing:
+# ctap-hid-fido2 builds there, but Windows lets only elevated processes talk HID to a
+# FIDO device, and the supported route for apps is webauthn.dll, which is not done yet.
 fido2 = ["netkitty-ssh/fido2"]
 # The bindgen CLI, used by scripts/build-apple.sh.
 cli = ["uniffi/cli"]
