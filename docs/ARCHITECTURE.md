@@ -95,6 +95,8 @@ These calls are easy to miss, because each exists for a situation a client has t
 | A picker in change-password or recovery needs a default | `status().security` | `accountSecurity()` |
 | Abandoning a registration | Drop the object, which leaves nothing behind | Do nothing |
 | A terminal or SFTP open should stop | Pass a `CancelHandle` and cancel it | Not applicable |
+| Something a host asks for did not happen: agent forwarding, an environment variable | `SshConnection.connection_log()`, read again after `open_terminal` | Not applicable |
+| Importing `~/.ssh/config` or `known_hosts` | Read the file, then `parse_ssh_config(contents)`, or `parse_known_hosts_for_vault(contents)` and `import_known_hosts(entries)` | Not applicable |
 | Secrets for one item are needed | Always in the record | `getItem(id, true)` |
 | Ending a session with writes neither pushed nor stored (`unsynced_writes`, from `lock`, `logout`, and `login` or a completed flow over an open session) | Not applicable: SQLite keeps them | Sync, or `exportState`, store it and `confirmStateSaved`, or `lock(true)` |
 

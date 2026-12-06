@@ -707,3 +707,123 @@ async fn a_certificate_attached_to_a_key_signs_in() {
     app.core.set_ssh_certificate(key_id, None).unwrap();
     assert!(connect(&app, &host_id).await.is_err());
 }
+
+#[test]
+fn ssh_config_suggestions_cross_the_boundary() {
+    let parsed = parse_ssh_config(ssh_support::fixture("ssh_config"));
+    let web = &parsed.hosts[1];
+    assert_eq!((web.alias.as_str(), web.port), ("web", 22));
+    assert!(web.agent_forwarding);
+    assert_eq!(web.jump_hosts[0].alias.as_deref(), Some("bastion"));
+    assert_eq!(web.forwards[0].kind, "local");
+    assert_eq!(web.forwards[0].bind_address, "127.0.0.1");
+    assert_eq!(web.forwards[3].kind, "dynamic");
+    assert_eq!(web.env[0].name, "LANG");
+    assert_eq!(parsed.hosts[0].port, 2222);
+    assert_eq!(parsed.skipped.len(), 4);
+}
+
+#[tokio::test]
+async fn known_hosts_import_merges_without_replacing() {
+    let app = local_app().await;
+    let mut hashed = new_host("hashed", "hashed.example.com", 2200);
+    hashed.identity_id = None;
+    app.core.save_host(hashed).unwrap();
+
+    let plain = app
+        .core
+        .parse_known_hosts_for_vault(ssh_support::fixture("known_hosts"))
+        .unwrap();
+    assert_eq!(plain.entries.len(), 3);
+    assert_eq!(plain.skipped.len(), 3);
+    let hashed = app
+        .core
+        .parse_known_hosts_for_vault(ssh_support::fixture("known_hosts_hashed"))
+        .unwrap();
+    assert_eq!(hashed.entries.len(), 1);
+    assert_eq!(
+        (
+            hashed.entries[0].host.as_str(),
+            hashed.entries[0].port,
+            hashed.entries[0].hashed
+        ),
+        ("hashed.example.com", 2200, true)
+    );
+    // Without the saved host, the free function cannot read the hashed names.
+    assert!(
+        parse_known_hosts(ssh_support::fixture("known_hosts_hashed"), vec![])
+            .entries
+            .is_empty()
+    );
+
+    // bastion already trusts another ed25519 key, and an RSA one is about to arrive.
+    let mut entries = plain.entries.clone();
+    let other_key = ssh_support::fixture("host_b.pub");
+    let other_blob = other_key.split_whitespace().nth(1).unwrap().to_owned();
+    let pinned = app
+        .core
+        .import_known_hosts(vec![KnownHostsFileEntry {
+            public_key: other_blob,
+            ..entries[0].clone()
+        }])
+        .unwrap();
+    assert_eq!(pinned.imported.len(), 1);
+    let rsa = ssh_support::fixture("id_rsa.pub");
+    entries.push(KnownHostsFileEntry {
+        line: 99,
+        algorithm: "ssh-rsa".to_owned(),
+        public_key: rsa.split_whitespace().nth(1).unwrap().to_owned(),
+        fingerprint_sha256: "SHA256:not-trusted-from-the-caller".to_owned(),
+        ..entries[0].clone()
+    });
+    entries.push(KnownHostsFileEntry {
+        line: 100,
+        public_key: "AAAAnot-a-key".to_owned(),
+        ..entries[1].clone()
+    });
+    entries.extend(hashed.entries);
+
+    let report = app.core.import_known_hosts(entries.clone()).unwrap();
+    let imported: Vec<(&str, &str)> = report
+        .imported
+        .iter()
+        .map(|entry| (entry.host.as_str(), entry.algorithm.as_str()))
+        .collect();
+    assert_eq!(
+        imported,
+        [
+            ("192.0.2.10", "ssh-ed25519"),
+            ("web.internal.example.com", "ssh-ed25519"),
+            ("bastion.example.com", "ssh-rsa"),
+            ("hashed.example.com", "ssh-ed25519"),
+        ]
+    );
+    assert!(report.imported[2].fingerprint_sha256.starts_with("SHA256:"));
+    assert_ne!(
+        report.imported[2].fingerprint_sha256,
+        "SHA256:not-trusted-from-the-caller"
+    );
+    assert_eq!(report.conflicts.len(), 1);
+    let conflict = &report.conflicts[0];
+    assert_eq!(conflict.host, "bastion.example.com");
+    assert_ne!(conflict.trusted_fingerprint, conflict.file_fingerprint);
+    assert_eq!(report.invalid.len(), 1);
+    assert_eq!(report.invalid[0].line, 100);
+
+    // The vault's own key for bastion is still the one trusted.
+    let bastion: Vec<KnownHostRecord> = app
+        .core
+        .list_known_hosts()
+        .unwrap()
+        .into_iter()
+        .filter(|known| known.host == "bastion.example.com" && known.algorithm == "ssh-ed25519")
+        .collect();
+    assert_eq!(bastion.len(), 1);
+    assert_eq!(bastion[0].fingerprint_sha256, conflict.trusted_fingerprint);
+
+    // Again: nothing new.
+    let again = app.core.import_known_hosts(entries).unwrap();
+    assert!(again.imported.is_empty());
+    assert_eq!(again.already_trusted, 4);
+    assert_eq!(again.conflicts.len(), 1);
+}

@@ -35,9 +35,10 @@ use crate::ssh::{CancelHandle, SavedForwards, SshConnection};
 use crate::{
     AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictDirection,
     ConflictEntry, CoreError, CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection,
-    GroupRecord, HostRecord, IdentityRecord, IssuedCredentials, KnownHostRecord, PortForwardRecord,
-    PresentedHostKey, ServerInfo, SnippetRecord, SshCertificateFacts, SshKeyFacts, SshKeyRecord,
-    SshKeyType, SyncSummary,
+    GroupRecord, HostRecord, IdentityRecord, IssuedCredentials, KnownHostCandidate,
+    KnownHostConflict, KnownHostRecord, KnownHostsFileEntry, KnownHostsImport, KnownHostsParse,
+    PortForwardRecord, PresentedHostKey, ServerInfo, SnippetRecord, SshCertificateFacts,
+    SshConfigParse, SshKeyFacts, SshKeyRecord, SshKeyType, SyncSummary,
 };
 
 /// The API client and engine for one server URL.
@@ -820,6 +821,25 @@ pub fn is_valid_secret_key(text: String) -> bool {
 #[uniffi::export]
 pub fn is_valid_recovery_code(text: String) -> bool {
     RecoveryCode::parse(&text).is_ok()
+}
+
+/// Reads the contents of `~/.ssh/config` into host suggestions. The client reads the
+/// file (and any `Include`d one, separately); nothing here touches the disk.
+#[uniffi::export]
+pub fn parse_ssh_config(contents: String) -> SshConfigParse {
+    netkitty_ssh::parse_ssh_config(&contents).into()
+}
+
+/// Reads the contents of a `known_hosts` file. Hashed names (`|1|…`) can only be read by
+/// trying names, so each candidate is tried against them. See also
+/// [`NetKittyCore::parse_known_hosts_for_vault`], which tries the saved hosts.
+#[uniffi::export]
+pub fn parse_known_hosts(contents: String, candidates: Vec<KnownHostCandidate>) -> KnownHostsParse {
+    let candidates: Vec<(String, u16)> = candidates
+        .into_iter()
+        .map(|candidate| (candidate.host, candidate.port))
+        .collect();
+    netkitty_ssh::parse_known_hosts(&contents, &candidates).into()
 }
 
 /// Reads an OpenSSH certificate (`*-cert.pub` contents), to show it before attaching.
@@ -1864,6 +1884,103 @@ impl NetKittyCore {
             extra: Default::default(),
         });
         self.inner.save(None, &data)
+    }
+
+    /// [`parse_known_hosts`] with every saved host's address and port as the candidates
+    /// for hashed names.
+    pub fn parse_known_hosts_for_vault(
+        &self,
+        contents: String,
+    ) -> Result<KnownHostsParse, CoreError> {
+        let candidates: Vec<KnownHostCandidate> = self
+            .inner
+            .items()?
+            .into_iter()
+            .filter_map(|(_, _, data)| match data {
+                ItemData::Host(host) => Some(KnownHostCandidate {
+                    host: host.address.clone(),
+                    port: host.port,
+                }),
+                _ => None,
+            })
+            .collect();
+        Ok(parse_known_hosts(contents, candidates))
+    }
+
+    /// Adds `known_hosts` entries to the vault's trusted keys, without replacing any. An
+    /// entry whose host already trusts the same key changes nothing. One whose host trusts
+    /// another key of the same algorithm is a conflict, and is left out: the vault's key
+    /// stays, and replacing it is `replace_known_host` after the user has compared both.
+    /// A key of another algorithm is added next to the existing ones.
+    pub fn import_known_hosts(
+        &self,
+        entries: Vec<KnownHostsFileEntry>,
+    ) -> Result<KnownHostsImport, CoreError> {
+        let mut trusted: Vec<KnownHost> = self
+            .inner
+            .items()?
+            .into_iter()
+            .filter_map(|(_, _, data)| match data {
+                ItemData::KnownHost(known) => Some(known),
+                _ => None,
+            })
+            .collect();
+        let mut report = KnownHostsImport {
+            imported: Vec::new(),
+            already_trusted: 0,
+            conflicts: Vec::new(),
+            invalid: Vec::new(),
+        };
+        for mut entry in entries {
+            let Some(fingerprint) =
+                netkitty_ssh::host_key_fingerprint(&entry.algorithm, &entry.public_key)
+            else {
+                report.invalid.push(crate::ImportSkip {
+                    line: entry.line,
+                    reason: format!("the {} key cannot be read", entry.algorithm),
+                });
+                continue;
+            };
+            entry.fingerprint_sha256 = fingerprint;
+            entry.host = entry.host.to_lowercase();
+            let same_place: Vec<&KnownHost> = trusted
+                .iter()
+                .filter(|known| same_host(&known.host, &entry.host) && known.port == entry.port)
+                .collect();
+            if same_place.iter().any(|known| {
+                known.algorithm == entry.algorithm && known.public_key == entry.public_key
+            }) {
+                report.already_trusted += 1;
+                continue;
+            }
+            if let Some(other) = same_place
+                .iter()
+                .find(|known| known.algorithm == entry.algorithm)
+            {
+                report.conflicts.push(KnownHostConflict {
+                    line: entry.line,
+                    host: entry.host.clone(),
+                    port: entry.port,
+                    algorithm: entry.algorithm.clone(),
+                    trusted_fingerprint: other.fingerprint_sha256.clone(),
+                    file_fingerprint: entry.fingerprint_sha256.clone(),
+                });
+                continue;
+            }
+            let known = KnownHost {
+                host: entry.host.clone(),
+                port: entry.port,
+                algorithm: entry.algorithm.clone(),
+                public_key: entry.public_key.clone(),
+                fingerprint_sha256: entry.fingerprint_sha256.clone(),
+                first_seen_at: rfc3339_now(),
+                extra: Default::default(),
+            };
+            self.inner.save(None, &ItemData::KnownHost(known.clone()))?;
+            trusted.push(known);
+            report.imported.push(entry);
+        }
+        Ok(report)
     }
 
     /// Attaches an OpenSSH user certificate (the contents of a `*-cert.pub` file) to a

@@ -1,0 +1,6 @@
+# A sample known_hosts for the import tests. None of these hosts exist.
+bastion.example.com,192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH7Ddi9CvcyjUay932dEOghGkzkj0WtKefx9Vjo32MUc
+[web.internal.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH7Ddi9CvcyjUay932dEOghGkzkj0WtKefx9Vjo32MUc
+@cert-authority *.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMocS8TgtmJYfx+783y8VjvPa43Hbj5uP7lDgUYBaR9d
+@revoked old.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMocS8TgtmJYfx+783y8VjvPa43Hbj5uP7lDgUYBaR9d
+*.wild.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH7Ddi9CvcyjUay932dEOghGkzkj0WtKefx9Vjo32MUc

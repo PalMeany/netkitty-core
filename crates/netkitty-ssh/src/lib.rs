@@ -13,11 +13,13 @@ mod forward;
 mod handler;
 mod keys;
 mod known_hosts;
+mod known_hosts_file;
 mod log;
 mod proxy;
 mod session;
 mod sftp;
 mod shell;
+mod ssh_config;
 
 pub use auth::{
     AuthKind, AuthPrompter, Credentials, KeyCredential, PromptField, PromptKind, PromptRequest,
@@ -33,6 +35,9 @@ pub use keys::{
 pub use known_hosts::{
     HostKeyChanged, HostKeyVerifier, KnownHosts, MemoryKnownHosts, PresentedKey, same_host,
 };
+pub use known_hosts_file::{
+    KnownHostsEntry, KnownHostsFile, KnownHostsSkip, host_key_fingerprint, parse_known_hosts,
+};
 pub use log::{LogEntry, LogLevel};
 pub use proxy::{ProxyKind, ProxyOptions};
 pub use session::{
@@ -40,3 +45,6 @@ pub use session::{
 };
 pub use sftp::{EntryKind, ProgressFn, SftpClient, SftpEntry};
 pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};
+pub use ssh_config::{
+    ConfigForward, ConfigHost, ConfigJump, ConfigSkip, SshConfig, parse_ssh_config,
+};

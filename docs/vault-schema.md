@@ -158,6 +158,14 @@ Any key that matches no trusted entry for that host and port counts as changed, 
 another algorithm, so a different key type cannot fall through to the first-use prompt.
 Because `known_host` items sync, a key accepted on one device is trusted on all of them.
 
+Importing an OpenSSH `known_hosts` file adds entries and never replaces one. An entry whose
+host and port already trust the same key changes nothing. One whose host and port trust a
+different key of the same algorithm is a conflict: it is reported and left out, and the
+user replaces the trusted key explicitly as for a changed key. A key of an algorithm the
+host has no entry for is added. `host` is stored lowercase, `[host]:port` names give the
+port, and hashed names (`|1|…`) are read only by matching them against saved hosts.
+`@cert-authority` and `@revoked` lines, wildcards and negations are reported and skipped.
+
 ### `snippet` (M2)
 
 | Field | Type | Notes |

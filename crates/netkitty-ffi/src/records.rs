@@ -1008,3 +1008,209 @@ impl PortForwardRecord {
 pub(crate) fn parse_item_id(text: &str) -> Result<Uuid, CoreError> {
     parse_id(text)
 }
+
+/// A line of an imported file that was skipped, and why.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ImportSkip {
+    /// 1-based.
+    pub line: u32,
+    pub reason: String,
+}
+
+fn line_number(line: usize) -> u32 {
+    u32::try_from(line).unwrap_or(u32::MAX)
+}
+
+/// A name to try against the hashed names (`|1|…`) of a `known_hosts` file.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct KnownHostCandidate {
+    pub host: String,
+    pub port: u16,
+}
+
+/// A host key from a `known_hosts` file, ready for `import_known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct KnownHostsFileEntry {
+    pub line: u32,
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint_sha256: String,
+    /// The file hashed the name, and it was recognised among the candidates.
+    pub hashed: bool,
+}
+
+impl From<netkitty_ssh::KnownHostsEntry> for KnownHostsFileEntry {
+    fn from(entry: netkitty_ssh::KnownHostsEntry) -> Self {
+        Self {
+            line: line_number(entry.line),
+            host: entry.host,
+            port: entry.port,
+            algorithm: entry.algorithm,
+            public_key: entry.public_key,
+            fingerprint_sha256: entry.fingerprint_sha256,
+            hashed: entry.hashed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct KnownHostsParse {
+    pub entries: Vec<KnownHostsFileEntry>,
+    /// Markers (`@cert-authority`, `@revoked`), wildcards, negations, hashed names that
+    /// matched no candidate, and lines that do not read.
+    pub skipped: Vec<ImportSkip>,
+}
+
+impl From<netkitty_ssh::KnownHostsFile> for KnownHostsParse {
+    fn from(file: netkitty_ssh::KnownHostsFile) -> Self {
+        Self {
+            entries: file.entries.into_iter().map(Into::into).collect(),
+            skipped: file
+                .skipped
+                .into_iter()
+                .map(|skip| ImportSkip {
+                    line: line_number(skip.line),
+                    reason: skip.reason,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A key from the file whose host already trusts another key of the same algorithm. It
+/// was not imported: the vault's key stays.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct KnownHostConflict {
+    pub line: u32,
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub trusted_fingerprint: String,
+    pub file_fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct KnownHostsImport {
+    /// Saved as new `known_host` items.
+    pub imported: Vec<KnownHostsFileEntry>,
+    /// Already trusted with the same key, so nothing changed.
+    pub already_trusted: u32,
+    pub conflicts: Vec<KnownHostConflict>,
+    /// Entries whose key does not read as their algorithm.
+    pub invalid: Vec<ImportSkip>,
+}
+
+/// A jump host from `ProxyJump`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshConfigJump {
+    /// Set when it names another `Host` of the same file: import that one and use its ID.
+    pub alias: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+}
+
+/// A forward from `LocalForward`, `RemoteForward` or `DynamicForward`, shaped like a
+/// [`PortForwardRecord`] without its host.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshConfigForward {
+    /// `local`, `remote` or `dynamic`.
+    pub kind: String,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub dest_address: Option<String>,
+    pub dest_port: Option<u16>,
+}
+
+/// A host to suggest from `~/.ssh/config`, with the settings OpenSSH would use for it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshConfigHostSuggestion {
+    /// The `Host` name, a good label.
+    pub alias: String,
+    pub line: u32,
+    /// `HostName`, or the alias when there is none.
+    pub address: String,
+    pub port: u16,
+    pub user: Option<String>,
+    /// Paths as written, often starting with `~`. Read them and pass the contents to
+    /// `import_ssh_key`; a `<path>-cert.pub` next to one goes to `set_ssh_certificate`.
+    pub identity_files: Vec<String>,
+    pub jump_hosts: Vec<SshConfigJump>,
+    pub agent_forwarding: bool,
+    pub forwards: Vec<SshConfigForward>,
+    pub env: Vec<HostEnvVar>,
+    /// Settings that were read and left out, for the user to see.
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshConfigParse {
+    pub hosts: Vec<SshConfigHostSuggestion>,
+    /// `Match` blocks, `Include` lines and `Host` lines with only patterns.
+    pub skipped: Vec<ImportSkip>,
+}
+
+impl From<netkitty_ssh::SshConfig> for SshConfigParse {
+    fn from(config: netkitty_ssh::SshConfig) -> Self {
+        Self {
+            hosts: config
+                .hosts
+                .into_iter()
+                .map(|host| SshConfigHostSuggestion {
+                    alias: host.alias,
+                    line: line_number(host.line),
+                    address: host.address,
+                    port: host.port.unwrap_or(22),
+                    user: host.user,
+                    identity_files: host.identity_files,
+                    jump_hosts: host
+                        .jump_hosts
+                        .into_iter()
+                        .map(|jump| SshConfigJump {
+                            alias: jump.alias,
+                            host: jump.host,
+                            port: jump.port.unwrap_or(22),
+                            user: jump.user,
+                        })
+                        .collect(),
+                    agent_forwarding: host.forward_agent.unwrap_or(false),
+                    forwards: host
+                        .forwards
+                        .into_iter()
+                        .map(|forward| SshConfigForward {
+                            kind: forward.kind.as_str().to_owned(),
+                            bind_address: match forward.bind_address.as_deref() {
+                                None | Some("localhost") => "127.0.0.1".to_owned(),
+                                Some("*") => "0.0.0.0".to_owned(),
+                                Some(address) => address.to_owned(),
+                            },
+                            bind_port: forward.bind_port,
+                            dest_address: forward.dest_address,
+                            dest_port: forward.dest_port,
+                        })
+                        .collect(),
+                    env: host
+                        .env
+                        .into_iter()
+                        .map(|(name, value)| HostEnvVar {
+                            name,
+                            value,
+                            extra_json: String::new(),
+                        })
+                        .collect(),
+                    notes: host.notes,
+                })
+                .collect(),
+            skipped: config
+                .skipped
+                .into_iter()
+                .map(|skip| ImportSkip {
+                    line: line_number(skip.line),
+                    reason: skip.reason,
+                })
+                .collect(),
+        }
+    }
+}

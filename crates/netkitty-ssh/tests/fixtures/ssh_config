@@ -1,0 +1,37 @@
+# A sample client config for the import tests. None of these hosts exist.
+Include ~/.ssh/config.d/*
+ServerAliveInterval 30
+
+Host bastion
+    HostName bastion.example.com
+    User jump
+    Port 2222
+    IdentityFile ~/.ssh/id_bastion
+
+Host web web-alias
+    HostName %h.internal.example.com
+    ProxyJump bastion
+    ForwardAgent yes
+    LocalForward 8080 localhost:80
+    LocalForward 127.0.0.1:5433 db.internal:5432
+    RemoteForward 9000 127.0.0.1:3000
+    DynamicForward 1080
+    SetEnv LANG=en_US.UTF-8 TZ=UTC bad-name=x
+    IdentityFile "~/.ssh/My Keys/id_web"
+
+Host db
+    HostName=10.0.0.5
+    ProxyJump me@bastion:2222,other.example.com
+    ProxyCommand nc %h %p
+    LocalForward /tmp/socket /var/run/db.sock
+
+Match host *.example.com exec "true"
+    User matched
+
+Host *.corp !secret.corp
+    User corp-user
+
+Host *
+    User default-user
+    IdentityFile ~/.ssh/id_ed25519
+    ForwardAgent no
