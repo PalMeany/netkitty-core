@@ -35,6 +35,19 @@ impl Store {
         )
     }
 
+    /// Records a team member's current role in a vault, `editor` or `viewer`, after it
+    /// changed on the server. A personal vault is refused.
+    pub fn set_vault_role(&mut self, vault_id: &Uuid, role: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE vaults SET role = ?2 WHERE id = ?1 AND role <> 'owner'",
+            params![vault_id.to_string(), role],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::UnknownVault);
+        }
+        Ok(())
+    }
+
     /// Replaces a vault's key after a rotation. Every local envelope, pending writes and kept
     /// conflicts included, is opened under the old key and sealed again under the new one,
     /// and the vault is pulled again from `0`. An envelope that did not open before stays as
@@ -430,6 +443,19 @@ mod tests {
             .unwrap();
         store.set_team_epoch(&vault, 3).unwrap();
         assert_eq!(store.team_epoch(&vault).unwrap(), 3);
+        store.set_vault_role(&vault, "viewer").unwrap();
+        let role = |store: &Store, id: &Uuid| {
+            store
+                .vaults()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == *id)
+                .unwrap()
+                .role
+        };
+        assert_eq!(role(&store, &vault), "viewer");
+        assert!(store.set_vault_role(&local.vault_id, "viewer").is_err());
+        assert_eq!(role(&store, &local.vault_id), "owner");
 
         assert!(store.remove_vault(&local.vault_id).is_err());
         store.remove_vault(&vault).unwrap();

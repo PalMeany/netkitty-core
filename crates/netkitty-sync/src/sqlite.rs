@@ -182,6 +182,10 @@ impl SyncStore for Store {
         Store::rekey_vault(self, vault, wrapped_vault_key).map_err(err)
     }
 
+    fn set_vault_role(&mut self, vault: &Uuid, role: &str) -> StoreResult<()> {
+        Store::set_vault_role(self, vault, role).map_err(err)
+    }
+
     fn remove_vault(&mut self, vault: &Uuid) -> StoreResult<()> {
         Store::remove_vault(self, vault).map_err(err)
     }

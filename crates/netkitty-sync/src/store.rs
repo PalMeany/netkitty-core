@@ -105,6 +105,10 @@ pub trait SyncStore: MaybeSend {
     fn rekey_vault(&mut self, _vault: &Uuid, _wrapped_vault_key: &[u8]) -> StoreResult<()> {
         Err(NO_TEAMS.to_owned())
     }
+    /// Records this member's role in a team vault, `editor` or `viewer`.
+    fn set_vault_role(&mut self, _vault: &Uuid, _role: &str) -> StoreResult<()> {
+        Ok(())
+    }
     /// Forgets a team vault this account is no longer a member of.
     fn remove_vault(&mut self, _vault: &Uuid) -> StoreResult<()> {
         Err(NO_TEAMS.to_owned())

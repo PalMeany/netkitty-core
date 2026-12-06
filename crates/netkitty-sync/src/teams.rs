@@ -1060,6 +1060,16 @@ impl<'a> TeamClient<'a> {
             store
                 .set_team_epoch(&row.vault_id, row.key_epoch)
                 .map_err(SyncError::Store)?;
+            if held.contains(&row.vault_id) {
+                let role = if row.role().can_write() {
+                    "editor"
+                } else {
+                    "viewer"
+                };
+                store
+                    .set_vault_role(&row.vault_id, role)
+                    .map_err(SyncError::Store)?;
+            }
         }
         if row.role().can_manage() {
             self.confirm_pending(row, &key, report).await?;
