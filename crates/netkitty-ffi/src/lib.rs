@@ -23,9 +23,12 @@ mod runtime;
 mod ssh;
 
 pub use crate::core::{
-    NetKittyCore, PendingPasswordChange, PendingRecovery, PendingRegistration, check_new_password,
-    default_server_url, inspect_ssh_certificate, inspect_ssh_key, is_valid_recovery_code,
-    is_valid_secret_key, parse_known_hosts, parse_ssh_config, validate_server,
+    MultiplayerDelegate, MultiplayerSession, NetKittyCore, OfferedTerminalShare, ParticipantRecord,
+    PendingPasswordChange, PendingRecovery, PendingRegistration, SharedHostRecord,
+    TeamInviteRecord, TeamMemberRecord, TeamRecord, TeamRoleKind, TeamSyncSummary,
+    TerminalShareGrant, TerminalShareOptions, VaultRecord, check_new_password, default_server_url,
+    inspect_ssh_certificate, inspect_ssh_key, is_valid_recovery_code, is_valid_secret_key,
+    parse_known_hosts, parse_ssh_config, validate_server,
 };
 pub use error::CoreError;
 pub use foreign::{

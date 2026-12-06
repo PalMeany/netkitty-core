@@ -64,6 +64,8 @@ struct Inner {
     lock_generation: AtomicU64,
     /// Where agent forwarding finds the local agent.
     agent: Mutex<AgentSource>,
+    /// Where new items go when the user picked a vault, such as a team's.
+    default_vault: Mutex<Option<Uuid>>,
 }
 
 /// The local SSH agent for agent forwarding.
@@ -450,11 +452,12 @@ impl Inner {
             Some(id) => {
                 let id = parse_item_id(id)?;
                 let vault = self.vault_for(&id)?;
+                self.check_writable(&vault)?;
                 self.store().update(&vault, &id, data)?;
                 id
             }
             None => {
-                let vault = self.vault()?;
+                let vault = self.target_vault()?;
                 self.store().insert(&vault, data)?
             }
         };
@@ -911,6 +914,7 @@ impl NetKittyCore {
                 pending: Mutex::new(Vec::new()),
                 lock_generation: AtomicU64::new(0),
                 agent: Mutex::new(AgentSource::Environment),
+                default_vault: Mutex::new(None),
             }),
         }))
     }
@@ -1671,6 +1675,17 @@ impl NetKittyCore {
                 return Err(CoreError::Locked);
             }
             let report = inner.remote().engine.sync_all().await?;
+            // Then team keys. If that took a key, re-sealed a vault after a rotation or forgot
+            // one, the items go round once more under the new state. A failure here is not
+            // the item sync's: `sync_teams` reports it.
+            if !report.rate_limited
+                && inner.remote().api.has_session()
+                && let Ok(teams) = inner.sync_teams().await
+                && (teams.keys_taken + teams.rekeyed + teams.rotated + teams.removed_vaults) > 0
+            {
+                let again = inner.remote().engine.sync_all().await?;
+                return Ok((&again).into());
+            }
             Ok((&report).into())
         })
         .await
@@ -1740,6 +1755,7 @@ impl NetKittyCore {
     pub fn delete_item(&self, id: String) -> Result<(), CoreError> {
         let id = parse_item_id(&id)?;
         let vault = self.inner.vault_for(&id)?;
+        self.inner.check_writable(&vault)?;
         self.inner.store().delete(&vault, &id)?;
         self.inner.note_write();
         Ok(())
@@ -2259,3 +2275,11 @@ mod tests {
         );
     }
 }
+
+#[path = "teams.rs"]
+mod teams;
+pub use teams::{
+    MultiplayerDelegate, MultiplayerSession, OfferedTerminalShare, ParticipantRecord,
+    SharedHostRecord, TeamInviteRecord, TeamMemberRecord, TeamRecord, TeamRoleKind,
+    TeamSyncSummary, TerminalShareGrant, TerminalShareOptions, VaultRecord,
+};
