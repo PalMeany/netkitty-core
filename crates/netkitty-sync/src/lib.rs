@@ -12,6 +12,7 @@ mod engine;
 mod error;
 mod live;
 mod memory;
+pub mod multiplayer;
 mod server_url;
 mod store;
 mod teams;
