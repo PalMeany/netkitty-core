@@ -1,5 +1,40 @@
 # netkitty-core
 
+## NetKitty repositories
+
+NetKitty is a free SSH client and terminal with an end-to-end encrypted vault and sync: SSH, SFTP,
+port forwarding, Telnet, serial and Mosh, with every feature free.
+
+| Repository | What it is |
+| --- | --- |
+| [netkitty-core](https://github.com/PalMeany/netkitty-core) | Shared Rust core: crypto, vault, sync, SSH/SFTP; UniFFI and WASM bindings |
+| [netkitty-macos](https://github.com/PalMeany/netkitty-macos) | Native macOS app (SwiftUI + AppKit) |
+| [netkitty-windows](https://github.com/PalMeany/netkitty-windows) | Native Windows app (WinUI 3, .NET 10) |
+
+The clients build the core from source. Clone the repositories side by side:
+
+```sh
+git clone https://github.com/PalMeany/netkitty-core
+git clone https://github.com/PalMeany/netkitty-macos     # or netkitty-windows
+```
+
+Each client pins the core commit it was built and tested against in `CORE_COMMIT`;
+check that commit out in `netkitty-core` (`git -C netkitty-core checkout $(cat netkitty-macos/CORE_COMMIT)`).
+
+## Build
+
+Needs [rustup](https://rustup.rs); the exact compiler is pinned in `rust-toolchain.toml` and
+installed automatically.
+
+```sh
+cargo build --workspace --release
+cargo test --workspace --all-features
+```
+
+The macOS and Windows apps build the `netkitty-ffi` crate through their own scripts
+(`scripts/build-core.sh`, `scripts\build-core.ps1`), so you normally don't build it by hand.
+
+
 Shared Rust core for NetKitty: cryptography, data model, encrypted local store, sync client, SSH, SFTP and port forwarding, with bindings for every client.
 
 The specs that bind every NetKitty repository live here:
