@@ -38,9 +38,9 @@ use crate::{
     ConflictEntry, CoreError, CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection,
     GroupRecord, HostRecord, IdentityRecord, IssuedCredentials, KnownHostCandidate,
     KnownHostConflict, KnownHostRecord, KnownHostsFileEntry, KnownHostsImport, KnownHostsParse,
-    PortForwardRecord, PresentedHostKey, ServerInfo, SnippetRecord, SshCertificateFacts,
-    SshConfigParse, SshKeyFacts, SshKeyRecord, SshKeyType, SyncSummary, TelnetConnection,
-    TerminalDelegate,
+    PortForwardRecord, PresentedHostKey, SerialHostRecord, SerialPortRecord, SerialSettings,
+    ServerInfo, SnippetRecord, SshCertificateFacts, SshConfigParse, SshKeyFacts, SshKeyRecord,
+    SshKeyType, SyncSummary, TelnetConnection, TerminalDelegate,
 };
 
 /// The API client and engine for one server URL.
@@ -656,6 +656,67 @@ impl Inner {
                 _ => None,
             })
             .ok_or(CoreError::NotFound)
+    }
+}
+
+/// The serial ports on this machine, for picking a device. It only lists them: nothing is
+/// opened.
+#[uniffi::export]
+pub fn list_serial_ports() -> Result<Vec<SerialPortRecord>, CoreError> {
+    #[cfg(feature = "serial")]
+    {
+        Ok(netkitty_ssh::list_serial_ports()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+    #[cfg(not(feature = "serial"))]
+    {
+        Err(no_serial())
+    }
+}
+
+/// The baud rates to offer in a picker. Any other positive rate works too.
+#[uniffi::export]
+pub fn common_baud_rates() -> Vec<u32> {
+    netkitty_ssh::COMMON_BAUD_RATES.to_vec()
+}
+
+/// Opens a serial port with explicit settings, as a terminal. See
+/// [`NetKittyCore::open_serial_host`].
+#[uniffi::export]
+pub async fn open_serial_port(
+    settings: SerialSettings,
+    delegate: Arc<dyn TerminalDelegate>,
+) -> Result<Arc<TerminalSession>, CoreError> {
+    let config = settings.to_config()?;
+    open_serial_session(config, delegate).await
+}
+
+#[cfg(not(feature = "serial"))]
+fn no_serial() -> CoreError {
+    CoreError::SerialFailed {
+        reason: "this build has no serial port support".to_owned(),
+    }
+}
+
+async fn open_serial_session(
+    config: netkitty_ssh::SerialConfig,
+    delegate: Arc<dyn TerminalDelegate>,
+) -> Result<Arc<TerminalSession>, CoreError> {
+    #[cfg(feature = "serial")]
+    {
+        on_runtime(async move {
+            let session = netkitty_ssh::open_serial(config).await?;
+            let (handle, events) = session.into_parts();
+            Ok(start_terminal(Arc::new(handle), events, delegate, None))
+        })
+        .await
+    }
+    #[cfg(not(feature = "serial"))]
+    {
+        let _ = (config, delegate);
+        Err(no_serial())
     }
 }
 
@@ -1807,6 +1868,47 @@ impl NetKittyCore {
 
     pub fn save_host(&self, record: HostRecord) -> Result<String, CoreError> {
         self.inner.save(record.id.as_deref(), &record.to_model()?)
+    }
+
+    pub fn list_serial_hosts(&self) -> Result<Vec<SerialHostRecord>, CoreError> {
+        Ok(self
+            .inner
+            .items()?
+            .iter()
+            .filter_map(|(id, read_only, data)| match data {
+                ItemData::Serial(value) => Some(SerialHostRecord::from_model(
+                    Meta {
+                        id: *id,
+                        read_only: *read_only,
+                    },
+                    value,
+                )),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Saves a serial connection. Settings no port takes fail with
+    /// [`CoreError::InvalidInput`].
+    pub fn save_serial_host(&self, record: SerialHostRecord) -> Result<String, CoreError> {
+        self.inner.save(record.id.as_deref(), &record.to_model()?)
+    }
+
+    /// Opens a saved serial connection as a terminal. The port is opened exclusively, so
+    /// another program holding it fails this with [`CoreError::SerialFailed`], as does a
+    /// device that is not there. Pulling the device out ends the session with
+    /// `on_closed(nil)`. `resize` does nothing on a serial session.
+    pub async fn open_serial_host(
+        &self,
+        serial_id: String,
+        delegate: Arc<dyn TerminalDelegate>,
+    ) -> Result<Arc<TerminalSession>, CoreError> {
+        let id = parse_item_id(&serial_id)?;
+        let Some(ItemData::Serial(saved)) = self.inner.typed_item(id) else {
+            return Err(CoreError::NotFound);
+        };
+        let config = netkitty_ssh::SerialConfig::from_saved(&saved)?;
+        open_serial_session(config, delegate).await
     }
 
     pub fn list_identities(&self) -> Result<Vec<IdentityRecord>, CoreError> {

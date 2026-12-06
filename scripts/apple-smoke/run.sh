@@ -28,7 +28,7 @@ swiftc -parse-as-library -swift-version 5 -O \
   -I "$APPLE/headers" \
   -Xcc "-fmodule-map-file=$APPLE/headers/module.modulemap" \
   -L "$APPLE/NetKittyCore.xcframework/macos-arm64" -lnetkitty_ffi \
-  -framework Security -framework SystemConfiguration -framework CoreFoundation \
+  -framework Security -framework SystemConfiguration -framework CoreFoundation -framework IOKit \
   "$APPLE/swift/netkitty_ffi.swift" "$ROOT/scripts/apple-smoke/main.swift" \
   -o "$WORK/smoke"
 

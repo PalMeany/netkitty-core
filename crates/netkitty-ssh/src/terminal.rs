@@ -30,3 +30,15 @@ impl TerminalInput for ShellHandle {
         ShellHandle::close(self).await
     }
 }
+
+/// What a local echo shows for typed bytes: Enter, a lone CR, also moves to a new line.
+pub fn local_echo(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 1);
+    for (index, &byte) in input.iter().enumerate() {
+        out.push(byte);
+        if byte == b'\r' && input.get(index + 1) != Some(&b'\n') {
+            out.push(b'\n');
+        }
+    }
+    out
+}

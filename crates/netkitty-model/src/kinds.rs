@@ -16,6 +16,7 @@ pub const KNOWN_KINDS: &[&str] = &[
     "known_host",
     "snippet",
     "port_forward",
+    "serial",
 ];
 
 /// Prints only the type name: every field of an item is user content.
@@ -420,7 +421,155 @@ impl PortForward {
     }
 }
 
+fn default_baud_rate() -> u32 {
+    9600
+}
+
+fn default_data_bits() -> u8 {
+    8
+}
+
+fn default_stop_bits() -> u8 {
+    1
+}
+
+fn default_none() -> String {
+    "none".to_owned()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A serial connection, like Termius's: a local device path and its line settings. It
+/// lives on the device it was made on, but syncs like any item, since the same adapter
+/// often has the same path elsewhere.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Serial {
+    pub label: String,
+    /// The device, such as `/dev/cu.usbserial-1410` or `/dev/ttyUSB0`.
+    pub path: String,
+    #[serde(default = "default_baud_rate")]
+    pub baud_rate: u32,
+    /// 5 to 8.
+    #[serde(default = "default_data_bits")]
+    pub data_bits: u8,
+    /// See [`Parity`]. Kept as a string so that a value added later round-trips.
+    #[serde(default = "default_none")]
+    pub parity: String,
+    /// 1 or 2.
+    #[serde(default = "default_stop_bits")]
+    pub stop_bits: u8,
+    /// See [`FlowControl`]. Kept as a string so that a value added later round-trips.
+    #[serde(default = "default_none")]
+    pub flow_control: String,
+    /// Shows typed bytes, for devices that do not echo.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_echo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// As for a host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    /// As for a host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backspace: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Serial {
+    /// A serial connection at 9600 8N1 with no flow control.
+    pub fn new(label: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            path: path.into(),
+            baud_rate: default_baud_rate(),
+            data_bits: default_data_bits(),
+            parity: default_none(),
+            stop_bits: default_stop_bits(),
+            flow_control: default_none(),
+            local_echo: false,
+            group_id: None,
+            tags: Vec::new(),
+            notes: None,
+            charset: None,
+            backspace: None,
+            extra: Map::new(),
+        }
+    }
+
+    pub fn parity_kind(&self) -> Option<Parity> {
+        Parity::parse(&self.parity)
+    }
+
+    pub fn flow_control_kind(&self) -> Option<FlowControl> {
+        FlowControl::parse(&self.flow_control)
+    }
+}
+
+/// A serial line's parity bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parity {
+    None,
+    Odd,
+    Even,
+}
+
+impl Parity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Odd => "odd",
+            Self::Even => "even",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "none" => Some(Self::None),
+            "odd" => Some(Self::Odd),
+            "even" => Some(Self::Even),
+            _ => None,
+        }
+    }
+}
+
+/// A serial line's flow control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowControl {
+    None,
+    /// XON/XOFF.
+    Software,
+    /// RTS/CTS.
+    Hardware,
+}
+
+impl FlowControl {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Software => "software",
+            Self::Hardware => "hardware",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "none" => Some(Self::None),
+            "software" => Some(Self::Software),
+            "hardware" => Some(Self::Hardware),
+            _ => None,
+        }
+    }
+}
+
 redacted_debug!(
+    Serial,
     Group,
     Host,
     EnvVar,
@@ -442,6 +591,7 @@ pub enum ItemData {
     KnownHost(KnownHost),
     Snippet(Snippet),
     PortForward(PortForward),
+    Serial(Serial),
 }
 
 impl ItemData {
@@ -454,6 +604,7 @@ impl ItemData {
             Self::KnownHost(_) => "known_host",
             Self::Snippet(_) => "snippet",
             Self::PortForward(_) => "port_forward",
+            Self::Serial(_) => "serial",
         }
     }
 
@@ -466,6 +617,7 @@ impl ItemData {
             Self::KnownHost(value) => serde_json::to_value(value)?,
             Self::Snippet(value) => serde_json::to_value(value)?,
             Self::PortForward(value) => serde_json::to_value(value)?,
+            Self::Serial(value) => serde_json::to_value(value)?,
         })
     }
 
@@ -482,6 +634,7 @@ impl ItemData {
             "known_host" => parse(data).map(Self::KnownHost),
             "snippet" => parse(data).map(Self::Snippet),
             "port_forward" => parse(data).map(Self::PortForward),
+            "serial" => parse(data).map(Self::Serial),
             _ => Err(crate::ModelError::Malformed("unknown kind")),
         }
     }

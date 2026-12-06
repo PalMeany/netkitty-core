@@ -339,16 +339,9 @@ impl TelnetCodec {
         out
     }
 
-    /// What a local echo shows for typed bytes: Enter moves to a new line.
+    /// What a local echo shows for typed bytes. See [`crate::terminal::local_echo`].
     pub fn local_echo(input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len() + 1);
-        for (index, &byte) in input.iter().enumerate() {
-            out.push(byte);
-            if byte == b'\r' && input.get(index + 1) != Some(&b'\n') {
-                out.push(b'\n');
-            }
-        }
-        out
+        crate::terminal::local_echo(input)
     }
 }
 

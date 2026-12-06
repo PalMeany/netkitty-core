@@ -16,7 +16,9 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["cli"]
 
 [features]
-default = []
+default = ["serial"]
+# Serial ports through the serialport crate. macOS and Linux.
+serial = ["netkitty-ssh/serial"]
 # The bindgen CLI, used by scripts/build-apple.sh.
 cli = ["uniffi/cli"]
 

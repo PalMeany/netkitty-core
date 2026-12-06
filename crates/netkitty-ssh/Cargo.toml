@@ -15,11 +15,17 @@ netkitty-model = { version = "0.1.0", path = "../netkitty-model" }
 russh = "0.65.0"
 russh-sftp = "3.0.1"
 serde_json = "1.0.154"
+serialport = { version = "4.10.1", default-features = false, optional = true }
 sha1 = "0.11.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"] }
 uuid = "1.29.0"
 zeroize = "1.9.1"
+
+[features]
+default = []
+# Listing and opening serial ports, through the serialport crate. macOS and Linux.
+serial = ["dep:serialport"]
 
 [lints]
 workspace = true
@@ -29,3 +35,8 @@ async-trait = "0.1.92"
 base64 = "0.23.1"
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+serialport = { version = "4.10.1", default-features = false }
+
+[[test]]
+name = "serial"
+required-features = ["serial"]

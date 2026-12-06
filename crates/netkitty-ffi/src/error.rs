@@ -134,6 +134,10 @@ pub enum CoreError {
     Cancelled,
     #[error("SSH error: {reason}")]
     Ssh { reason: String },
+    /// A serial port could not be listed or opened, its settings cannot work, or this
+    /// build has no serial support.
+    #[error("serial port error: {reason}")]
+    SerialFailed { reason: String },
     #[error("secret store error: {reason}")]
     SecretStore { reason: String },
     #[error("internal error: {reason}")]
@@ -274,6 +278,7 @@ impl From<SshError> for CoreError {
             },
             SshError::JumpChain(reason) => Self::JumpChainInvalid { reason },
             SshError::Proxy(reason) => Self::ProxyFailed { reason },
+            SshError::Serial(reason) => Self::SerialFailed { reason },
             other => Self::Ssh {
                 reason: other.to_string(),
             },

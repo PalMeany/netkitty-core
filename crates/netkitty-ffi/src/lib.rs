@@ -24,8 +24,9 @@ mod ssh;
 
 pub use crate::core::{
     NetKittyCore, PendingPasswordChange, PendingRecovery, PendingRegistration, check_new_password,
-    default_server_url, inspect_ssh_certificate, inspect_ssh_key, is_valid_recovery_code,
-    is_valid_secret_key, parse_known_hosts, parse_ssh_config, validate_server,
+    common_baud_rates, default_server_url, inspect_ssh_certificate, inspect_ssh_key,
+    is_valid_recovery_code, is_valid_secret_key, list_serial_ports, open_serial_port,
+    parse_known_hosts, parse_ssh_config, validate_server,
 };
 pub use error::CoreError;
 pub use foreign::{

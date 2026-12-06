@@ -1,8 +1,8 @@
 use netkitty_crypto::{CryptoError, VaultKey};
 use netkitty_model::{
-    Backspace, CURRENT_SCHEMA, Group, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, KnownHost,
-    ModelError, PortForward, Protocol, ProxyKind, SshKey, VaultMeta, Visibility, is_valid_env_name,
-    open_item, seal_item,
+    Backspace, CURRENT_SCHEMA, FlowControl, Group, Hlc, Host, Identity, Item, ItemData,
+    KNOWN_KINDS, KnownHost, ModelError, Parity, PortForward, Protocol, ProxyKind, Serial, SshKey,
+    VaultMeta, Visibility, is_valid_env_name, open_item, seal_item,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -78,6 +78,15 @@ fn samples() -> Vec<(&'static str, Value)> {
             json!({
                 "label": "db", "host_id": REF, "kind": "local", "bind_address": "127.0.0.1",
                 "bind_port": 5433, "dest_address": "db", "dest_port": 5432,
+            }),
+        ),
+        (
+            "serial",
+            json!({
+                "label": "console", "path": "/dev/cu.usbserial-1410", "baud_rate": 115200,
+                "data_bits": 7, "parity": "even", "stop_bits": 2, "flow_control": "hardware",
+                "local_echo": true, "group_id": REF, "tags": ["lab"], "notes": "n",
+                "charset": "UTF-8", "backspace": "ctrl_h",
             }),
         ),
     ]
@@ -260,6 +269,30 @@ fn protocols_default_to_ssh_and_keep_unknown_ones() {
         .with_data(&ItemData::Host(host), item.hlc.clone())
         .unwrap();
     assert_eq!(reencode(&saved), document);
+}
+
+#[test]
+fn a_serial_connection_has_9600_8n1_by_default_and_keeps_unknown_settings() {
+    let document = wrap(
+        "serial",
+        json!({ "label": "x", "path": "/dev/ttyUSB0", "parity": "mark", "flow_control": "dtr" }),
+    );
+    let item = parse(&document);
+    let Some(ItemData::Serial(serial)) = item.typed().unwrap() else {
+        panic!("expected a serial connection");
+    };
+    assert_eq!(
+        (serial.baud_rate, serial.data_bits, serial.stop_bits),
+        (9600, 8, 1)
+    );
+    assert_eq!(serial.parity_kind(), None);
+    assert_eq!(serial.flow_control_kind(), None);
+    assert!(!serial.local_echo);
+    let fresh = Serial::new("y", "/dev/cu.x");
+    assert_eq!(fresh.parity_kind(), Some(Parity::None));
+    assert_eq!(fresh.flow_control_kind(), Some(FlowControl::None));
+    assert_eq!(FlowControl::parse("software"), Some(FlowControl::Software));
+    assert_eq!(Parity::Odd.as_str(), "odd");
 }
 
 #[test]

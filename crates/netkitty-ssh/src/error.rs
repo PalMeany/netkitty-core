@@ -83,6 +83,9 @@ pub enum SshError {
     /// The proxy could not be reached, refused the credentials, or could not connect on.
     #[error("proxy error: {0}")]
     Proxy(String),
+    /// A serial port could not be listed or opened, or its settings cannot work.
+    #[error("serial port error: {0}")]
+    Serial(String),
     /// The jump hosts cannot form a route, such as too many of them.
     #[error("invalid jump hosts: {0}")]
     JumpChain(String),

@@ -50,6 +50,7 @@ pub(crate) fn start_terminal(
                 ShellEvent::Closed { exit_status } => {
                     closed = true;
                     delegate.on_closed(exit_status);
+                    break;
                 }
             }
         }

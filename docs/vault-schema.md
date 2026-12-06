@@ -206,6 +206,34 @@ changes nothing in its JSON.
 | `dest_address` | string? | Not used for `dynamic` |
 | `dest_port` | integer? | Not used for `dynamic` |
 
+### `serial`
+
+A serial connection, like Termius's Serial hosts: a local device and its line settings.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `label` | string | |
+| `path` | string | The device, such as `/dev/cu.usbserial-1410` or `/dev/ttyUSB0` |
+| `baud_rate` | integer | Default 9600 |
+| `data_bits` | integer | 5 to 8. Default 8 |
+| `parity` | string | `none`, `odd` or `even`. Default `none` |
+| `stop_bits` | integer | 1 or 2. Default 1 |
+| `flow_control` | string | `none`, `software` (XON/XOFF) or `hardware` (RTS/CTS). Default `none` |
+| `local_echo` | boolean | Default false. Shows typed bytes, for devices that do not echo. Absent when false |
+| `group_id` | uuid? | |
+| `tags` | string[] | Absent when empty |
+| `notes` | string? | |
+| `charset` | string? | As for a host |
+| `backspace` | string? | As for a host |
+
+Device paths belong to one machine, but the item syncs like any other, since the same
+adapter often has the same path on another machine of the same system. Clients refuse to
+save settings outside the ranges above. A `parity` or `flow_control` a client does not know
+is kept, and opening the port fails with a message that an update is needed, rather than
+opening it with other settings. A port is opened exclusively. On macOS, each device shows
+as `/dev/tty.*` and `/dev/cu.*`; clients list and use the `cu` one, which does not wait for
+carrier detect.
+
 ## Vault metadata
 
 `wrapped_meta` decrypts to `{ "schema": 1, "name": "Personal" }`.

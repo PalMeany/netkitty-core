@@ -943,3 +943,101 @@ async fn telnet_direct_works_and_jump_hosts_are_refused() {
         refused.err()
     );
 }
+
+fn serial_record(path: &str) -> SerialHostRecord {
+    SerialHostRecord {
+        id: None,
+        label: "console".to_owned(),
+        path: path.to_owned(),
+        baud_rate: 115_200,
+        data_bits: 8,
+        parity: "none".to_owned(),
+        stop_bits: 1,
+        flow_control: "hardware".to_owned(),
+        local_echo: true,
+        group_id: None,
+        tags: vec!["lab".to_owned()],
+        notes: None,
+        charset: None,
+        backspace: Some("ctrl_h".to_owned()),
+        read_only: false,
+        extra_json: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn serial_hosts_save_list_and_refuse_impossible_settings() {
+    let app = local_app().await;
+    let id = app
+        .core
+        .save_serial_host(serial_record("/dev/netkitty-missing"))
+        .unwrap();
+    let listed = app.core.list_serial_hosts().unwrap();
+    assert_eq!(listed.len(), 1);
+    let saved = &listed[0];
+    assert_eq!(saved.id.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        (
+            saved.baud_rate,
+            saved.flow_control.as_str(),
+            saved.local_echo
+        ),
+        (115_200, "hardware", true)
+    );
+    assert!(app.core.list_hosts().unwrap().is_empty(), "not a host");
+
+    for broken in [
+        SerialHostRecord {
+            data_bits: 9,
+            ..serial_record("/dev/x")
+        },
+        SerialHostRecord {
+            stop_bits: 0,
+            ..serial_record("/dev/x")
+        },
+        SerialHostRecord {
+            parity: "sideways".to_owned(),
+            ..serial_record("/dev/x")
+        },
+        serial_record(""),
+    ] {
+        assert!(matches!(
+            app.core.save_serial_host(broken),
+            Err(CoreError::InvalidInput { .. })
+        ));
+    }
+
+    // Nothing is plugged in at that path, which is an error, not a hang.
+    let missing = app
+        .core
+        .open_serial_host(id.clone(), Arc::new(ClosingTerminal::default()))
+        .await;
+    assert!(
+        matches!(missing, Err(CoreError::SerialFailed { .. })),
+        "{:?}",
+        missing.err()
+    );
+    app.core.delete_item(id).unwrap();
+    assert!(app.core.list_serial_hosts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn serial_ports_list_without_opening_and_bad_settings_fail() {
+    // Listing only enumerates devices; it never opens one.
+    list_serial_ports().unwrap();
+    assert!(common_baud_rates().contains(&115_200));
+    let refused = open_serial_port(
+        SerialSettings {
+            path: "/dev/netkitty-missing".to_owned(),
+            baud_rate: 0,
+            data_bits: 8,
+            parity: "none".to_owned(),
+            stop_bits: 1,
+            flow_control: "none".to_owned(),
+            local_echo: false,
+        },
+        Arc::new(ClosingTerminal::default()),
+    )
+    .await;
+    assert!(matches!(refused, Err(CoreError::SerialFailed { .. })));
+}

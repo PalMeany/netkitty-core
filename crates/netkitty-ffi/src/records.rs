@@ -1238,3 +1238,170 @@ impl From<netkitty_ssh::SshConfig> for SshConfigParse {
         }
     }
 }
+
+/// A saved serial connection (vault kind `serial`). Open it with `open_serial_host`.
+#[derive(Clone, uniffi::Record)]
+pub struct SerialHostRecord {
+    pub id: Option<String>,
+    pub label: String,
+    /// The device, such as `/dev/cu.usbserial-1410`. Take it from `list_serial_ports`.
+    pub path: String,
+    #[uniffi(default = 9600)]
+    pub baud_rate: u32,
+    /// 5 to 8.
+    #[uniffi(default = 8)]
+    pub data_bits: u8,
+    /// `none`, `odd` or `even`. Keep any other value as it is: a newer version wrote it.
+    #[uniffi(default = "none")]
+    pub parity: String,
+    /// 1 or 2.
+    #[uniffi(default = 1)]
+    pub stop_bits: u8,
+    /// `none`, `software` (XON/XOFF) or `hardware` (RTS/CTS). Keep any other value as it
+    /// is.
+    #[uniffi(default = "none")]
+    pub flow_control: String,
+    /// Shows typed bytes, for devices that do not echo.
+    #[uniffi(default)]
+    pub local_echo: bool,
+    #[uniffi(default)]
+    pub group_id: Option<String>,
+    #[uniffi(default)]
+    pub tags: Vec<String>,
+    #[uniffi(default)]
+    pub notes: Option<String>,
+    /// As in [`HostRecord::charset`].
+    #[uniffi(default)]
+    pub charset: Option<String>,
+    /// As in [`HostRecord::backspace`].
+    #[uniffi(default)]
+    pub backspace: Option<String>,
+    #[uniffi(default)]
+    pub read_only: bool,
+    #[uniffi(default)]
+    pub extra_json: String,
+}
+
+impl SerialHostRecord {
+    pub(crate) fn from_model(meta: Meta, value: &netkitty_model::Serial) -> Self {
+        Self {
+            id: Some(meta.id.to_string()),
+            label: value.label.clone(),
+            path: value.path.clone(),
+            baud_rate: value.baud_rate,
+            data_bits: value.data_bits,
+            parity: value.parity.clone(),
+            stop_bits: value.stop_bits,
+            flow_control: value.flow_control.clone(),
+            local_echo: value.local_echo,
+            group_id: optional_string(&value.group_id),
+            tags: value.tags.clone(),
+            notes: value.notes.clone(),
+            charset: value.charset.clone(),
+            backspace: value.backspace.clone(),
+            read_only: meta.read_only,
+            extra_json: extra_to_json(&value.extra),
+        }
+    }
+
+    /// Refuses settings no port takes, and a parity or flow control this build does not
+    /// know, since the user could not have picked it here.
+    pub(crate) fn to_model(&self) -> Result<ItemData, CoreError> {
+        let serial = netkitty_model::Serial {
+            label: self.label.clone(),
+            path: self.path.clone(),
+            baud_rate: self.baud_rate,
+            data_bits: self.data_bits,
+            parity: self.parity.clone(),
+            stop_bits: self.stop_bits,
+            flow_control: self.flow_control.clone(),
+            local_echo: self.local_echo,
+            group_id: parse_optional(&self.group_id)?,
+            tags: self.tags.clone(),
+            notes: self.notes.clone(),
+            charset: self.charset.clone(),
+            backspace: self.backspace.clone(),
+            extra: json_to_extra(&self.extra_json)?,
+        };
+        netkitty_ssh::SerialConfig::from_saved(&serial).map_err(|error| {
+            CoreError::InvalidInput {
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(ItemData::Serial(serial))
+    }
+}
+
+/// Line settings for opening a port with no saved connection.
+#[derive(Clone, uniffi::Record)]
+pub struct SerialSettings {
+    pub path: String,
+    #[uniffi(default = 9600)]
+    pub baud_rate: u32,
+    #[uniffi(default = 8)]
+    pub data_bits: u8,
+    /// `none`, `odd` or `even`.
+    #[uniffi(default = "none")]
+    pub parity: String,
+    #[uniffi(default = 1)]
+    pub stop_bits: u8,
+    /// `none`, `software` or `hardware`.
+    #[uniffi(default = "none")]
+    pub flow_control: String,
+    #[uniffi(default)]
+    pub local_echo: bool,
+}
+
+impl SerialSettings {
+    pub(crate) fn to_config(&self) -> Result<netkitty_ssh::SerialConfig, CoreError> {
+        let mut serial = netkitty_model::Serial::new("", self.path.clone());
+        serial.baud_rate = self.baud_rate;
+        serial.data_bits = self.data_bits;
+        serial.parity = self.parity.clone();
+        serial.stop_bits = self.stop_bits;
+        serial.flow_control = self.flow_control.clone();
+        serial.local_echo = self.local_echo;
+        Ok(netkitty_ssh::SerialConfig::from_saved(&serial)?)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SerialPortKind {
+    Usb,
+    Pci,
+    Bluetooth,
+    Unknown,
+}
+
+/// A serial port on this machine. On macOS only the `/dev/cu.*` device of each pair is
+/// listed, which is the one to dial out on.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SerialPortRecord {
+    pub path: String,
+    pub kind: SerialPortKind,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+    pub serial_number: Option<String>,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+}
+
+impl From<netkitty_ssh::SerialPortInfo> for SerialPortRecord {
+    fn from(info: netkitty_ssh::SerialPortInfo) -> Self {
+        use netkitty_ssh::SerialPortKind as Kind;
+        Self {
+            path: info.path,
+            kind: match info.kind {
+                Kind::Usb => SerialPortKind::Usb,
+                Kind::Pci => SerialPortKind::Pci,
+                Kind::Bluetooth => SerialPortKind::Bluetooth,
+                Kind::Unknown => SerialPortKind::Unknown,
+            },
+            vendor_id: info.vendor_id,
+            product_id: info.product_id,
+            serial_number: info.serial_number,
+            manufacturer: info.manufacturer,
+            product: info.product,
+        }
+    }
+}

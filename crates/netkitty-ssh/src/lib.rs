@@ -1,5 +1,5 @@
 //! SSH sessions, SFTP and port forwarding, built on russh, and the other ways to reach a
-//! terminal: Telnet.
+//! terminal: Telnet, and serial ports with the `serial` feature.
 //!
 //! Terminal emulation is not here: a shell is a byte stream, and each client feeds it to
 //! its platform terminal widget. Host keys are trust on first use, and a changed key
@@ -17,6 +17,7 @@ mod known_hosts;
 mod known_hosts_file;
 mod log;
 mod proxy;
+mod serial;
 mod session;
 mod sftp;
 mod shell;
@@ -43,6 +44,11 @@ pub use known_hosts_file::{
 };
 pub use log::{LogEntry, LogLevel};
 pub use proxy::{ProxyKind, ProxyOptions};
+pub use serial::{
+    COMMON_BAUD_RATES, SerialConfig, SerialPortInfo, SerialPortKind, prefer_callout_devices,
+};
+#[cfg(feature = "serial")]
+pub use serial::{SerialHandle, SerialSession, list_serial_ports, open_serial};
 pub use session::{
     ConnectOptions, DEFAULT_KEEPALIVE_SECS, JumpHost, MAX_JUMP_HOSTS, Session, connect,
 };
@@ -55,4 +61,4 @@ pub use telnet::{
     Decoded as TelnetDecoded, TELNET_PORT, TelnetCodec, TelnetHandle, TelnetOptions, TelnetSession,
     open_telnet,
 };
-pub use terminal::TerminalInput;
+pub use terminal::{TerminalInput, local_echo};
