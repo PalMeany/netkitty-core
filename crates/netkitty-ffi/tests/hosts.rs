@@ -71,6 +71,8 @@ fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
         charset: None,
         backspace: None,
         proxy: None,
+        protocol: None,
+        telnet_port: None,
         read_only: false,
         extra_json: String::new(),
     }
@@ -826,4 +828,118 @@ async fn known_hosts_import_merges_without_replacing() {
     assert!(again.imported.is_empty());
     assert_eq!(again.already_trusted, 4);
     assert_eq!(again.conflicts.len(), 1);
+}
+
+/// Records output and whether the terminal closed.
+#[derive(Default)]
+struct ClosingTerminal {
+    output: Mutex<Vec<u8>>,
+    closed: Mutex<Option<Option<u32>>>,
+}
+
+impl TerminalDelegate for ClosingTerminal {
+    fn on_output(&self, bytes: Vec<u8>) {
+        self.output.lock().unwrap().extend(bytes);
+    }
+    fn on_closed(&self, exit_status: Option<u32>) {
+        *self.closed.lock().unwrap() = Some(exit_status);
+    }
+}
+
+impl ClosingTerminal {
+    fn contains(&self, wanted: &[u8]) -> bool {
+        self.output
+            .lock()
+            .unwrap()
+            .windows(wanted.len())
+            .any(|window| window == wanted)
+    }
+}
+
+#[tokio::test]
+async fn a_telnet_host_saves_its_protocol_and_port_and_opens_a_terminal() {
+    let app = local_app().await;
+    let server = ssh_support::TelnetServer::start(true).await;
+    let mut host = new_host("router", "127.0.0.1", 22);
+    host.protocol = Some("telnet".to_owned());
+    host.telnet_port = Some(server.port);
+    let id = app.core.save_host(host).unwrap();
+    let saved = find_host(&app, &id);
+    assert_eq!(saved.protocol.as_deref(), Some("telnet"));
+    assert_eq!(saved.telnet_port, Some(server.port));
+    assert_eq!(saved.port, 22, "the SSH port stays");
+
+    let terminal = Arc::new(ClosingTerminal::default());
+    let session = app
+        .core
+        .open_telnet(
+            id,
+            90,
+            30,
+            Some("vt100".to_owned()),
+            terminal.clone(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    wait_until(|| terminal.contains(b"login: ")).await;
+    wait_until(|| server.seen().term.is_some() && !server.seen().sizes.is_empty()).await;
+    assert_eq!(server.seen().term.as_deref(), Some("vt100"));
+    assert_eq!(server.seen().sizes, [(90, 30)]);
+    session.write(b"root\r".to_vec()).await.unwrap();
+    wait_until(|| terminal.contains(b"login: root\r")).await;
+    session.resize(100, 40).await.unwrap();
+    wait_until(|| server.seen().sizes.len() == 2).await;
+    session.close().await.unwrap();
+    wait_until(|| terminal.closed.lock().unwrap().is_some()).await;
+    assert_eq!(*terminal.closed.lock().unwrap(), Some(None));
+}
+
+#[tokio::test]
+async fn telnet_direct_works_and_jump_hosts_are_refused() {
+    let app = local_app().await;
+    let server = ssh_support::TelnetServer::start(true).await;
+    let terminal = Arc::new(ClosingTerminal::default());
+    let session = app
+        .core
+        .open_telnet_direct(
+            TelnetConnection {
+                host: "127.0.0.1".to_owned(),
+                port: server.port,
+                proxy: None,
+            },
+            80,
+            24,
+            None,
+            terminal.clone(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+    wait_until(|| terminal.contains(b"login: ")).await;
+    session.close().await.unwrap();
+
+    let jump = app
+        .core
+        .save_host(new_host("jump", "127.0.0.1", 22))
+        .unwrap();
+    let mut host = new_host("behind", "10.0.0.1", 22);
+    host.jump_host_ids = vec![jump];
+    let id = app.core.save_host(host).unwrap();
+    let refused = app
+        .core
+        .open_telnet(
+            id,
+            80,
+            24,
+            None,
+            Arc::new(ClosingTerminal::default()),
+            CancelHandle::new(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(CoreError::JumpChainInvalid { .. })),
+        "{:?}",
+        refused.err()
+    );
 }

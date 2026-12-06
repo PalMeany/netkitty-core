@@ -57,7 +57,7 @@ core repository's end-to-end suite runs against a real server to keep the two ho
 | `netkitty-model` | Item types, HLC, schema handling | yes |
 | `netkitty-store` | Encrypted local SQLite store | no |
 | `netkitty-sync` | API client, pull/push engine, conflict resolution | yes (engine) |
-| `netkitty-ssh` | SSH sessions, SFTP, port forwarding, known-hosts checks | no |
+| `netkitty-ssh` | SSH sessions, SFTP, port forwarding, known-hosts checks, Telnet | no |
 | `netkitty-ffi` | UniFFI surface for Swift, Kotlin and C# | no |
 | `netkitty-wasm` | wasm-bindgen surface for the web client | yes |
 
@@ -76,7 +76,9 @@ Crates that must compile to wasm32 cannot depend on tokio networking, SQLite or
 | Web | wasm-bindgen | None | None: keys stay in memory for the session |
 
 The core exposes terminals as byte streams: bytes out, bytes in, resize. Each client
-feeds a platform terminal widget. Terminal emulation is not in the core.
+feeds a platform terminal widget. Terminal emulation is not in the core. An SSH shell, a
+Telnet connection and a serial port are the same `TerminalSession` to a client, with the
+same `TerminalDelegate`.
 
 Platform capabilities reach the core through foreign traits rather than direct calls:
 `SecretStore`, `HostKeyVerifier`, `AuthPrompter`, and `TerminalDelegate`.
@@ -97,6 +99,7 @@ These calls are easy to miss, because each exists for a situation a client has t
 | A terminal or SFTP open should stop | Pass a `CancelHandle` and cancel it | Not applicable |
 | Something a host asks for did not happen: agent forwarding, an environment variable | `SshConnection.connection_log()`, read again after `open_terminal` | Not applicable |
 | Importing `~/.ssh/config` or `known_hosts` | Read the file, then `parse_ssh_config(contents)`, or `parse_known_hosts_for_vault(contents)` and `import_known_hosts(entries)` | Not applicable |
+| A host's `protocol` is `telnet` | `open_telnet(host_id, …)`, or `open_telnet_direct(details, …)`, which give a `TerminalSession` like `open_terminal` | Not applicable |
 | Secrets for one item are needed | Always in the record | `getItem(id, true)` |
 | Ending a session with writes neither pushed nor stored (`unsynced_writes`, from `lock`, `logout`, and `login` or a completed flow over an open session) | Not applicable: SQLite keeps them | Sync, or `exportState`, store it and `confirmStateSaved`, or `lock(true)` |
 

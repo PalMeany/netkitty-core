@@ -20,8 +20,9 @@ pub use error::{ModelError, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use item::{CURRENT_SCHEMA, Item, Visibility};
 pub use kinds::{
-    Backspace, EnvVar, ForwardKind, Group, Host, HostProxy, Identity, ItemData, KNOWN_KINDS,
-    KnownHost, PortForward, ProxyKind, Snippet, SshKey, is_valid_env_name,
+    Backspace, DEFAULT_TELNET_PORT, EnvVar, ForwardKind, Group, Host, HostProxy, Identity,
+    ItemData, KNOWN_KINDS, KnownHost, PortForward, Protocol, ProxyKind, Snippet, SshKey,
+    is_valid_env_name,
 };
 pub use meta::VaultMeta;
 pub use record::{ConflictRecord, ItemRecord};

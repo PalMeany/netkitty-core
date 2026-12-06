@@ -556,6 +556,17 @@ pub struct DirectConnection {
     pub proxy: Option<HostProxyRecord>,
 }
 
+/// A Telnet server to reach when not going through a vault item.
+#[derive(uniffi::Record)]
+pub struct TelnetConnection {
+    pub host: String,
+    #[uniffi(default = 23)]
+    pub port: u16,
+    /// As in [`HostRecord::proxy`].
+    #[uniffi(default)]
+    pub proxy: Option<HostProxyRecord>,
+}
+
 fn parse_id(text: &str) -> Result<Uuid, CoreError> {
     text.parse().map_err(|_| CoreError::InvalidInput {
         reason: "not a valid item ID".to_owned(),
@@ -677,6 +688,15 @@ pub struct HostRecord {
     /// to the first one; if this host has none, the first jump host's own proxy is used.
     #[uniffi(default)]
     pub proxy: Option<HostProxyRecord>,
+    /// How the app reaches this host: `ssh` (the default when `None`), `telnet` or `mosh`.
+    /// Keep any other value as it is: a newer version wrote it, and connecting should say
+    /// that an update is needed. For `telnet`, call `open_telnet`; for `mosh`,
+    /// `connect_host` and then `SshConnection.start_mosh`.
+    #[uniffi(default)]
+    pub protocol: Option<String>,
+    /// The Telnet port. `None` means 23. `port` stays the SSH port.
+    #[uniffi(default)]
+    pub telnet_port: Option<u16>,
     pub read_only: bool,
     pub extra_json: String,
 }
@@ -777,6 +797,8 @@ impl HostRecord {
             charset: value.charset.clone(),
             backspace: value.backspace.clone(),
             proxy: value.proxy.as_deref().map(HostProxyRecord::from_model),
+            protocol: value.protocol.clone(),
+            telnet_port: value.telnet_port,
             read_only: meta.read_only,
             extra_json: extra_to_json(&value.extra),
         }
@@ -807,6 +829,8 @@ impl HostRecord {
                 .as_ref()
                 .map(|proxy| proxy.to_model().map(Box::new))
                 .transpose()?,
+            protocol: self.protocol.clone().filter(|text| !text.is_empty()),
+            telnet_port: self.telnet_port,
             extra: json_to_extra(&self.extra_json)?,
         }))
     }

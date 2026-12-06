@@ -1,4 +1,5 @@
-//! SSH sessions, SFTP and port forwarding, built on russh.
+//! SSH sessions, SFTP and port forwarding, built on russh, and the other ways to reach a
+//! terminal: Telnet.
 //!
 //! Terminal emulation is not here: a shell is a byte stream, and each client feeds it to
 //! its platform terminal widget. Host keys are trust on first use, and a changed key
@@ -20,6 +21,8 @@ mod session;
 mod sftp;
 mod shell;
 mod ssh_config;
+mod telnet;
+mod terminal;
 
 pub use auth::{
     AuthKind, AuthPrompter, Credentials, KeyCredential, PromptField, PromptKind, PromptRequest,
@@ -48,3 +51,8 @@ pub use shell::{PtyOptions, ShellEvent, ShellHandle, ShellSession};
 pub use ssh_config::{
     ConfigForward, ConfigHost, ConfigJump, ConfigSkip, SshConfig, parse_ssh_config,
 };
+pub use telnet::{
+    Decoded as TelnetDecoded, TELNET_PORT, TelnetCodec, TelnetHandle, TelnetOptions, TelnetSession,
+    open_telnet,
+};
+pub use terminal::TerminalInput;

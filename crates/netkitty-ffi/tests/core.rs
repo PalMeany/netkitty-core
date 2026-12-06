@@ -116,6 +116,8 @@ fn new_host(label: &str, address: &str, port: u16) -> HostRecord {
         charset: None,
         backspace: None,
         proxy: None,
+        protocol: None,
+        telnet_port: None,
         read_only: false,
         extra_json: String::new(),
     }

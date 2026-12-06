@@ -1418,3 +1418,157 @@ async fn http_proxy_handshake(
         .ok()?;
     Some((client, target))
 }
+
+/// What [`TelnetServer`] saw from its client.
+#[derive(Debug, Default, Clone)]
+pub struct TelnetSeen {
+    pub term: Option<String>,
+    pub sizes: Vec<(u16, u16)>,
+    /// Data bytes, with IAC IAC and CR NUL undone.
+    pub data: Vec<u8>,
+    /// `(verb, option)` for every negotiation the client sent.
+    pub negotiation: Vec<(u8, u8)>,
+    pub hung_up: bool,
+}
+
+/// An in-process Telnet server. It offers to echo (unless told not to) and to suppress
+/// go-ahead, asks for the terminal type and window size, greets with `login: `, and
+/// echoes what it gets when echoing. `quit\r` makes it hang up, and `ff\r` makes it send
+/// the byte 0xFF.
+#[derive(Clone)]
+pub struct TelnetServer {
+    pub port: u16,
+    pub seen: Arc<Mutex<TelnetSeen>>,
+}
+
+impl TelnetServer {
+    pub async fn start(echo: bool) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server = Self {
+            port: listener.local_addr().unwrap().port(),
+            seen: Arc::default(),
+        };
+        let seen = server.seen.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(telnet_serve(socket, echo, seen.clone()));
+            }
+        });
+        server
+    }
+
+    pub fn seen(&self) -> TelnetSeen {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+async fn telnet_serve(mut socket: TcpStream, echo: bool, seen: Arc<Mutex<TelnetSeen>>) {
+    use tokio::io::AsyncReadExt;
+    const IAC: u8 = 255;
+    let mut hello = Vec::new();
+    if echo {
+        hello.extend_from_slice(&[IAC, 251, 1]);
+    }
+    hello.extend_from_slice(&[IAC, 251, 3, IAC, 253, 24, IAC, 253, 31]);
+    hello.extend_from_slice(b"login: ");
+    if socket.write_all(&hello).await.is_err() {
+        return;
+    }
+    let mut buffer = [0u8; 4096];
+    let mut state = 0u8; // 0 data, 1 IAC, 2 verb, 3 sub, 4 sub IAC
+    let mut verb = 0u8;
+    let mut sub = Vec::new();
+    let mut after_cr = false;
+    let mut line = Vec::new();
+    loop {
+        let count = match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let mut reply = Vec::new();
+        for &byte in &buffer[..count] {
+            match state {
+                0 if byte == IAC => state = 1,
+                0 => {
+                    if after_cr && byte == 0 {
+                        after_cr = false;
+                        continue;
+                    }
+                    after_cr = byte == b'\r';
+                    seen.lock().unwrap().data.push(byte);
+                    if echo {
+                        reply.push(byte);
+                        if byte == IAC {
+                            reply.push(IAC);
+                        }
+                    }
+                    line.push(byte);
+                    if byte == b'\r' {
+                        match line.as_slice() {
+                            b"quit\r" => {
+                                let _ = socket.write_all(&reply).await;
+                                seen.lock().unwrap().hung_up = true;
+                                return;
+                            }
+                            b"ff\r" => reply.extend_from_slice(&[IAC, IAC]),
+                            _ => {}
+                        }
+                        line.clear();
+                    }
+                }
+                1 => match byte {
+                    IAC => {
+                        seen.lock().unwrap().data.push(IAC);
+                        if echo {
+                            reply.extend_from_slice(&[IAC, IAC]);
+                        }
+                        line.push(IAC);
+                        after_cr = false;
+                        state = 0;
+                    }
+                    251..=254 => {
+                        verb = byte;
+                        state = 2;
+                    }
+                    250 => {
+                        sub.clear();
+                        state = 3;
+                    }
+                    _ => state = 0,
+                },
+                2 => {
+                    seen.lock().unwrap().negotiation.push((verb, byte));
+                    if verb == 251 && byte == 24 {
+                        reply.extend_from_slice(&[IAC, 250, 24, 1, IAC, 240]);
+                    }
+                    state = 0;
+                }
+                3 if byte == IAC => state = 4,
+                3 => sub.push(byte),
+                _ => {
+                    if byte == IAC {
+                        sub.push(IAC);
+                        state = 3;
+                        continue;
+                    }
+                    let mut seen = seen.lock().unwrap();
+                    match sub.as_slice() {
+                        [24, 0, name @ ..] => {
+                            seen.term = Some(String::from_utf8_lossy(name).into_owned());
+                        }
+                        [31, w1, w2, h1, h2] => seen.sizes.push((
+                            u16::from_be_bytes([*w1, *w2]),
+                            u16::from_be_bytes([*h1, *h2]),
+                        )),
+                        _ => {}
+                    }
+                    state = 0;
+                }
+            }
+        }
+        if !reply.is_empty() && socket.write_all(&reply).await.is_err() {
+            break;
+        }
+    }
+    seen.lock().unwrap().hung_up = true;
+}

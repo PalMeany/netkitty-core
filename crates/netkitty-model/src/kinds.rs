@@ -90,9 +90,50 @@ pub struct Host {
     /// Boxed, so that a host stays small next to the other kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Box<HostProxy>>,
+    /// How to reach the host: `ssh`, `telnet` or `mosh`, see [`Protocol`]. Absent means
+    /// `ssh`. Kept as a string so that a protocol added later round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// The Telnet port. Absent means 23. Separate from `port`, which stays the SSH port, so
+    /// that switching the protocol back and forth loses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_port: Option<u16>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+/// How a host is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// The default.
+    Ssh,
+    /// RFC 854 Telnet, to `telnet_port`.
+    Telnet,
+    /// Mosh: `mosh-server` started over SSH, then UDP.
+    Mosh,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Telnet => "telnet",
+            Self::Mosh => "mosh",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "ssh" => Some(Self::Ssh),
+            "telnet" => Some(Self::Telnet),
+            "mosh" => Some(Self::Mosh),
+            _ => None,
+        }
+    }
+}
+
+/// The Telnet port when a host sets none.
+pub const DEFAULT_TELNET_PORT: u16 = 23;
 
 /// A host's proxy. The password is a secret like an identity's, kept only inside the
 /// encrypted item and wiped on drop.
@@ -231,8 +272,23 @@ impl Host {
             charset: None,
             backspace: None,
             proxy: None,
+            protocol: None,
+            telnet_port: None,
             extra: Map::new(),
         }
+    }
+
+    /// The protocol, or `None` for one this build does not know.
+    pub fn protocol_kind(&self) -> Option<Protocol> {
+        match &self.protocol {
+            None => Some(Protocol::Ssh),
+            Some(text) => Protocol::parse(text),
+        }
+    }
+
+    /// The Telnet port, with the default filled in.
+    pub fn telnet_port(&self) -> u16 {
+        self.telnet_port.unwrap_or(DEFAULT_TELNET_PORT)
     }
 
     /// The Backspace mode, or `None` for a mode this build does not know.

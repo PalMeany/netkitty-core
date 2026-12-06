@@ -9,8 +9,9 @@ use netkitty_crypto::{
 use netkitty_model::{HostProxy, Item, ItemData, KnownHost, PortForward, ProxyKind, Visibility};
 use netkitty_ssh::{
     CancelToken, ConnectOptions, Credentials, JumpHost, KeyCredential, KnownHosts, MAX_JUMP_HOSTS,
-    PresentedKey, ProxyOptions, check_certificate_for_key, connect, generate_ed25519, generate_key,
-    import_private_key, inspect_certificate, inspect_private_key, same_host,
+    PresentedKey, ProxyOptions, TelnetOptions, check_certificate_for_key, connect,
+    generate_ed25519, generate_key, import_private_key, inspect_certificate, inspect_private_key,
+    same_host,
 };
 use netkitty_store::Store;
 use netkitty_sync::native::{ReqwestTransport, TungsteniteTransport};
@@ -31,14 +32,15 @@ use crate::foreign::{
 };
 use crate::records::{Meta, parse_item_id, parse_list};
 use crate::runtime::{on_runtime, spawn};
-use crate::ssh::{CancelHandle, SavedForwards, SshConnection};
+use crate::ssh::{CancelHandle, SavedForwards, SshConnection, TerminalSession, start_terminal};
 use crate::{
     AccountRecord, AccountSecurity, AuthPromptResponse, ClientPlatform, ConflictDirection,
     ConflictEntry, CoreError, CoreStatus, CredentialsCommitted, DeviceRecord, DirectConnection,
     GroupRecord, HostRecord, IdentityRecord, IssuedCredentials, KnownHostCandidate,
     KnownHostConflict, KnownHostRecord, KnownHostsFileEntry, KnownHostsImport, KnownHostsParse,
     PortForwardRecord, PresentedHostKey, ServerInfo, SnippetRecord, SshCertificateFacts,
-    SshConfigParse, SshKeyFacts, SshKeyRecord, SshKeyType, SyncSummary,
+    SshConfigParse, SshKeyFacts, SshKeyRecord, SshKeyType, SyncSummary, TelnetConnection,
+    TerminalDelegate,
 };
 
 /// The API client and engine for one server URL.
@@ -655,6 +657,24 @@ impl Inner {
             })
             .ok_or(CoreError::NotFound)
     }
+}
+
+/// Connects and hands the session to `delegate`.
+async fn open_telnet_session(
+    mut options: TelnetOptions,
+    term: Option<String>,
+    delegate: Arc<dyn TerminalDelegate>,
+    cancel: Arc<CancelHandle>,
+) -> Result<Arc<TerminalSession>, CoreError> {
+    if let Some(term) = term.filter(|term| !term.is_empty()) {
+        options.term = term;
+    }
+    on_runtime(async move {
+        let session = netkitty_ssh::open_telnet(options, cancel.token()).await?;
+        let (handle, events) = session.into_parts();
+        Ok(start_terminal(Arc::new(handle), events, delegate, None))
+    })
+    .await
 }
 
 /// The proxy to dial through, from a host's settings.
@@ -2212,6 +2232,59 @@ impl NetKittyCore {
             Ok(Arc::new(SshConnection::new(session, no_saved_host)))
         })
         .await
+    }
+
+    /// Opens a Telnet session to a saved host, at its `telnet_port` (23 when unset) and
+    /// through its `proxy` if it has one, whatever its `protocol` says. Output goes to
+    /// `delegate`, and the session takes input like an SSH terminal. `term` is the terminal
+    /// type sent to the server, `xterm-256color` when `None`.
+    ///
+    /// Telnet sends everything in the clear, passwords included. A host with jump hosts
+    /// fails with [`CoreError::JumpChainInvalid`]: Telnet does not go through them, and
+    /// connecting directly would not be the route the user set up. `cancel` works as in
+    /// [`Self::connect_host`].
+    pub async fn open_telnet(
+        &self,
+        host_id: String,
+        cols: u32,
+        rows: u32,
+        term: Option<String>,
+        delegate: Arc<dyn TerminalDelegate>,
+        cancel: Arc<CancelHandle>,
+    ) -> Result<Arc<TerminalSession>, CoreError> {
+        let host_id = parse_item_id(&host_id)?;
+        let Some(ItemData::Host(host)) = self.inner.typed_item(host_id) else {
+            return Err(CoreError::NotFound);
+        };
+        if !host.jump_host_ids.is_empty() {
+            return Err(CoreError::JumpChainInvalid {
+                reason: "Telnet cannot go through jump hosts".to_owned(),
+            });
+        }
+        let mut options = TelnetOptions::new(host.address.clone(), host.telnet_port(), cols, rows);
+        options.proxy = host.proxy.as_deref().map(proxy_options).transpose()?;
+        open_telnet_session(options, term, delegate, cancel).await
+    }
+
+    /// Opens a Telnet session with explicit details, for "quick connect". See
+    /// [`Self::open_telnet`].
+    pub async fn open_telnet_direct(
+        &self,
+        details: TelnetConnection,
+        cols: u32,
+        rows: u32,
+        term: Option<String>,
+        delegate: Arc<dyn TerminalDelegate>,
+        cancel: Arc<CancelHandle>,
+    ) -> Result<Arc<TerminalSession>, CoreError> {
+        let mut options = TelnetOptions::new(details.host, details.port, cols, rows);
+        let proxy = details
+            .proxy
+            .as_ref()
+            .map(crate::HostProxyRecord::to_model)
+            .transpose()?;
+        options.proxy = proxy.as_ref().map(proxy_options).transpose()?;
+        open_telnet_session(options, term, delegate, cancel).await
     }
 }
 

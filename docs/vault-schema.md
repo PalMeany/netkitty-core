@@ -62,6 +62,8 @@ items sync independently. Treat a dangling reference as unset.
 | `charset` | string? | Terminal character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R`, `Windows-1251`. Absent means `UTF-8` |
 | `backspace` | string? | `del` (sends 0x7f) or `ctrl_h` (sends 0x08). Absent means `del` |
 | `proxy` | object? | See below. Absent means a direct connection |
+| `protocol` | string? | `ssh`, `telnet` or `mosh`. Absent means `ssh`. See below |
+| `telnet_port` | integer? | Port for `telnet`. Absent means 23 |
 
 `jump_host_ids` is a route: the client dials the first host, and reaches each next one,
 and finally this host, through the one before with a `direct-tcpip` channel. Each hop signs
@@ -94,6 +96,19 @@ channels the server opens are relayed to the local agent (`SSH_AUTH_SOCK`). Jump
 get the agent, and a server that opens an agent channel for a host without the setting is
 refused. No local agent, or a server that refuses, is a note in the connection log; the
 connection goes on without forwarding.
+
+`protocol` is how a client opens the host, and one host has one. `port` stays the SSH
+port whatever the protocol, and `telnet_port` is separate, so switching the protocol back
+and forth loses nothing; `mosh` uses `port`, since Mosh starts over SSH. A client that
+meets a `protocol` it does not know keeps it, and refuses to connect with a message that
+an update is needed, rather than falling back to SSH.
+
+- `telnet` connects to `address` and `telnet_port`, through `proxy` if there is one. It
+  never goes through `jump_host_ids`: a host with any is refused, because a direct
+  connection would not be the route the user set up. Identities are not used, and
+  `env`, `agent_forwarding` and `keepalive_secs` do not apply. Telnet is not encrypted.
+- `mosh` signs in over SSH exactly as `ssh` does, then starts `mosh-server` and hands its
+  UDP port and session key to a local `mosh-client`.
 
 `env` goes to the server as `env` requests before the shell starts, in order. A name must
 match `[A-Za-z_][A-Za-z0-9_]*`: clients refuse to save any other, and the core skips one

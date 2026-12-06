@@ -1,7 +1,7 @@
 use netkitty_crypto::{CryptoError, VaultKey};
 use netkitty_model::{
     Backspace, CURRENT_SCHEMA, Group, Hlc, Host, Identity, Item, ItemData, KNOWN_KINDS, KnownHost,
-    ModelError, PortForward, ProxyKind, SshKey, VaultMeta, Visibility, is_valid_env_name,
+    ModelError, PortForward, Protocol, ProxyKind, SshKey, VaultMeta, Visibility, is_valid_env_name,
     open_item, seal_item,
 };
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ fn samples() -> Vec<(&'static str, Value)> {
                     "kind": "socks5", "host": "proxy.example", "port": 1080,
                     "username": "u", "password": "proxy-secret",
                 },
+                "protocol": "telnet", "telnet_port": 2323,
             }),
         ),
         (
@@ -226,6 +227,39 @@ fn env_names_follow_the_shell_rule() {
     for bad in ["", "1A", "A-B", "A B", "A=B", "$A", "Ä", "A;rm"] {
         assert!(!is_valid_env_name(bad), "{bad}");
     }
+}
+
+#[test]
+fn protocols_default_to_ssh_and_keep_unknown_ones() {
+    let mut host = Host::new("x", "y");
+    assert_eq!(host.protocol_kind(), Some(Protocol::Ssh));
+    assert_eq!(host.telnet_port(), 23);
+    host.telnet_port = Some(2323);
+    assert_eq!(host.telnet_port(), 2323);
+    for protocol in [Protocol::Ssh, Protocol::Telnet, Protocol::Mosh] {
+        host.protocol = Some(protocol.as_str().to_owned());
+        assert_eq!(host.protocol_kind(), Some(protocol));
+    }
+    let document = wrap(
+        "host",
+        json!({
+            "label": "x", "address": "y", "port": 22, "tags": [], "jump_host_ids": [],
+            "agent_forwarding": false, "protocol": "rlogin",
+        }),
+    );
+    let item = parse(&document);
+    let Some(ItemData::Host(host)) = item.typed().unwrap() else {
+        panic!("expected a host");
+    };
+    assert_eq!(
+        host.protocol_kind(),
+        None,
+        "a protocol from a newer version"
+    );
+    let saved = item
+        .with_data(&ItemData::Host(host), item.hlc.clone())
+        .unwrap();
+    assert_eq!(reencode(&saved), document);
 }
 
 #[test]

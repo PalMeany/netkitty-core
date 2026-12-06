@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use netkitty_ssh::{
     CancelToken, DynamicForward, ForwardHandle, LocalForward, PtyOptions, RemoteForward, Session,
-    SftpClient, ShellEvent, ShellHandle,
+    SftpClient, ShellEvent, TerminalInput,
 };
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::foreign::{TerminalDelegate, TransferDelegate};
@@ -22,12 +23,44 @@ pub struct SshConnection {
     saved_forwards: SavedForwards,
 }
 
-/// A running shell. Output goes to the [`TerminalDelegate`] passed to `open_terminal`.
+/// A running terminal: an SSH shell, a Telnet connection or a serial port. Output goes to
+/// the [`TerminalDelegate`] passed to the call that opened it, and every kind takes input,
+/// resize and close the same way.
 #[derive(uniffi::Object)]
 pub struct TerminalSession {
-    handle: ShellHandle,
-    /// Keeps the connection up even if the host drops its `SshConnection` first.
-    _session: Arc<Session>,
+    input: Arc<dyn TerminalInput>,
+    /// For a shell, keeps the connection up even if the host drops its `SshConnection`
+    /// first.
+    _session: Option<Arc<Session>>,
+}
+
+/// Feeds a terminal's events to its delegate, and wraps its input for the host language.
+/// The delegate always gets `on_closed` last, even if the stream ends without saying so.
+pub(crate) fn start_terminal(
+    input: Arc<dyn TerminalInput>,
+    mut events: mpsc::Receiver<ShellEvent>,
+    delegate: Arc<dyn TerminalDelegate>,
+    session: Option<Arc<Session>>,
+) -> Arc<TerminalSession> {
+    spawn(async move {
+        let mut closed = false;
+        while let Some(event) = events.recv().await {
+            match event {
+                ShellEvent::Output(bytes) => delegate.on_output(bytes),
+                ShellEvent::Closed { exit_status } => {
+                    closed = true;
+                    delegate.on_closed(exit_status);
+                }
+            }
+        }
+        if !closed {
+            delegate.on_closed(None);
+        }
+    });
+    Arc::new(TerminalSession {
+        input,
+        _session: session,
+    })
 }
 
 /// An SFTP subsystem.
@@ -177,26 +210,13 @@ impl SshConnection {
                 },
             )
             .await?;
-            let (handle, mut events) = opened.into_parts();
-            spawn(async move {
-                let mut closed = false;
-                while let Some(event) = events.recv().await {
-                    match event {
-                        ShellEvent::Output(bytes) => delegate.on_output(bytes),
-                        ShellEvent::Closed { exit_status } => {
-                            closed = true;
-                            delegate.on_closed(exit_status);
-                        }
-                    }
-                }
-                if !closed {
-                    delegate.on_closed(None);
-                }
-            });
-            Ok(Arc::new(TerminalSession {
-                handle,
-                _session: session,
-            }))
+            let (handle, events) = opened.into_parts();
+            Ok(start_terminal(
+                Arc::new(handle),
+                events,
+                delegate,
+                Some(session),
+            ))
         })
         .await
     }
@@ -353,18 +373,19 @@ impl SshConnection {
 #[uniffi::export]
 impl TerminalSession {
     pub async fn write(&self, bytes: Vec<u8>) -> Result<(), CoreError> {
-        let handle = self.handle.clone();
-        on_runtime(async move { Ok(handle.write(&bytes).await?) }).await
+        let input = self.input.clone();
+        on_runtime(async move { Ok(input.write(&bytes).await?) }).await
     }
 
+    /// A serial port has no window size, and ignores this.
     pub async fn resize(&self, cols: u32, rows: u32) -> Result<(), CoreError> {
-        let handle = self.handle.clone();
-        on_runtime(async move { Ok(handle.resize(cols, rows).await?) }).await
+        let input = self.input.clone();
+        on_runtime(async move { Ok(input.resize(cols, rows).await?) }).await
     }
 
     pub async fn close(&self) -> Result<(), CoreError> {
-        let handle = self.handle.clone();
-        on_runtime(async move { Ok(handle.close().await?) }).await
+        let input = self.input.clone();
+        on_runtime(async move { Ok(input.close().await?) }).await
     }
 }
 
