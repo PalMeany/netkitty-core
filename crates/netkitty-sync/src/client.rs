@@ -270,6 +270,36 @@ impl ApiClient {
         }
     }
 
+    /// An authenticated call that answers with JSON, for the team and terminal share
+    /// endpoints. `body` is serialized as JSON.
+    pub(crate) async fn call_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<T> {
+        let body = body.map(to_body).transpose()?;
+        parse_json(&self.authed(method, path, body).await?)
+    }
+
+    /// [`Self::call_json`] for an answer with nothing in it.
+    pub(crate) async fn call_empty<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<()> {
+        let body = body.map(to_body).transpose()?;
+        self.authed(method, path, body).await.map(|_| ())
+    }
+
+    /// A current access token for a WebSocket that authenticates in its first message,
+    /// refreshed first if the server no longer takes the one held.
+    pub(crate) async fn fresh_access_token(&self) -> Result<Zeroizing<String>> {
+        self.authed(Method::Get, "/v1/account", None).await?;
+        self.access_token().ok_or_else(|| self.no_session())
+    }
+
     /// `GET /healthz`.
     pub async fn healthz(&self) -> Result<()> {
         let request = self.request(Method::Get, "/healthz");
