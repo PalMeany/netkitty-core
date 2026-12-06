@@ -176,6 +176,14 @@ form:
 | `vault_key` under `account_key` | `netkitty/v1/vault-key\|{account_id}\|{vault_id}` |
 | Vault metadata | `netkitty/v1/vault-meta\|{vault_id}` |
 | Item | `netkitty/v1/item\|{vault_id}\|{item_id}` |
+| Team key sealed to a member | `netkitty/v1/team-key\|{team_id}\|{account_id}\|{epoch}` |
+| Invite secret under the team key | `netkitty/v1/team-secret\|{team_id}\|{invite_id}\|{epoch}` |
+| Invite secret under `account_key` | `netkitty/v1/team-self\|{team_id}\|{account_id}` |
+| Terminal session key sealed to an account | `netkitty/v1/term-key\|{share_id}\|{account_id}` |
+| Terminal frame | `netkitty/v1/term\|{share_id}\|{direction}\|{sender}\|{seq}` |
+
+Teams (M4) add a sealed box to an X25519 public key and the HKDF labels
+`netkitty/v1/sealed-box` and `netkitty/v1/team-proof`; [teams.md](teams.md) specifies them.
 
 ### Padding
 
@@ -266,8 +274,9 @@ Not protected against, in v1:
   version a device holds. A fresh device has nothing to compare with, so it accepts an old
   version, and an edit there seals that version again under a new HLC, which then reaches the
   other devices as the newest. Protection holds only on devices that saw the newer version.
-- **Old key material.** Nothing rotates keys. A password change, recovery, mode switch or
-  device revocation leaves `account_key` and `vault_key` as they are. So moving to secret key
+- **Old key material.** Nothing rotates personal keys. Team keys rotate when a member goes
+  ([teams.md](teams.md)), and a removed member keeps what it synced. A password change,
+  recovery, mode switch or device revocation leaves `account_key` and `vault_key` as they are. So moving to secret key
   mode does not protect against a server that kept the old wrapped key, because guessing
   the old password against it still opens the same `account_key`. A revoked device that kept
   its keys can still read anything it can get.

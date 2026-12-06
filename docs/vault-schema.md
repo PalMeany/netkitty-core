@@ -62,6 +62,7 @@ items sync independently. Treat a dangling reference as unset.
 | `charset` | string? | Terminal character set, such as `UTF-8`, `ISO-8859-1`, `KOI8-R`, `Windows-1251`. Absent means `UTF-8` |
 | `backspace` | string? | `del` (sends 0x7f) or `ctrl_h` (sends 0x08). Absent means `del` |
 | `proxy` | object? | See below. Absent means a direct connection |
+| `shared_copies` | object[] | `{ "vault_id", "item_id" }` of each team copy made by sharing this host ([teams.md](teams.md)). Absent when never shared |
 
 `jump_host_ids` is a route: the client dials the first host, and reaches each next one,
 and finally this host, through the one before with a `direct-tcpip` channel. Each hop signs

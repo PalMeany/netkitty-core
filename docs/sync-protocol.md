@@ -28,6 +28,7 @@ must not be parsed.
 | `registration_closed` | 403 | Instance does not accept this registration |
 | `not_found` | 404 | Resource is absent or not visible to this account; also unknown routes and wrong methods |
 | `conflict` | 409 | ID already exists, or email taken on open instances |
+| `stale_key` | 409 | A team vault's key was rotated since this member last wrapped it ([Teams](#teams)) |
 | `resync_required` | 410 | `since` is older than the tombstone horizon |
 | `quota_exceeded` | 413 | Item or account size limit reached |
 | `rate_limited` | 429 | Includes a `Retry-After` header |
@@ -239,7 +240,7 @@ first, and send them second:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/account` | `{ id, email, email_verified, created_at, usage_bytes }` |
+| `GET /v1/account` | `{ id, email, email_verified, created_at, usage_bytes, public_key, wrapped_private_key }` |
 | `DELETE /v1/account` | Body `{ "auth_key" }`. Deletes the account and all its data. `204` |
 | `GET /v1/devices` | Bare JSON array of `{ id, name, platform, created_at, last_seen_at, current }` |
 | `DELETE /v1/devices/{id}` | Revokes that device's session. `204` |
@@ -393,6 +394,89 @@ Only a concurrent race can give `413` after earlier items were committed. So cli
 batches by `max_batch_items` and check `max_item_bytes` locally before sending, and must not
 let one bad item block the others forever. A client that gets a batch-level failure splits
 the batch until the item responsible stands alone, keeps that item pending, and reports it.
+
+## Teams
+
+The design and the trust rules are in [teams.md](teams.md). Every sealed value below is
+base64url and opaque to the server. Roles are `owner`, `admin`, `member` and `read_only`. A team
+the caller is not in is `404`; a role that may not do something is `403 forbidden`. Pending
+members may only list teams and leave.
+
+| Endpoint | Who | Body and answer |
+| --- | --- | --- |
+| `GET /v1/teams` | Anyone | `{ teams: [{ id, vault_id, wrapped_meta, role, status, key_epoch, rotation_due, invite_id, self_secret, sealed_secret, sealed_key, member_key_epoch, vault_key_epoch }] }`; `status` is `pending` or `active` |
+| `POST /v1/teams` | Anyone | `{ id, vault_id, wrapped_meta, wrapped_vault_key, invite_id, key_proof, self_secret, sealed_secret, sealed_key }`, `201`. The caller is the owner, epoch `1` |
+| `DELETE /v1/teams/{id}` | Owner | `204`. Deletes the vault and its items |
+| `POST /v1/teams/{id}/invites` | Owner, admin | `{ id, email, role, sealed_secret, key_epoch }`, `201` with `{ token, expires_at }`. Admins invite `member` and `read_only` only. `409` if the epoch moved or the address is a member |
+| `GET /v1/teams/{id}/invites` | Owner, admin | `{ invites: [{ id, email, role, sealed_secret, created_at, expires_at }] }` |
+| `DELETE /v1/teams/{id}/invites/{invite}` | Owner, admin | `204` |
+| `POST /v1/teams/accept` | The invited email | `{ token, key_proof, self_secret }`, `200` with `{ team_id, role }`. A bad or used token is `404`, another address `403` |
+| `GET /v1/teams/{id}/members` | Active members | `{ key_epoch, members: [{ account_id, email, role, status, invite_id, public_key, key_proof, sealed_secret, key_epoch }] }` |
+| `POST /v1/teams/{id}/members/{account}/confirm` | Owner, admin | `{ key_epoch, sealed_key }`, `204`. Pending members only |
+| `POST /v1/teams/{id}/members/{account}/role` | Owner, admin | `{ role }`, `204`. Admins manage `member` and `read_only` only |
+| `DELETE /v1/teams/{id}/members/{account}` | Owner, admin | `204`. Pending members only; an active one is removed by `rotate` |
+| `POST /v1/teams/{id}/key` | Active members | `{ key_epoch, wrapped_vault_key }`, `204`. The member's own wrap for the current epoch |
+| `POST /v1/teams/{id}/leave` | Not the owner | `204`. Sets `rotation_due` if the member was active |
+| `POST /v1/teams/{id}/rotate` | Owner, admin | See below, `200` with `{ key_epoch, latest_seq }` |
+
+The team vault syncs with the ordinary vault endpoints. It is in `GET /v1/vaults` with role
+`editor` (`viewer` for `read_only`), never `owner`, once the member has posted its wrap for the
+current epoch. With an older wrap, `changes` and `items/batch` answer `409 stale_key`.
+
+`rotate` takes, under the body limit `NETKITTY_MAX_BODY_BYTES` rather than the batch limit:
+
+```json
+{
+  "key_epoch": 3,
+  "remove": ["uuid"],
+  "wrapped_meta": "…",
+  "wrapped_vault_key": "…",
+  "members": [{ "account_id": "uuid", "sealed_secret": "…", "sealed_key": "… or null when pending" }],
+  "invites": [{ "id": "uuid", "sealed_secret": "…" }],
+  "items": [{ "id": "uuid", "rev": 4, "payload": "…" }],
+  "drop": ["uuid"]
+}
+```
+
+`key_epoch` is the current one plus one. `members` is every member left after `remove`,
+`invites` every open invite, and `items` with `drop` every item in the vault, each `rev` the one
+stored. Anything else is `409 conflict` and changes nothing. On success every item keeps its
+`rev` and gets a new `seq`, removed members are gone, `rotation_due` is cleared, and only the
+caller's wrap is current.
+
+## Terminal shares
+
+| Endpoint | Body and answer |
+| --- | --- |
+| `POST /v1/terminal-shares` | `{ id, expires_in_secs, max_viewers, allow_link, grants: [{ account_id, sealed_key, can_type }] }`, `201` with `{ join_token, expires_at }`. `expires_in_secs` up to 86400 (default 3600), `max_viewers` up to 16. Grants only to accounts the caller shares an active team with, else `403`. `join_token` is `null` without `allow_link`. Four live shares per account, then `413` |
+| `GET /v1/terminal-shares` | `{ shares: [{ id, owner_id, role, can_type, sealed_key, owner_online, expires_at }] }`, shares the caller owns or was granted |
+| `DELETE /v1/terminal-shares/{id}` | Owner, `204`. Ends the share |
+| `GET /v1/terminal-shares/{id}/stream` | WebSocket, below |
+
+The stream authenticates with its first message, `{ "type": "auth", "access_token", "join_token" }`,
+where `join_token` is needed only by a viewer without a grant. The server answers
+`{ "type": "ready", "participant_id", "role", "can_type", "sealed_key" }`. Then, as text frames:
+
+| From | Message |
+| --- | --- |
+| Owner | `{ type: "output", seq, payload }`, relayed to every viewer as is |
+| Owner | `{ type: "set_can_type", participant_id, can_type }`, `{ type: "kick", participant_id }`, `{ type: "end" }` |
+| Viewer | `{ type: "input", seq, payload }`, relayed to the owner as `{ type: "input", from, seq, payload }` only if the viewer may type |
+| Server | `{ type: "presence", participants: [{ id, role, account_id, email, can_type }] }` on every change |
+
+`payload` is a sealed frame (teams.md), at most 64 KiB decoded. A connection may send 200
+frames and 2 MiB per second. A message a role may not send, or a bad frame, closes with `1008`.
+
+| Close code | Meaning |
+| --- | --- |
+| `4401` | Bad token, or the session was revoked |
+| `4403` | Not invited, or removed by the owner |
+| `4404` | No such share, or it ended |
+| `4408` | The viewer fell behind and was dropped |
+| `4409` | The owner is already connected elsewhere |
+| `4410` | The share ended: owner gone, ended, or expired |
+| `4429` | Too many frames |
+| `1013` | The share is full |
 
 ## Conflict resolution
 
