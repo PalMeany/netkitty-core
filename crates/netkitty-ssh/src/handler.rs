@@ -153,14 +153,14 @@ impl client::Handler for ClientHandler {
     }
 }
 
-#[cfg(unix)]
+/// Relays one agent channel to the local agent: a Unix socket, or a named pipe on Windows.
 async fn relay_agent(
     socket: PathBuf,
     channel: Channel<Msg>,
     reply: russh::client::ChannelOpenHandle,
     log: ConnectionLog,
 ) {
-    match tokio::net::UnixStream::connect(&socket).await {
+    match crate::agent::connect_agent(&socket).await {
         Ok(mut agent) => {
             reply.accept().await;
             tokio::spawn(async move {
@@ -176,15 +176,4 @@ async fn relay_agent(
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
         }
     }
-}
-
-#[cfg(not(unix))]
-async fn relay_agent(
-    _socket: PathBuf,
-    _channel: Channel<Msg>,
-    reply: russh::client::ChannelOpenHandle,
-    log: ConnectionLog,
-) {
-    log.warn("Agent forwarding needs a Unix socket agent, which this platform does not have");
-    reply.reject(ChannelOpenFailure::ConnectFailed).await;
 }

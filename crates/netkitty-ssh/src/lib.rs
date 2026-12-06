@@ -8,6 +8,7 @@
 //! the `known_host` item explicitly. Authentication walks the methods the server offers,
 //! and asks an [`AuthPrompter`] for anything not saved.
 
+mod agent;
 mod auth;
 mod cancel;
 mod error;
@@ -28,6 +29,10 @@ mod ssh_config;
 mod telnet;
 mod terminal;
 
+pub use agent::{
+    AgentStream, WINDOWS_OPENSSH_AGENT_PIPE, choose_agent, connect_agent, is_named_pipe,
+    local_agent,
+};
 pub use auth::{
     AuthKind, AuthPrompter, Credentials, KeyCredential, PromptField, PromptKind, PromptRequest,
 };

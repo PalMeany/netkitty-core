@@ -1284,44 +1284,81 @@ pub async fn logged_in(server: &TestServer) -> Session {
     .unwrap()
 }
 
-/// A local agent on a Unix socket that holds no keys and says so, counting the
-/// connections it gets.
-#[cfg(unix)]
+/// A local agent that holds no keys and says so, counting the connections it gets: a
+/// Unix socket, or a named pipe on Windows.
 pub struct FakeAgent {
     pub socket: PathBuf,
     pub connections: Arc<AtomicUsize>,
+    #[cfg(unix)]
     _dir: tempfile::TempDir,
 }
 
-#[cfg(unix)]
 impl FakeAgent {
     /// SSH_AGENT_IDENTITIES_ANSWER with no keys.
     pub const ANSWER: [u8; 5] = [12, 0, 0, 0, 0];
 
-    pub fn start() -> Self {
+    async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut stream: S) {
         use tokio::io::AsyncReadExt;
+        let mut request = [0u8; 5];
+        if stream.read_exact(&mut request).await.is_ok() {
+            let mut reply = vec![0, 0, 0, 5];
+            reply.extend_from_slice(&Self::ANSWER);
+            let _ = stream.write_all(&reply).await;
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let counter = connections.clone();
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
+            while let Ok((stream, _)) = listener.accept().await {
                 counter.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut request = [0u8; 5];
-                    if stream.read_exact(&mut request).await.is_ok() {
-                        let mut reply = vec![0, 0, 0, 5];
-                        reply.extend_from_slice(&Self::ANSWER);
-                        let _ = stream.write_all(&reply).await;
-                    }
-                });
+                tokio::spawn(Self::answer(stream));
             }
         });
         Self {
             socket,
             connections,
             _dir: dir,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn start() -> Self {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            r"\\.\pipe\netkitty-fake-agent-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        );
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        let pipe = name.clone();
+        tokio::spawn(async move {
+            loop {
+                if server.connect().await.is_err() {
+                    return;
+                }
+                let Ok(next) = ServerOptions::new().create(&pipe) else {
+                    return;
+                };
+                let connected = std::mem::replace(&mut server, next);
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(Self::answer(connected));
+            }
+        });
+        Self {
+            socket: PathBuf::from(name),
+            connections,
         }
     }
 }

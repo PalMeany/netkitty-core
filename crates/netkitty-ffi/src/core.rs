@@ -81,7 +81,7 @@ struct Inner {
 
 /// The local SSH agent for agent forwarding.
 enum AgentSource {
-    /// `SSH_AUTH_SOCK`, read at each connect.
+    /// `SSH_AUTH_SOCK`, or on Windows the OpenSSH agent's pipe, read at each connect.
     Environment,
     /// Set by a test, so that no test reaches the agent of whoever runs it.
     Fixed(Option<std::path::PathBuf>),
@@ -518,9 +518,7 @@ impl Inner {
     /// The local agent's socket, if there is one.
     fn agent_socket(&self) -> Option<std::path::PathBuf> {
         match &*locked(&self.agent) {
-            AgentSource::Environment => std::env::var_os("SSH_AUTH_SOCK")
-                .filter(|value| !value.is_empty())
-                .map(Into::into),
+            AgentSource::Environment => netkitty_ssh::local_agent(),
             AgentSource::Fixed(socket) => socket.clone(),
         }
     }

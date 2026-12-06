@@ -84,7 +84,8 @@ pub struct ConnectOptions {
     /// `agent_socket`. Without a socket the connection goes on without it, and says so in
     /// [`Session::log`]. Jump hosts never get the agent.
     pub agent_forwarding: bool,
-    /// The local agent's Unix socket, usually `SSH_AUTH_SOCK`.
+    /// The local agent: a Unix socket, usually `SSH_AUTH_SOCK`, or on Windows a named
+    /// pipe, usually [`crate::WINDOWS_OPENSSH_AGENT_PIPE`]. See [`crate::local_agent`].
     pub agent_socket: Option<PathBuf>,
     /// The proxy that carries the connection to the first hop: the first jump host, or
     /// the destination when there is none.
@@ -439,10 +440,14 @@ async fn establish(
     let log = ConnectionLog::default();
     let agent_socket = if options.agent_forwarding {
         if options.agent_socket.is_none() {
-            log.warn(
+            log.warn(if cfg!(windows) {
                 "Agent forwarding is unavailable: there is no local agent, because \
-                 SSH_AUTH_SOCK is not set. Connecting without it",
-            );
+                 SSH_AUTH_SOCK is not set and the OpenSSH Authentication Agent service \
+                 is not running. Connecting without it"
+            } else {
+                "Agent forwarding is unavailable: there is no local agent, because \
+                 SSH_AUTH_SOCK is not set. Connecting without it"
+            });
         }
         options.agent_socket
     } else {
