@@ -116,4 +116,4 @@ scripts/test-wasm.sh          # wasm-bindgen tests in Node, then a real fetch an
 
 ## License
 
-MIT with the [Commons Clause](https://commonsclause.com/): free to use, change and share, but not to sell. See [LICENSE](LICENSE). Third-party terminal palettes keep their own licenses.
+MIT, see [LICENSE](LICENSE). Third-party terminal palettes keep their own licenses.
