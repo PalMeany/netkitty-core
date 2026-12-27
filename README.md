@@ -113,3 +113,7 @@ scripts/install-wasm-tools.sh # once, and again when wasm-bindgen changes in Car
 scripts/build-wasm.sh         # build/wasm/bundler, for Vite and webpack
 scripts/test-wasm.sh          # wasm-bindgen tests in Node, then a real fetch and WebSocket run
 ```
+
+## License
+
+MIT with the [Commons Clause](https://commonsclause.com/): free to use, change and share, but not to sell. See [LICENSE](LICENSE). Third-party terminal palettes keep their own licenses.
